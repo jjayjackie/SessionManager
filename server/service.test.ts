@@ -436,8 +436,9 @@ describe("session manager", () => {
       const foreign = manager(host, { roots: async () => elsewhere.roots });
       assert.equal((await foreign.restore([trashId])).results[0].reason, "root_unavailable");
       await writeFile(manifestPath, "{ not json");
-      assert.equal((await m.restore([trashId])).results[0].reason, "manifest_invalid");
+      // Verify Trash.list() detects external tampering even when the entry was cached as complete.
       assert.equal((await m.listTrash()).entries[0].status, "invalid");
+      assert.equal((await m.restore([trashId])).results[0].reason, "manifest_invalid");
       assert.equal((await m.purge([trashId], false)).results[0].ok, true);
     } finally {
       await elsewhere.cleanup();
@@ -651,20 +652,28 @@ describe("Antigravity history.jsonl recovery, shells toggle, and WAL artifacts",
     }
   });
 
-  it("supports listMatchingKeys and bulk preview/delete/restore beyond 500 shells", async () => {
+  it("supports listMatchingKeys and bulk preview/delete/restore/purge beyond 500 shells with batched index sync", async () => {
     const host = await makeHost("agy-bulk-shells");
     try {
       const count = 520;
       const convDir = join(host.antigravity, "conversations");
       await mkdir(convDir, { recursive: true });
+      const conversations: Record<string, unknown> = {
+        "keep-sentinel": { summary: { ID: "keep-sentinel", Title: "Sentinel", NumSteps: 3 } },
+      };
       await Promise.all(
         Array.from({ length: count }, async (_, i) => {
           const id = `shell-${String(i).padStart(4, "0")}`;
+          conversations[id] = { summary: { ID: id, Title: "", NumSteps: 0 } };
           const dbPath = join(convDir, `${id}.db`);
           await writeFile(dbPath, "synthetic-shell");
           await age(dbPath);
         }),
       );
+      const metaPath = join(host.antigravity, "cache", "conversation_metadata.json");
+      const lastPath = join(host.antigravity, "cache", "last_conversations.json");
+      await writeFileDeep(metaPath, `${JSON.stringify({ conversations }, null, 2)}\n`);
+      await writeFileDeep(lastPath, `${JSON.stringify({ "/work/shell": "shell-0000", "/work/keep": "keep-sentinel" }, null, 2)}\n`);
 
       const mgr = new SessionManager({
         roots: async () => [
@@ -685,8 +694,39 @@ describe("Antigravity history.jsonl recovery, shells toggle, and WAL artifacts",
       const deleted = await mgr.deleteSessions(preview.items.map((item) => ({ key: item.key, fingerprint: item.fingerprint })));
       assert.equal(deleted.results.filter((r) => r.ok).length, count);
 
+      const metaAfterDelete = JSON.parse(await readFile(metaPath, "utf8")) as { conversations: Record<string, unknown> };
+      assert.deepEqual(Object.keys(metaAfterDelete.conversations), ["keep-sentinel"]);
+      const lastAfterDelete = JSON.parse(await readFile(lastPath, "utf8")) as Record<string, string>;
+      assert.deepEqual(lastAfterDelete, { "/work/keep": "keep-sentinel" });
+
       const afterList = await mgr.list(ListInputSchema.parse({ includeShells: true }));
       assert.equal(afterList.stats.shells, 0);
+
+      // Exercise Trash.list() cold + warm cache paths.
+      const trashFirst = await mgr.listTrash();
+      assert.equal(trashFirst.entries.length, count);
+      const trashSecond = await mgr.listTrash();
+      assert.equal(trashSecond.entries.length, count);
+
+      // Bulk restore restores all 520 shells and their metadata entries cleanly.
+      const restored = await mgr.restore(trashSecond.entries.map((entry) => entry.trashId));
+      assert.equal(restored.results.filter((r) => r.ok).length, count);
+      assert.equal((await mgr.listTrash()).entries.length, 0);
+      assert.equal((await mgr.list(ListInputSchema.parse({ includeShells: true }))).stats.shells, count);
+      const metaAfterRestore = JSON.parse(await readFile(metaPath, "utf8")) as { conversations: Record<string, unknown> };
+      assert.equal(Object.keys(metaAfterRestore.conversations).length, count + 1);
+      assert.ok(metaAfterRestore.conversations["keep-sentinel"]);
+      const lastAfterRestore = JSON.parse(await readFile(lastPath, "utf8")) as Record<string, string>;
+      assert.deepEqual(lastAfterRestore, { "/work/keep": "keep-sentinel", "/work/shell": "shell-0000" });
+
+      // Re-delete all 520 and verify concurrent empty-trash purge.
+      const preview2 = await mgr.previewDelete(matching.keys);
+      assert.equal(preview2.deletable, count);
+      const deleted2 = await mgr.deleteSessions(preview2.items.map((item) => ({ key: item.key, fingerprint: item.fingerprint })));
+      assert.equal(deleted2.results.filter((r) => r.ok).length, count);
+      const purged = await mgr.purge([], true);
+      assert.equal(purged.results.filter((r) => r.ok).length, count);
+      assert.equal((await mgr.listTrash()).entries.length, 0);
     } finally {
       await host.cleanup();
     }

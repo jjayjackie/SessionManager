@@ -348,29 +348,51 @@ export class Scanner {
         readAntigravityHistory(root.real),
       ]);
       if (summariesDbFailed) warn("index_invalid", join(root.real, "conversation_summaries.db"));
+      const [convEntries, brainEntries, annotationEntries, presenceEntries] = await Promise.all([
+        list(join(root.real, "conversations")),
+        list(join(root.real, "brain")),
+        list(join(root.real, "annotations")),
+        list(join(root.real, "presence")),
+      ]);
       const dbFiles = new Map<string, FileInfo>();
       const brainDirs = new Map<string, string>();
-      for (const entry of await list(join(root.real, "conversations"))) {
+      const annotationFiles = new Set<string>();
+      const presenceFiles = new Set<string>();
+      const dbCandidates: { id: string; path: string }[] = [];
+      for (const entry of convEntries) {
         if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
         const id = entry.name.slice(0, -3);
         if (!SAFE_SEGMENT.test(id)) continue;
-        const file = await info(join(root.real, "conversations", entry.name));
-        if (file) dbFiles.set(id, file);
+        dbCandidates.push({ id, path: join(root.real, "conversations", entry.name) });
       }
-      for (const entry of await list(join(root.real, "brain"))) {
+      await mapLimit(dbCandidates, 24, async ({ id, path }) => {
+        const file = await info(path);
+        if (file) dbFiles.set(id, file);
+      });
+      for (const entry of brainEntries) {
         if (!entry.isDirectory() || !SAFE_SEGMENT.test(entry.name)) continue;
         brainDirs.set(entry.name, join(root.real, "brain", entry.name));
       }
-      const allIds = new Set([...dbFiles.keys(), ...brainDirs.keys()]);
-      for (const sessionId of allIds) {
+      for (const entry of annotationEntries) {
+        if (entry.isFile()) annotationFiles.add(entry.name);
+      }
+      for (const entry of presenceEntries) {
+        if (entry.isFile()) presenceFiles.add(entry.name);
+      }
+      const allIds = [...new Set([...dbFiles.keys(), ...brainDirs.keys()])];
+      await mapLimit(allIds, 24, async (sessionId) => {
         const meta = metadata.get(sessionId);
-        if (meta?.internal) continue;
+        if (meta?.internal) return;
         const history = historyMap.get(sessionId);
         const dbFile = dbFiles.get(sessionId) ?? null;
         const brainDir = brainDirs.get(sessionId) ?? null;
-        const transcriptFile = brainDir ? await info(join(brainDir, ".system_generated", "logs", "transcript.jsonl"), false) : null;
-        const annotationFile = await info(join(root.real, "annotations", `${sessionId}.pbtxt`), false);
-        const presenceFile = await info(join(root.real, "presence", `${sessionId}.lock`), false);
+        const annotationName = `${sessionId}.pbtxt`;
+        const presenceName = `${sessionId}.lock`;
+        const [transcriptFile, annotationFile, presenceFile] = await Promise.all([
+          brainDir ? info(join(brainDir, ".system_generated", "logs", "transcript.jsonl"), false) : Promise.resolve(null),
+          annotationFiles.has(annotationName) ? info(join(root.real, "annotations", annotationName), false) : Promise.resolve(null),
+          presenceFiles.has(presenceName) ? info(join(root.real, "presence", presenceName), false) : Promise.resolve(null),
+        ]);
         // Treat a conversation as active when any transcript, annotation, history prompt (e.g.
         // failed/region-blocked first turn), summary/FTS metadata, or non-empty steps table exists.
         let hasActivity = Boolean(
@@ -396,7 +418,7 @@ export class Scanner {
           history,
           isShell: !hasActivity,
         });
-      }
+      });
     }
 
     let done = 0;

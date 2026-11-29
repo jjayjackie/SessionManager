@@ -5,8 +5,8 @@ import { z } from "zod";
 import { FileKindSchema, ProviderSchema, TRASH_ID, type ProviderId, type ReasonCode, type TrashEntry } from "../shared/schema";
 import type { PlannedFile } from "./artifacts";
 import type { AgentRoot } from "./roots";
-import { assertContained, assertRestorable, resolveRelative, treeSize, UnsafePathError } from "./safety";
-import { restoreToAntigravityIndex, restoreToCodexIndex, restoreToIndex } from "./sessions-index";
+import { assertContained, assertRestorable, mapConcurrent, resolveRelative, treeSize, UnsafePathError } from "./safety";
+import { restoreToAntigravityIndex, restoreToCodexIndex, restoreToIndex, type BatchIndexSession } from "./sessions-index";
 
 /**
  * Recoverable deletion across Claude Code, Codex, and Antigravity. Each deleted session becomes
@@ -78,8 +78,38 @@ export interface TrashMeta {
   projectDir: string;
 }
 
+export interface RestoreOptions {
+  indexBatch?: BatchIndexSession;
+  realpathCache?: Map<string, Promise<string>>;
+}
+
 export class Trash {
+  private dirReady = false;
+  private readonly entryCache = new Map<string, { entry: TrashEntry; mtimeMs: number; size: number }>();
+
   constructor(readonly dir: string, private readonly now: () => number = Date.now) {}
+
+  private async ensureDir(): Promise<void> {
+    if (this.dirReady) return;
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    this.dirReady = true;
+  }
+
+  private manifestToEntry(name: string, manifest: Manifest): TrashEntry {
+    return {
+      trashId: name,
+      provider: manifest.provider,
+      sessionId: manifest.sessionId,
+      title: manifest.title,
+      cwd: manifest.cwd,
+      rootPath: manifest.rootPath,
+      projectDirectory: manifest.projectDir,
+      deletedAt: manifest.deletedAt,
+      bytes: manifest.items.reduce((sum, item) => sum + item.bytes, 0),
+      files: manifest.items.length,
+      status: manifest.status === "complete" ? "complete" : "incomplete",
+    };
+  }
 
   private entryDir(trashId: string): string {
     if (!TRASH_ID.test(trashId)) throw new OperationError("not_found");
@@ -108,11 +138,16 @@ export class Trash {
    * before anything moves; a failure part-way moves the already-moved items back. `afterMove` runs
    * once all items are in the trash and returns index entries to keep for a later restore.
    */
-  async moveIn(meta: TrashMeta, files: PlannedFile[], afterMove: () => Promise<unknown[]>): Promise<string> {
-    for (const file of files) await assertContained(meta.root.real, file.absolute, meta.provider);
+  async moveIn(
+    meta: TrashMeta,
+    files: PlannedFile[],
+    afterMove: () => Promise<unknown[]>,
+    realpathCache?: Map<string, Promise<string>>,
+  ): Promise<string> {
+    for (const file of files) await assertContained(meta.root.real, file.absolute, meta.provider, realpathCache);
     const trashId = `${this.now()}-${randomBytes(6).toString("hex")}`;
     const entryDir = this.entryDir(trashId);
-    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    await this.ensureDir();
     await mkdir(join(entryDir, "payload"), { recursive: true, mode: 0o700 });
     const manifest: Manifest = {
       version: 2,
@@ -155,7 +190,16 @@ export class Trash {
     } catch {
       // The session files are already safely in trash; agents rebuild stale indexes on their own.
     }
-    await this.writeManifest(trashId, { ...manifest, status: "complete", indexEntries });
+    const finalManifest: Manifest = { ...manifest, status: "complete", indexEntries };
+    await this.writeManifest(trashId, finalManifest);
+    try {
+      const stat = await lstat(join(entryDir, "manifest.json"));
+      if (stat.isFile()) {
+        this.entryCache.set(trashId, { entry: this.manifestToEntry(trashId, finalManifest), mtimeMs: stat.mtimeMs, size: stat.size });
+      }
+    } catch {
+      // Cache population is best-effort.
+    }
     return trashId;
   }
 
@@ -164,36 +208,51 @@ export class Trash {
     try {
       names = await readdir(this.dir);
     } catch {
+      this.entryCache.clear();
       return { entries: [], bytes: 0 };
     }
-    const entries: TrashEntry[] = [];
-    for (const name of names) {
-      if (!TRASH_ID.test(name)) continue;
+    const validNames = names.filter((name) => TRASH_ID.test(name));
+    const validSet = new Set(validNames);
+    for (const cachedId of this.entryCache.keys()) {
+      if (!validSet.has(cachedId)) this.entryCache.delete(cachedId);
+    }
+    const loaded = await mapConcurrent(validNames, 32, async (name): Promise<TrashEntry | null> => {
+      const manifestPath = join(this.dir, name, "manifest.json");
+      const cached = this.entryCache.get(name);
+      if (cached) {
+        try {
+          const stat = await lstat(manifestPath);
+          if (stat.isFile() && stat.mtimeMs === cached.mtimeMs && stat.size === cached.size) {
+            return cached.entry;
+          }
+        } catch {
+          // Fall through to full read/invalid detection.
+        }
+        this.entryCache.delete(name);
+      }
       try {
         const manifest = await this.readManifest(name);
-        entries.push({
-          trashId: name,
-          provider: manifest.provider,
-          sessionId: manifest.sessionId,
-          title: manifest.title,
-          cwd: manifest.cwd,
-          rootPath: manifest.rootPath,
-          projectDirectory: manifest.projectDir,
-          deletedAt: manifest.deletedAt,
-          bytes: manifest.items.reduce((sum, item) => sum + item.bytes, 0),
-          files: manifest.items.length,
-          status: manifest.status === "complete" ? "complete" : "incomplete",
-        });
+        const entry = this.manifestToEntry(name, manifest);
+        if (manifest.status === "complete") {
+          try {
+            const stat = await lstat(manifestPath);
+            if (stat.isFile()) this.entryCache.set(name, { entry, mtimeMs: stat.mtimeMs, size: stat.size });
+          } catch {
+            // Cache population is best-effort.
+          }
+        }
+        return entry;
       } catch {
+        this.entryCache.delete(name);
         let bytes = 0;
         try {
           bytes = (await treeSize(join(this.dir, name))).bytes;
         } catch {
           // Vanished while listing.
-          continue;
+          return null;
         }
         const deletedAt = new Date(Number(name.slice(0, 13))).toISOString();
-        entries.push({
+        return {
           trashId: name,
           provider: "claude",
           sessionId: "",
@@ -205,16 +264,23 @@ export class Trash {
           bytes,
           files: 0,
           status: "invalid",
-        });
+        };
       }
-    }
+    });
+    const entries = loaded.filter((entry): entry is TrashEntry => entry !== null);
     entries.sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
     return { entries, bytes: entries.reduce((sum, entry) => sum + entry.bytes, 0) };
   }
 
   /** Restores every item of an entry, or nothing when any target already exists. */
-  async restore(trashId: string, roots: AgentRoot[]): Promise<Manifest> {
-    const manifest = await this.readManifest(trashId);
+  async restore(trashId: string, roots: AgentRoot[], options: RestoreOptions = {}): Promise<Manifest> {
+    let manifest: Manifest;
+    try {
+      manifest = await this.readManifest(trashId);
+    } catch (error) {
+      this.entryCache.delete(trashId);
+      throw error;
+    }
     const root = roots.find((candidate) => candidate.provider === manifest.provider && candidate.real === manifest.rootPath);
     if (!root) throw new OperationError("root_unavailable");
     const entryDir = this.entryDir(trashId);
@@ -223,7 +289,7 @@ export class Trash {
       let target: string;
       try {
         target = resolveRelative(root.real, item.rel);
-        await assertRestorable(root.real, target, manifest.provider);
+        await assertRestorable(root.real, target, manifest.provider, options.realpathCache);
       } catch {
         throw new OperationError("unsafe_path");
       }
@@ -235,7 +301,7 @@ export class Trash {
     const moved: { from: string; to: string }[] = [];
     try {
       for (const item of plan) {
-        await assertRestorable(root.real, item.to, manifest.provider);
+        await assertRestorable(root.real, item.to, manifest.provider, options.realpathCache);
         await mkdir(dirname(item.to), { recursive: true });
         await movePath(item.from, item.to);
         moved.push(item);
@@ -252,24 +318,34 @@ export class Trash {
       throw new OperationError(error instanceof UnsafePathError ? "unsafe_path" : "io_error", String(error));
     }
     try {
+      const batch = options.indexBatch;
       if (manifest.provider === "claude") {
-        await restoreToIndex(join(root.real, "projects", manifest.projectDir), manifest.sessionId, manifest.indexEntries);
+        const projectPath = join(root.real, "projects", manifest.projectDir);
+        if (batch) await batch.restoreClaude(projectPath, manifest.sessionId, manifest.indexEntries);
+        else await restoreToIndex(projectPath, manifest.sessionId, manifest.indexEntries);
       } else if (manifest.provider === "codex") {
-        await restoreToCodexIndex(root.real, manifest.sessionId, manifest.indexEntries);
+        if (batch) await batch.restoreCodex(root.real, manifest.sessionId, manifest.indexEntries);
+        else await restoreToCodexIndex(root.real, manifest.sessionId, manifest.indexEntries);
       } else {
-        await restoreToAntigravityIndex(root.real, manifest.sessionId, manifest.indexEntries);
+        if (batch) await batch.restoreAntigravity(root.real, manifest.sessionId, manifest.indexEntries);
+        else await restoreToAntigravityIndex(root.real, manifest.sessionId, manifest.indexEntries);
       }
     } catch {
       // Native tools rebuild stale indexes from session files when needed.
     }
     await rm(entryDir, { recursive: true, force: true });
+    this.entryCache.delete(trashId);
     return manifest;
   }
 
   async purge(trashId: string): Promise<void> {
     const entryDir = this.entryDir(trashId);
-    if (!(await exists(entryDir))) throw new OperationError("not_found");
+    if (!(await exists(entryDir))) {
+      this.entryCache.delete(trashId);
+      throw new OperationError("not_found");
+    }
     await rm(entryDir, { recursive: true, force: true });
+    this.entryCache.delete(trashId);
   }
 
   async ids(): Promise<string[]> {

@@ -20,15 +20,15 @@ import {
 } from "../shared/schema";
 import { clip } from "../shared/format";
 import { readAntigravityPreview } from "./antigravity-parser";
-import { planSession } from "./artifacts";
+import { createPlanContext, planSession } from "./artifacts";
 import { readCodexPreview } from "./codex-parser";
 import { codexLockMtime, liveSessionIds, paseoAgentRunning, paseoAgents, processAlive, type AliveCheck, type PaseoAgent } from "./live";
 import { readPreview } from "./parser";
 import { discoverRoots, paseoHome, type AgentRoot } from "./roots";
 import { Scanner, sessionIdLookupKey, type CatalogSession, type ScanResult } from "./scanner";
-import { removeFromAntigravityIndex, removeFromCodexIndex, removeFromIndex } from "./sessions-index";
+import { BatchIndexSession } from "./sessions-index";
 import { OperationError, Trash } from "./trash";
-import { UnsafePathError } from "./safety";
+import { mapConcurrent, UnsafePathError } from "./safety";
 
 export const RECENT_MS = 90_000;
 const STALE_MS = 15_000;
@@ -582,24 +582,85 @@ export class SessionManager {
     return this.now() - newestMs < this.recentMs;
   }
 
-  async previewDelete(keys: string[]): Promise<PreviewOutput> {
-    const catalog = await this.fresh();
-    const items: PreviewItem[] = [];
-    const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
-    const uniqueKeys = [...new Set(keys)];
-    const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
-    const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+  private async catalogForKeys(keys: readonly string[]): Promise<Catalog> {
+    if (this.catalog && this.now() - this.catalog.scannedAt < STALE_MS && keys.every((key) => this.catalog!.sessions.has(key))) {
+      return this.catalog;
+    }
+    return this.fresh();
+  }
 
-    for (const key of uniqueKeys) {
-      const session = catalog.sessions.get(key);
-      if (!session) {
-        items.push({ key, provider: "claude", title: "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" });
+  private rebuildCatalogFromRemaining(catalog: Catalog, deletedKeys: ReadonlySet<string>): Catalog {
+    const indexed: IndexedSession[] = [];
+    const byProvider = emptyProviderCounts();
+    const countByRoot = new Map<string, number>();
+    const allProjectKeys = new Set<string>();
+    let totalBytes = 0;
+    let damagedCount = 0;
+    let shellCount = 0;
+    let shellBytes = 0;
+
+    for (const entry of catalog.indexed) {
+      if (deletedKeys.has(entry.session.key)) continue;
+      const lookup = sessionIdLookupKey(entry.session.provider, entry.session.sessionId);
+      const nextDup = (catalog.bySessionId.get(lookup)?.length ?? 0) > 1;
+      const updated = entry.summary.duplicateId === nextDup ? entry : { ...entry, summary: { ...entry.summary, duplicateId: nextDup } };
+      indexed.push(updated);
+      if (entry.session.isShell) {
+        shellCount += 1;
+        shellBytes += updated.summary.bytes;
         continue;
       }
-      const plan = await planSession(session, catalog);
+      byProvider[entry.session.provider] += 1;
+      countByRoot.set(entry.session.root.id, (countByRoot.get(entry.session.root.id) ?? 0) + 1);
+      allProjectKeys.add(entry.session.projectKey);
+      totalBytes += updated.summary.bytes;
+      if (updated.summary.health === "damaged") damagedCount += 1;
+    }
+
+    const rootInfos: RootInfo[] = catalog.roots.map((root) => ({
+      id: root.id,
+      provider: root.provider,
+      path: root.real,
+      isDefault: root.isDefault,
+      source: root.source,
+      available: root.available,
+      sessions: countByRoot.get(root.id) ?? 0,
+    }));
+
+    return {
+      ...catalog,
+      scannedAt: this.now(),
+      indexed,
+      byProvider,
+      rootInfos,
+      totalProjects: allProjectKeys.size,
+      totalBytes,
+      damagedCount,
+      shellCount,
+      shellBytes,
+    };
+  }
+
+  async previewDelete(keys: string[]): Promise<PreviewOutput> {
+    const uniqueKeys = [...new Set(keys)];
+    const catalog = await this.catalogForKeys(uniqueKeys);
+    const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
+    const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
+    const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+    const planCtx = createPlanContext();
+
+    const items = await mapConcurrent(uniqueKeys, 16, async (key): Promise<PreviewItem> => {
+      const session = catalog.sessions.get(key);
+      if (!session) {
+        return { key, provider: "claude", title: "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" };
+      }
+      const plan = await planSession(session, catalog, planCtx);
+      if (plan.files.length === 0) {
+        return { key, provider: session.provider, title: byKey.get(key)?.summary.title ?? "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" };
+      }
       const newest = Math.max(0, ...plan.files.map((file) => file.newestMs));
       const blocked = (await this.blockedNow(session, liveByRoot, agents)) ?? (this.recentlyWritten(newest) ? "recent" : null);
-      items.push({
+      return {
         key,
         provider: session.provider,
         title: byKey.get(key)?.summary.title ?? "",
@@ -607,8 +668,8 @@ export class SessionManager {
         files: plan.files.map((file) => ({ path: file.rel, kind: file.kind, bytes: file.bytes })),
         bytes: plan.files.reduce((sum, file) => sum + file.bytes, 0),
         blocked,
-      });
-    }
+      };
+    });
     const deletable = items.filter((item) => !item.blocked);
     return {
       items,
@@ -620,61 +681,88 @@ export class SessionManager {
 
   async deleteSessions(items: { key: string; fingerprint: string }[]): Promise<OperationOutput> {
     return this.exclusive(async () => {
-      const results: OperationResult[] = [];
       const seen = new Set<string>();
-      // A fresh catalog: another client may have deleted some of these already.
-      const catalog = await this.fresh();
+      const uniqueItems: { key: string; fingerprint: string; index: number }[] = [];
+      for (const item of items) {
+        if (seen.has(item.key)) continue;
+        seen.add(item.key);
+        uniqueItems.push({ key: item.key, fingerprint: item.fingerprint, index: uniqueItems.length });
+      }
+      const catalog = await this.catalogForKeys(uniqueItems.map((item) => item.key));
       const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
-      const targetSessions = items.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
+      const targetSessions = uniqueItems.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
       const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+      const planCtx = createPlanContext();
+      const realpathCache = new Map<string, Promise<string>>();
+      const indexBatch = new BatchIndexSession();
 
-      for (const { key, fingerprint } of items) {
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const session = catalog.sessions.get(key);
-        if (!session) {
-          results.push({ id: key, ok: false, reason: "not_found", trashId: null });
-          continue;
-        }
-        try {
-          const plan = await planSession(session, catalog);
-          if (plan.fingerprint !== fingerprint) throw new OperationError("changed");
-          const blocked = await this.blockedNow(session, liveByRoot, agents);
-          if (blocked) throw new OperationError(blocked);
-          if (this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) throw new OperationError("recent");
-          const summary = byKey.get(key)?.summary;
-          const trashId = await this.trash.moveIn(
-            {
-              key,
-              provider: session.provider,
-              sessionId: session.sessionId,
-              title: summary?.title ?? "",
-              cwd: summary?.cwd ?? session.parsed.cwd,
-              root: session.root,
-              projectDir: session.projectDir,
-            },
-            plan.files,
-            async () => {
-              if (session.provider === "claude") return (await removeFromIndex(session.projectPath, session.sessionId)).removed;
-              if (session.provider === "codex") return (await removeFromCodexIndex(session.root.real, session.sessionId)).removed;
-              return (await removeFromAntigravityIndex(session.root.real, session.sessionId)).removed;
-            },
-          );
-          this.epoch += 1;
-          this.trashCache = null;
-          catalog.sessions.delete(key);
-          const lookup = sessionIdLookupKey(session.provider, session.sessionId);
-          const siblings = (catalog.bySessionId.get(lookup) ?? []).filter((other) => other !== key);
-          if (siblings.length) catalog.bySessionId.set(lookup, siblings);
-          else catalog.bySessionId.delete(lookup);
-          results.push({ id: key, ok: true, reason: null, trashId });
-        } catch (error) {
-          results.push({ id: key, ok: false, reason: reasonOf(error), trashId: null });
-        }
+      // Serialize only duplicate-ID siblings (same provider:sessionId) so shared-artifact retention stays deterministic.
+      const groupMap = new Map<string, { key: string; fingerprint: string; index: number }[]>();
+      for (const item of uniqueItems) {
+        const session = catalog.sessions.get(item.key);
+        const groupKey = session ? sessionIdLookupKey(session.provider, session.sessionId) : `missing:${item.key}`;
+        const bucket = groupMap.get(groupKey);
+        if (bucket) bucket.push(item);
+        else groupMap.set(groupKey, [item]);
+      }
+
+      const results = new Array<OperationResult>(uniqueItems.length);
+      const deletedKeys = new Set<string>();
+      try {
+        await mapConcurrent([...groupMap.values()], 16, async (group) => {
+          for (const { key, fingerprint, index } of group) {
+            const session = catalog.sessions.get(key);
+            if (!session) {
+              results[index] = { id: key, ok: false, reason: "not_found", trashId: null };
+              continue;
+            }
+            try {
+              const plan = await planSession(session, catalog, planCtx);
+              if (plan.files.length === 0) throw new OperationError("not_found");
+              if (plan.fingerprint !== fingerprint) throw new OperationError("changed");
+              const blocked = await this.blockedNow(session, liveByRoot, agents);
+              if (blocked) throw new OperationError(blocked);
+              if (this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) throw new OperationError("recent");
+              const summary = byKey.get(key)?.summary;
+              const trashId = await this.trash.moveIn(
+                {
+                  key,
+                  provider: session.provider,
+                  sessionId: session.sessionId,
+                  title: summary?.title ?? "",
+                  cwd: summary?.cwd ?? session.parsed.cwd,
+                  root: session.root,
+                  projectDir: session.projectDir,
+                },
+                plan.files,
+                async () => {
+                  if (session.provider === "claude") return (await indexBatch.removeClaude(session.projectPath, session.sessionId)).removed;
+                  if (session.provider === "codex") return (await indexBatch.removeCodex(session.root.real, session.sessionId)).removed;
+                  return (await indexBatch.removeAntigravity(session.root.real, session.sessionId)).removed;
+                },
+                realpathCache,
+              );
+              catalog.sessions.delete(key);
+              const lookup = sessionIdLookupKey(session.provider, session.sessionId);
+              const siblings = (catalog.bySessionId.get(lookup) ?? []).filter((other) => other !== key);
+              if (siblings.length) catalog.bySessionId.set(lookup, siblings);
+              else catalog.bySessionId.delete(lookup);
+              deletedKeys.add(key);
+              results[index] = { id: key, ok: true, reason: null, trashId };
+            } catch (error) {
+              results[index] = { id: key, ok: false, reason: reasonOf(error), trashId: null };
+            }
+          }
+        });
+      } finally {
+        await indexBatch.flush();
+      }
+
+      if (deletedKeys.size > 0) {
+        this.catalog = this.rebuildCatalogFromRemaining(catalog, deletedKeys);
       }
       this.epoch += 1;
       this.trashCache = null;
-      await this.ensureScan();
       return { results };
     });
   }
@@ -688,14 +776,41 @@ export class SessionManager {
   async restore(trashIds: string[]): Promise<OperationOutput> {
     return this.exclusive(async () => {
       const roots = await this.rootsSource();
-      const results: OperationResult[] = [];
-      for (const trashId of [...new Set(trashIds)]) {
+      const uniqueIds = [...new Set(trashIds)];
+      const groupKeys = await mapConcurrent(uniqueIds, 24, async (trashId) => {
         try {
-          await this.trash.restore(trashId, roots);
-          results.push({ id: trashId, ok: true, reason: null, trashId });
-        } catch (error) {
-          results.push({ id: trashId, ok: false, reason: reasonOf(error), trashId });
+          const manifest = await this.trash.readManifest(trashId);
+          return sessionIdLookupKey(manifest.provider, manifest.sessionId);
+        } catch {
+          return `invalid:${trashId}`;
         }
+      });
+
+      // Serialize entries targeting the same provider:sessionId to avoid POSIX rename() races.
+      const groupMap = new Map<string, { trashId: string; index: number }[]>();
+      for (let index = 0; index < uniqueIds.length; index += 1) {
+        const groupKey = groupKeys[index];
+        const bucket = groupMap.get(groupKey);
+        if (bucket) bucket.push({ trashId: uniqueIds[index], index });
+        else groupMap.set(groupKey, [{ trashId: uniqueIds[index], index }]);
+      }
+
+      const indexBatch = new BatchIndexSession();
+      const realpathCache = new Map<string, Promise<string>>();
+      const results = new Array<OperationResult>(uniqueIds.length);
+      try {
+        await mapConcurrent([...groupMap.values()], 16, async (group) => {
+          for (const { trashId, index } of group) {
+            try {
+              await this.trash.restore(trashId, roots, { indexBatch, realpathCache });
+              results[index] = { id: trashId, ok: true, reason: null, trashId };
+            } catch (error) {
+              results[index] = { id: trashId, ok: false, reason: reasonOf(error), trashId };
+            }
+          }
+        });
+      } finally {
+        await indexBatch.flush();
       }
       this.epoch += 1;
       this.trashCache = null;
@@ -707,15 +822,14 @@ export class SessionManager {
   async purge(trashIds: string[], all: boolean): Promise<OperationOutput> {
     return this.exclusive(async () => {
       const ids = all ? await this.trash.ids() : [...new Set(trashIds)];
-      const results: OperationResult[] = [];
-      for (const trashId of ids) {
+      const results = await mapConcurrent(ids, 24, async (trashId): Promise<OperationResult> => {
         try {
           await this.trash.purge(trashId);
-          results.push({ id: trashId, ok: true, reason: null, trashId });
+          return { id: trashId, ok: true, reason: null, trashId };
         } catch (error) {
-          results.push({ id: trashId, ok: false, reason: reasonOf(error), trashId });
+          return { id: trashId, ok: false, reason: reasonOf(error), trashId };
         }
-      }
+      });
       this.trashCache = null;
       return { results };
     });

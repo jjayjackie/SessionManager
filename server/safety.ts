@@ -42,35 +42,76 @@ function within(base: string, path: string): boolean {
   return path === base || isInside(base, path);
 }
 
+/** Runs `fn` over `items` with bounded concurrency while preserving input order. */
+export async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function cachedRealpath(target: string, cache?: Map<string, Promise<string>>): Promise<string> {
+  if (!cache) return realpath(target);
+  const hit = cache.get(target);
+  if (hit) return hit;
+  const promise = realpath(target).catch((error) => {
+    cache.delete(target);
+    throw error;
+  });
+  cache.set(target, promise);
+  return promise;
+}
+
 /**
  * Asserts `absolute` lies below one of the managed top-level folders of `root` (a resolved
  * physical path) and is not itself a symbolic link. The top-level folder may be a symbolic link
  * (for example `projects` moved to another disk); no other link is followed.
  */
-export async function assertContained(root: string, absolute: string, provider: ProviderId = "claude"): Promise<void> {
+export async function assertContained(
+  root: string,
+  absolute: string,
+  provider: ProviderId = "claude",
+  realpathCache?: Map<string, Promise<string>>,
+): Promise<void> {
   const path = resolve(absolute);
-  const base = await realpath(managedTop(provider, root, path));
-  const parent = await realpath(dirname(path));
+  const base = await cachedRealpath(managedTop(provider, root, path), realpathCache);
+  const parent = await cachedRealpath(dirname(path), realpathCache);
   if (!within(base, parent)) throw new UnsafePathError(`Parent escapes the ${provider} directory: ${absolute}`);
   const info = await lstat(path);
   if (info.isSymbolicLink()) throw new UnsafePathError(`Symbolic link refused: ${absolute}`);
 }
 
 /** Asserts a restore target's existing ancestors stay inside the managed folder before any directory is created. */
-export async function assertRestorable(root: string, absolute: string, provider: ProviderId = "claude"): Promise<void> {
+export async function assertRestorable(
+  root: string,
+  absolute: string,
+  provider: ProviderId = "claude",
+  realpathCache?: Map<string, Promise<string>>,
+): Promise<void> {
   const path = resolve(absolute);
   const top = managedTop(provider, root, path);
   let base: string;
   try {
-    base = await realpath(top);
+    base = await cachedRealpath(top, realpathCache);
   } catch {
-    if ((await realpath(root)) !== root) throw new UnsafePathError(`${provider} directory moved: ${root}`);
+    if ((await cachedRealpath(root, realpathCache)) !== root) throw new UnsafePathError(`${provider} directory moved: ${root}`);
     return; // The folder is gone entirely; it is recreated as a plain directory.
   }
   let ancestor = dirname(path);
   for (;;) {
     try {
-      const real = await realpath(ancestor);
+      const real = await cachedRealpath(ancestor, realpathCache);
       if (!within(base, real)) throw new UnsafePathError(`Parent escapes the ${provider} directory: ${absolute}`);
       return;
     } catch (error) {
