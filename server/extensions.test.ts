@@ -176,7 +176,8 @@ describe("ExtensionManager (Claude Code, Codex, Antigravity)", () => {
       assert.equal(repoOff.ok, true);
       assert.equal(repoOff.item?.enabled, false);
 
-      const projSkill = projList.items.find((i) => i.name === "proj-skill" && i.scope === "project")!;
+      const projList2 = await mgr.list(ExtensionListInputSchema.parse({ projectPath: sb.project }));
+      const projSkill = projList2.items.find((i) => i.name === "proj-skill" && i.scope === "project")!;
       assert.ok(projSkill);
       const pSkOff = await mgr.toggle({ id: projSkill.id, enabled: false, revision: projSkill.revision, projectPath: sb.project });
       assert.equal(pSkOff.ok, true);
