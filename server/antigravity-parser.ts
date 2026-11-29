@@ -1,19 +1,23 @@
 import { createReadStream } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { clip } from "../shared/format";
 import { emptyTranscript, MAX_SEARCH_TEXT, type ParsedTranscript, type PreviewMessage } from "./parser";
-import { querySqliteReadOnly } from "./sqlite";
+import { SAFE_SEGMENT } from "./safety";
+import { querySqliteReadOnly, querySqliteReadOnlyResult } from "./sqlite";
 
 /**
- * Reads Antigravity conversation metadata from `conversation_summaries.db` (read-only via Node's
- * built-in `node:sqlite` when available) merged with `cache/conversation_metadata.json`, and
- * streams per-conversation logs (`brain/<id>/.system_generated/logs/transcript.jsonl`).
+ * Reads Antigravity conversation metadata from `conversation_summaries.db` (including
+ * `conversations_fts` user text, read-only via Node's built-in `node:sqlite`), merged with
+ * `cache/conversation_metadata.json` and `history.jsonl`, and streams per-conversation logs
+ * (`brain/<id>/.system_generated/logs/transcript.jsonl`).
  */
 
 const MAX_PROMPT = 400;
+const MAX_HISTORY_PROMPTS = 8;
+const NAV_COMMANDS = new Set(["/resume", "/switch", "/exit", "/quit"]);
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -55,12 +59,34 @@ export interface AntigravityMeta {
   agentName: string;
   internal: boolean;
   running: boolean;
+  ftsUserBody: string;
 }
 
-function parseTimestamp(raw: string): string | null {
+export interface AntigravityHistoryEntry {
+  firstPrompt: string;
+  lastPrompt: string;
+  cwd: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  prompts: { text: string; timestamp: string | null }[];
+}
+
+export interface AntigravityMetadataResult {
+  map: Map<string, AntigravityMeta>;
+  summariesDbFailed: boolean;
+}
+
+function parseTimestamp(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  if (typeof raw !== "string") return null;
   if (!raw || raw.startsWith("0001-01-01")) return null;
   const iso = raw.includes("T") ? raw : raw.replace(" ", "T");
-  return Number.isNaN(Date.parse(iso)) ? null : new Date(Date.parse(iso)).toISOString();
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
 }
 
 function parseWorkspaceUrisJson(raw: string): string {
@@ -82,38 +108,144 @@ function isRunningStatus(status: string, notFullyIdle: unknown): boolean {
   return /RUNNING|WAITING|ACTIVE/i.test(status);
 }
 
-async function readSummariesDb(rootReal: string): Promise<Map<string, AntigravityMeta>> {
-  const result = new Map<string, AntigravityMeta>();
-  const rows = await querySqliteReadOnly(
-    join(rootReal, "conversation_summaries.db"),
-    "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle, project_id, agent_name FROM conversation_summaries",
-  );
-  if (!rows) return result;
-  for (const row of rows) {
-    const id = str(row.conversation_id);
-    if (!id) continue;
-    result.set(id, {
-      title: str(row.title),
-      preview: str(row.preview),
-      cwd: parseWorkspaceUrisJson(str(row.workspace_uris)),
-      updatedAt: parseTimestamp(str(row.last_modified_time)),
-      numSteps: typeof row.step_count === "number" ? row.step_count : 0,
-      projectId: str(row.project_id),
-      agentName: str(row.agent_name),
-      internal: false,
-      running: isRunningStatus(str(row.status), row.not_fully_idle),
-    });
+function isPureNavCommand(text: string): boolean {
+  const firstToken = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+  return NAV_COMMANDS.has(firstToken);
+}
+
+/**
+ * Streams `<rootReal>/history.jsonl` and aggregates per-conversation user inputs. This recovers
+ * real conversations where the user sent a prompt (e.g. "hi") that failed before step 1 completed
+ * (region/network/quota error), so `conversation_summaries.db` stayed at `step_count = 0`.
+ */
+export async function readAntigravityHistory(rootReal: string): Promise<Map<string, AntigravityHistoryEntry>> {
+  const result = new Map<string, AntigravityHistoryEntry>();
+  const path = join(rootReal, "history.jsonl");
+  try {
+    const info = await lstat(path);
+    if (!info.isFile()) return result;
+  } catch {
+    return result;
+  }
+
+  const stream = createReadStream(path, { encoding: "utf8" });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const raw of lines) {
+      if (!raw.trim()) continue;
+      let o: Record<string, unknown>;
+      try {
+        o = object(JSON.parse(raw));
+      } catch {
+        continue;
+      }
+      const conversationId = str(o.conversationId).trim();
+      if (!conversationId || !SAFE_SEGMENT.test(conversationId)) continue;
+      const display = str(o.display).trim();
+      if (!display) continue;
+      const cwd = str(o.workspace).trim();
+      const ts = parseTimestamp(o.timestamp);
+      const navOnly = isPureNavCommand(display);
+
+      let entry = result.get(conversationId);
+      if (!entry) {
+        entry = { firstPrompt: "", lastPrompt: "", cwd: "", startedAt: null, endedAt: null, prompts: [] };
+        result.set(conversationId, entry);
+      }
+      if (cwd && !entry.cwd) entry.cwd = cwd;
+      if (ts) {
+        if (!entry.startedAt || ts < entry.startedAt) entry.startedAt = ts;
+        if (!entry.endedAt || ts > entry.endedAt) entry.endedAt = ts;
+      }
+
+      const clipped = clip(display, MAX_PROMPT);
+      if (!navOnly) {
+        if (!entry.firstPrompt || isPureNavCommand(entry.firstPrompt)) entry.firstPrompt = clipped;
+        entry.lastPrompt = clipped;
+      } else if (!entry.firstPrompt) {
+        entry.firstPrompt = clipped;
+        entry.lastPrompt = clipped;
+      }
+
+      if (entry.prompts.length < MAX_HISTORY_PROMPTS) {
+        if (!navOnly || entry.prompts.length === 0) entry.prompts.push({ text: clipped, timestamp: ts });
+      }
+    }
+  } catch {
+    // Ignore read errors; history is supplemental.
+  } finally {
+    lines.close();
+    stream.destroy();
   }
   return result;
 }
 
-export async function readAntigravityMetadata(rootReal: string): Promise<Map<string, AntigravityMeta>> {
-  const result = await readSummariesDb(rootReal);
+async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataResult> {
+  const result = new Map<string, AntigravityMeta>();
+  const dbPath = join(rootReal, "conversation_summaries.db");
+  const { rows, failed } = await querySqliteReadOnlyResult(
+    dbPath,
+    "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle, project_id, agent_name FROM conversation_summaries",
+  );
+  if (rows) {
+    for (const row of rows) {
+      const id = str(row.conversation_id);
+      if (!id) continue;
+      result.set(id, {
+        title: str(row.title),
+        preview: str(row.preview),
+        cwd: parseWorkspaceUrisJson(str(row.workspace_uris)),
+        updatedAt: parseTimestamp(str(row.last_modified_time)),
+        numSteps: typeof row.step_count === "number" ? row.step_count : 0,
+        projectId: str(row.project_id),
+        agentName: str(row.agent_name),
+        internal: false,
+        running: isRunningStatus(str(row.status), row.not_fully_idle),
+        ftsUserBody: "",
+      });
+    }
+  }
+
+  // Pull FTS user prompt text when present so short sessions without transcript.jsonl keep real prompts.
+  const ftsRows = await querySqliteReadOnly(
+    dbPath,
+    "SELECT conversation_id, user_body FROM conversations_fts WHERE user_body IS NOT NULL AND user_body != ''",
+  );
+  if (ftsRows) {
+    for (const row of ftsRows) {
+      const id = str(row.conversation_id);
+      const body = str(row.user_body).trim();
+      if (!id || !body) continue;
+      const existing = result.get(id);
+      if (existing) {
+        if (!existing.ftsUserBody) existing.ftsUserBody = clip(body, MAX_PROMPT);
+      } else {
+        result.set(id, {
+          title: "",
+          preview: "",
+          cwd: "",
+          updatedAt: null,
+          numSteps: 0,
+          projectId: "",
+          agentName: "",
+          internal: false,
+          running: false,
+          ftsUserBody: clip(body, MAX_PROMPT),
+        });
+      }
+    }
+  }
+
+  return { map: result, summariesDbFailed: failed };
+}
+
+export async function readAntigravityMetadataDetailed(rootReal: string): Promise<AntigravityMetadataResult> {
+  const { map: result, summariesDbFailed } = await readSummariesDb(rootReal);
   let raw: unknown;
   try {
     raw = JSON.parse(await readFile(join(rootReal, "cache", "conversation_metadata.json"), "utf8"));
   } catch {
-    return result;
+    return { map: result, summariesDbFailed };
   }
   const conversations = object(object(raw).conversations);
   for (const [id, entry] of Object.entries(conversations)) {
@@ -131,9 +263,33 @@ export async function readAntigravityMetadata(rootReal: string): Promise<Map<str
       agentName: str(summary.AgentName) || existing?.agentName || "",
       internal: Boolean(summary.Internal),
       running: existing?.running ?? false,
+      ftsUserBody: existing?.ftsUserBody ?? "",
     });
   }
-  return result;
+  return { map: result, summariesDbFailed };
+}
+
+export async function readAntigravityMetadata(rootReal: string): Promise<Map<string, AntigravityMeta>> {
+  return (await readAntigravityMetadataDetailed(rootReal)).map;
+}
+
+/** Fast read-only probe used only when summaries metadata is missing/failed for a non-shell DB file. */
+export async function probeAntigravityDbSteps(dbPath: string): Promise<number> {
+  const rows = await querySqliteReadOnly(dbPath, "SELECT COUNT(*) AS count FROM steps");
+  const count = rows?.[0]?.count;
+  return typeof count === "number" && Number.isFinite(count) ? count : 0;
+}
+
+/** Synthesizes user preview messages from `history.jsonl` / `conversations_fts` when `transcript.jsonl` is absent. */
+export function fallbackAntigravityPreview(history?: AntigravityHistoryEntry, meta?: AntigravityMeta): PreviewMessage[] {
+  if (history && history.prompts.length > 0) {
+    return history.prompts.map((item) => ({ role: "user", text: item.text, timestamp: item.timestamp }));
+  }
+  const text = meta?.ftsUserBody || meta?.preview || "";
+  if (text.trim()) {
+    return [{ role: "user", text: clip(text.trim(), 600), timestamp: meta?.updatedAt ?? null }];
+  }
+  return [];
 }
 
 class SearchBuffer {
@@ -216,7 +372,7 @@ export class AntigravityTranscriptAccumulator {
     }
   }
 
-  finish(sessionId: string, meta?: AntigravityMeta): ParsedAntigravityTranscript {
+  finish(sessionId: string, meta?: AntigravityMeta, history?: AntigravityHistoryEntry): ParsedAntigravityTranscript {
     const r = this.result;
     r.sessionIds = [sessionId];
     r.models = [...this.models].sort();
@@ -224,15 +380,39 @@ export class AntigravityTranscriptAccumulator {
       if (meta.title) r.aiTitle = meta.title;
       if (meta.cwd && !r.cwd) r.cwd = meta.cwd;
       if (meta.preview && !r.summary) r.summary = meta.preview;
+      if (meta.ftsUserBody && !r.firstPrompt) r.firstPrompt = clip(meta.ftsUserBody, MAX_PROMPT);
       if (meta.updatedAt && (!r.endedAt || meta.updatedAt > r.endedAt)) r.endedAt = meta.updatedAt;
     }
-    this.search.add([r.aiTitle, r.summary, r.firstPrompt, r.lastPrompt].filter(Boolean).join("\n"));
+    if (history) {
+      if (history.firstPrompt && !r.firstPrompt) r.firstPrompt = history.firstPrompt;
+      if (history.lastPrompt && !r.lastPrompt) r.lastPrompt = history.lastPrompt;
+      if (history.cwd && !r.cwd) r.cwd = history.cwd;
+      if (history.startedAt && (!r.startedAt || history.startedAt < r.startedAt)) r.startedAt = history.startedAt;
+      if (history.endedAt && (!r.endedAt || history.endedAt > r.endedAt)) r.endedAt = history.endedAt;
+    }
+    this.search.add(
+      [
+        r.aiTitle,
+        r.summary,
+        r.firstPrompt,
+        r.lastPrompt,
+        meta?.ftsUserBody ?? "",
+        ...(history?.prompts.map((item) => item.text) ?? []),
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
     r.searchText = this.search.toString();
     return { parsed: r, subagentCount: this.subagentCount };
   }
 }
 
-export async function parseAntigravityTranscript(path: string, sessionId: string, meta?: AntigravityMeta): Promise<ParsedAntigravityTranscript> {
+export async function parseAntigravityTranscript(
+  path: string,
+  sessionId: string,
+  meta?: AntigravityMeta,
+  history?: AntigravityHistoryEntry,
+): Promise<ParsedAntigravityTranscript> {
   const accumulator = new AntigravityTranscriptAccumulator();
   const stream = createReadStream(path, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
@@ -242,12 +422,12 @@ export async function parseAntigravityTranscript(path: string, sessionId: string
     lines.close();
     stream.destroy();
   }
-  return accumulator.finish(sessionId, meta);
+  return accumulator.finish(sessionId, meta, history);
 }
 
-export function metadataOnlyTranscript(sessionId: string, meta?: AntigravityMeta): ParsedAntigravityTranscript {
+export function metadataOnlyTranscript(sessionId: string, meta?: AntigravityMeta, history?: AntigravityHistoryEntry): ParsedAntigravityTranscript {
   const accumulator = new AntigravityTranscriptAccumulator();
-  return accumulator.finish(sessionId, meta);
+  return accumulator.finish(sessionId, meta, history);
 }
 
 export async function readAntigravityPreview(path: string, head = 4, tail = 4, max = 600): Promise<PreviewMessage[]> {

@@ -2,6 +2,7 @@
   "app": {
     "title": "SessionManager",
     "open": "Open SessionManager",
+    "openExtensions": "Open Extensions (Skills, MCP & Plugins)",
     "sidebar": "SessionManager"
   },
   "provider": {
@@ -22,13 +23,15 @@
     "projects": "Projects",
     "storage": "Storage",
     "active": "Active",
-    "damaged": "Damaged"
+    "damaged": "Damaged",
+    "shells": "Unstarted shells"
   },
   "toolbar": {
     "search": "Search titles, prompts, replies, paths, or IDs",
     "clearSearch": "Clear search",
     "refresh": "Refresh",
     "sessions": "Sessions",
+    "extensions": "Extensions",
     "trash": "Trash ({{count}})"
   },
   "filter": {
@@ -56,6 +59,7 @@
     "descending": "Descending",
     "pageSize": "{{count}} / page",
     "perPage": "Rows",
+    "shells": "Shells ({{count}})",
     "reset": "Reset"
   },
   "projects": {
@@ -133,7 +137,7 @@
     "checking": "Verifying sessions on host",
     "summary_one": "{{count}} session ({{files}} files, {{size}}) will move to the trash.",
     "summary_other": "{{count}} sessions ({{files}} files, {{size}}) will move to the trash.",
-    "note": "Trashed sessions are removed from agent resume indexes and can be restored anytime. Settings, credentials, prompt history, skills, MCP configuration, shared databases, project memory, and source code are never touched.",
+    "note": "Trashed sessions are removed from agent resume indexes and can be restored anytime. Credentials, prompt history, shared databases, project memory, and source code are never touched.",
     "skipped": "Skipped",
     "nothing": "None of the selected sessions can be deleted right now.",
     "confirm_one": "Move {{count}} session to trash",
@@ -166,6 +170,108 @@
     "selectAll": "Select all",
     "restoreSelected": "Restore selected",
     "purgeSelected": "Delete selected permanently"
+  },
+  "ext": {
+    "telemetryEnabled": "Enabled",
+    "kindAll": "All",
+    "kind": {
+      "skill": "Skills",
+      "mcp": "MCP",
+      "plugin": "Plugins"
+    },
+    "scopeLabel": "Scope",
+    "scopeGlobalOnly": "Global (User)",
+    "scope": {
+      "global": "Global",
+      "project": "Project",
+      "local": "Local",
+      "builtin": "Built-in",
+      "plugin": "Plugin"
+    },
+    "viaPlugin": "Plugin: {{name}}",
+    "statusLabel": "State",
+    "statusAll": "All",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "readonly": "Read-only",
+    "searchPlaceholder": "Search skills, MCP servers, plugins, commands, or paths",
+    "emptyFiltered": "No extensions match the current filters.",
+    "emptyHost": "No Claude Code, Codex, or Antigravity skills, MCP servers, or plugins found on this host.",
+    "detailTitle": "Extension details",
+    "detailPlaceholder": "Select a skill, MCP server, or plugin to inspect its redacted config, paths, and toggle mechanism.",
+    "detailMeta": "Configuration",
+    "version": "Version",
+    "author": "Author",
+    "marketplace": "Marketplace",
+    "transport": "Transport",
+    "command": "Command",
+    "endpoint": "Endpoint (redacted)",
+    "envKeys": "Environment variable keys",
+    "headerKeys": "HTTP header keys",
+    "enabledTools": "Allowed tools",
+    "disabledTools": "Blocked tools",
+    "parentPlugin": "Provided by plugin",
+    "openParentPlugin": "Inspect plugin",
+    "bundledComponents": "Bundled components",
+    "bundledSkillsCount_one": "{{count}} skill",
+    "bundledSkillsCount_other": "{{count}} skills",
+    "bundledMcpsCount_one": "{{count}} MCP",
+    "bundledMcpsCount_other": "{{count}} MCPs",
+    "paths": "Paths",
+    "configPath": "Managed config / target",
+    "sourcePath": "Source definition",
+    "mechanism": {
+      "native-config": "Native declarative config flag",
+      "native-exclude": "Native skills.json exclude list",
+      "stash-dir": "Controlled disabled-skills stash (reversible)",
+      "stash-mcp": "Protected 0600 MCP stash (reversible)",
+      "permissions-deny": "Project settings.local.json permissions.deny",
+      "plugin-bundled": "Managed by parent plugin",
+      "readonly": "Read-only item"
+    },
+    "restart": {
+      "new-session": "Start a new session to apply.",
+      "reload-skills": "Run /skills reload or start a new session.",
+      "reload-mcp": "Reconnect via /mcp or start a new session.",
+      "immediate": "Applies immediately."
+    },
+    "readonlyReason": {
+      "builtin": "Built-in system skill; read-only.",
+      "plugin_bundled": "Bundled inside a plugin. Toggle the parent plugin instead.",
+      "project_git_readonly": "Workspace skill tracked inside a project folder; kept read-only to avoid dirtying Git.",
+      "corrupt_config": "Target config file has syntax errors and cannot be modified safely."
+    },
+    "toggledOn": "Enabled {{name}}. {{hint}}",
+    "toggledOff": "Disabled {{name}}. {{hint}}",
+    "toggleFailed": "Could not update extension state.",
+    "loadError": "Could not load extensions: {{message}}",
+    "backupsButton": "Snapshots ({{count}})",
+    "backupsTitle": "Configuration snapshots",
+    "backupsLocation": "Snapshot folder: {{path}}",
+    "backupsEmpty": "No configuration snapshots recorded yet.",
+    "backupAction": {
+      "enable": "Enable",
+      "disable": "Disable",
+      "rollback": "Rollback"
+    },
+    "rollback": "Rollback",
+    "rollbackConfirm": "Confirm restore",
+    "rollbackDone": "Restored snapshot before changing {{name}}.",
+    "rollbackFailed": "Could not restore snapshot."
+  },
+  "extReason": {
+    "not_found": "Extension not found on this host.",
+    "readonly": "This extension is read-only.",
+    "conflict": "Configuration changed externally. Refresh and try again.",
+    "unsafe_path": "Target path failed allowlist or symlink safety checks.",
+    "corrupt_config": "Target configuration file is malformed and was not overwritten.",
+    "io_error": "Filesystem error while updating configuration.",
+    "backup_not_found": "Backup snapshot no longer exists."
+  },
+  "extWarning": {
+    "corrupt_config": "{{provider}} config has syntax errors and is locked read-only: {{path}}",
+    "unreadable_config": "Cannot read {{provider}} config: {{path}}",
+    "features_disabled": "{{provider}} has global plugin feature flags disabled in {{path}}."
   },
   "reason": {
     "running": "An active agent process or open database lock is using this session.",

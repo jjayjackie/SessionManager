@@ -2,6 +2,7 @@
   "app": {
     "title": "SessionManager",
     "open": "打开 SessionManager",
+    "openExtensions": "打开扩展管理（Skills / MCP / Plugins）",
     "sidebar": "SessionManager"
   },
   "provider": {
@@ -22,13 +23,15 @@
     "projects": "项目",
     "storage": "占用",
     "active": "使用中",
-    "damaged": "已损坏"
+    "damaged": "已损坏",
+    "shells": "未启动空壳"
   },
   "toolbar": {
     "search": "搜索标题、提问、回复、路径或 ID",
     "clearSearch": "清除搜索",
     "refresh": "刷新",
     "sessions": "会话",
+    "extensions": "扩展",
     "trash": "回收站 ({{count}})"
   },
   "filter": {
@@ -56,6 +59,7 @@
     "descending": "降序",
     "pageSize": "{{count}} 条/页",
     "perPage": "每页",
+    "shells": "空壳 ({{count}})",
     "reset": "重置"
   },
   "projects": {
@@ -126,7 +130,7 @@
     "title": "移入回收站",
     "checking": "正在主机上校验会话状态",
     "summary_other": "将把 {{count}} 个会话（共 {{files}} 个文件，{{size}}）移入回收站。",
-    "note": "移入回收站后会同步清理对应恢复索引，可随时恢复。设置、登录凭据、提问历史、Skills、MCP 配置、共享数据库、项目记忆和项目源码绝不会被改动。",
+    "note": "移入回收站后会同步清理对应恢复索引，可随时恢复。登录凭据、提问历史、共享数据库、项目记忆和项目源码绝不会被改动。",
     "skipped": "已跳过",
     "nothing": "所选会话当前均无法删除。",
     "confirm_other": "将 {{count}} 个会话移入回收站",
@@ -153,6 +157,106 @@
     "selectAll": "全选",
     "restoreSelected": "恢复所选",
     "purgeSelected": "永久删除所选"
+  },
+  "ext": {
+    "telemetryEnabled": "已启用",
+    "kindAll": "全部",
+    "kind": {
+      "skill": "Skills",
+      "mcp": "MCP",
+      "plugin": "Plugins"
+    },
+    "scopeLabel": "作用域",
+    "scopeGlobalOnly": "全局 (用户)",
+    "scope": {
+      "global": "全局",
+      "project": "项目",
+      "local": "本地",
+      "builtin": "内置",
+      "plugin": "插件提供"
+    },
+    "viaPlugin": "插件：{{name}}",
+    "statusLabel": "状态",
+    "statusAll": "全部",
+    "enabled": "已启用",
+    "disabled": "已禁用",
+    "readonly": "只读",
+    "searchPlaceholder": "搜索 Skills、MCP 服务、插件、命令或路径",
+    "emptyFiltered": "没有符合当前筛选条件的扩展项。",
+    "emptyHost": "此主机上尚未发现 Claude Code、Codex 或 Antigravity 的 Skill、MCP 或插件。",
+    "detailTitle": "扩展详情",
+    "detailPlaceholder": "选择一个 Skill、MCP 服务或插件以查看脱敏配置、文件路径与开关机制。",
+    "detailMeta": "配置信息",
+    "version": "版本",
+    "author": "作者",
+    "marketplace": "来源市场",
+    "transport": "传输方式",
+    "command": "启动命令",
+    "endpoint": "远程地址（已脱敏）",
+    "envKeys": "环境变量键名",
+    "headerKeys": "请求头键名",
+    "enabledTools": "允许的工具",
+    "disabledTools": "禁用的工具",
+    "parentPlugin": "所属插件",
+    "openParentPlugin": "查看所属插件",
+    "bundledComponents": "附带组件",
+    "bundledSkillsCount_other": "{{count}} 个 Skill",
+    "bundledMcpsCount_other": "{{count}} 个 MCP",
+    "paths": "文件路径",
+    "configPath": "管理配置 / 目标路径",
+    "sourcePath": "来源定义",
+    "mechanism": {
+      "native-config": "官方原生声明式配置开关",
+      "native-exclude": "官方 skills.json exclude 清单",
+      "stash-dir": "受控停用目录暂存（可一键还原）",
+      "stash-mcp": "受保护 0600 MCP 暂存区（可一键还原）",
+      "permissions-deny": "项目 settings.local.json permissions.deny 规则",
+      "plugin-bundled": "随所属插件联动控制",
+      "readonly": "只读项"
+    },
+    "restart": {
+      "new-session": "新开会话后生效。",
+      "reload-skills": "运行 /skills reload 或新开会话生效。",
+      "reload-mcp": "通过 /mcp 重连或新开会话生效。",
+      "immediate": "立即生效。"
+    },
+    "readonlyReason": {
+      "builtin": "系统内置 Skill，仅只读展示。",
+      "plugin_bundled": "由插件打包提供，请直接开关所属插件。",
+      "project_git_readonly": "项目工作区内的 Skill，默认只读以避免污染 Git 状态。",
+      "corrupt_config": "目标配置文件存在语法错误，已拒绝写入保护原文件。"
+    },
+    "toggledOn": "已启用 {{name}}。{{hint}}",
+    "toggledOff": "已关闭 {{name}}。{{hint}}",
+    "toggleFailed": "更新扩展状态失败。",
+    "loadError": "无法加载扩展列表：{{message}}",
+    "backupsButton": "配置快照 ({{count}})",
+    "backupsTitle": "配置变更快照",
+    "backupsLocation": "快照目录：{{path}}",
+    "backupsEmpty": "暂无配置变更快照。",
+    "backupAction": {
+      "enable": "启用",
+      "disable": "关闭",
+      "rollback": "回滚"
+    },
+    "rollback": "回滚",
+    "rollbackConfirm": "确认恢复",
+    "rollbackDone": "已恢复修改 {{name}} 前的配置快照。",
+    "rollbackFailed": "无法恢复该快照。"
+  },
+  "extReason": {
+    "not_found": "在此主机上未找到该扩展项。",
+    "readonly": "该扩展项为只读状态，不支持直接开关。",
+    "conflict": "配置文件已被外部修改，请刷新后重试。",
+    "unsafe_path": "目标路径未通过白名单或符号链接安全校验。",
+    "corrupt_config": "目标配置文件格式损坏，已阻止覆盖写入。",
+    "io_error": "更新配置文件时发生文件系统错误。",
+    "backup_not_found": "该配置快照已不存在。"
+  },
+  "extWarning": {
+    "corrupt_config": "{{provider}} 配置文件存在语法错误，已锁定只读：{{path}}",
+    "unreadable_config": "无法读取 {{provider}} 配置文件：{{path}}",
+    "features_disabled": "{{provider}} 在 {{path}} 中禁用了全局插件特性开关。"
   },
   "reason": {
     "running": "有活跃的 Agent 进程或打开的数据库锁正在使用此会话。",

@@ -3,15 +3,19 @@ import { lstat, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ProviderId, ScanWarning } from "../shared/schema";
 import {
+  fallbackAntigravityPreview,
   metadataOnlyTranscript,
   parseAntigravityTranscript,
-  readAntigravityMetadata,
+  probeAntigravityDbSteps,
+  readAntigravityHistory,
+  readAntigravityMetadataDetailed,
+  type AntigravityHistoryEntry,
   type AntigravityMeta,
   type ParsedAntigravityTranscript,
 } from "./antigravity-parser";
 import { extractCodexSessionId, parseCodexRollout, readCodexMetadata, type CodexThreadMeta } from "./codex-parser";
 import { codexLockMtime } from "./live";
-import { firstSessionId, parseTranscript, type ParsedTranscript } from "./parser";
+import { firstSessionId, parseTranscript, type ParsedTranscript, type PreviewMessage } from "./parser";
 import type { AgentRoot } from "./roots";
 import { SAFE_SEGMENT, toRelative, treeSize } from "./safety";
 
@@ -61,6 +65,10 @@ export interface CatalogSession {
   transcript: FileInfo;
   /** Antigravity brain transcript.jsonl path when present, used for preview streaming. */
   antigravityTranscriptPath: string | null;
+  /** Fallback preview messages synthesized from history.jsonl or FTS when transcript.jsonl is absent. */
+  antigravityFallbackPreview?: PreviewMessage[];
+  /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
+  isShell: boolean;
   /** Claude `<project dir>/<session id>/` or Antigravity `brain/<id>/`, when present. */
   sessionDir: string | null;
   sessionDirBytes: number;
@@ -172,6 +180,8 @@ interface PendingAntigravity {
   annotationFile: FileInfo | null;
   presenceFile: FileInfo | null;
   meta?: AntigravityMeta;
+  history?: AntigravityHistoryEntry;
+  isShell: boolean;
 }
 
 type PendingItem = PendingClaude | PendingCodex | PendingAntigravity;
@@ -333,7 +343,11 @@ export class Scanner {
       }
 
       // Antigravity
-      const metadata = await readAntigravityMetadata(root.real);
+      const [{ map: metadata, summariesDbFailed }, historyMap] = await Promise.all([
+        readAntigravityMetadataDetailed(root.real),
+        readAntigravityHistory(root.real),
+      ]);
+      if (summariesDbFailed) warn("index_invalid", join(root.real, "conversation_summaries.db"));
       const dbFiles = new Map<string, FileInfo>();
       const brainDirs = new Map<string, string>();
       for (const entry of await list(join(root.real, "conversations"))) {
@@ -351,26 +365,36 @@ export class Scanner {
       for (const sessionId of allIds) {
         const meta = metadata.get(sessionId);
         if (meta?.internal) continue;
+        const history = historyMap.get(sessionId);
+        const dbFile = dbFiles.get(sessionId) ?? null;
         const brainDir = brainDirs.get(sessionId) ?? null;
         const transcriptFile = brainDir ? await info(join(brainDir, ".system_generated", "logs", "transcript.jsonl"), false) : null;
         const annotationFile = await info(join(root.real, "annotations", `${sessionId}.pbtxt`), false);
         const presenceFile = await info(join(root.real, "presence", `${sessionId}.lock`), false);
-        // Antigravity eagerly pre-allocates 0-step empty SQLite shells (384 KB) whenever `agy` or
-        // an ACP host opens a workspace, even if no prompt is ever sent. Skip those unstarted shells
-        // so they do not pollute the session list or create phantom project entries.
-        const hasActivity = Boolean(transcriptFile || annotationFile || (meta && (meta.numSteps > 0 || meta.title || meta.preview)));
-        if (!hasActivity) continue;
+        // Treat a conversation as active when any transcript, annotation, history prompt (e.g.
+        // failed/region-blocked first turn), summary/FTS metadata, or non-empty steps table exists.
+        let hasActivity = Boolean(
+          transcriptFile ||
+            annotationFile ||
+            history ||
+            (meta && (meta.numSteps > 0 || meta.title || meta.preview || meta.ftsUserBody)),
+        );
+        if (!hasActivity && dbFile && dbFile.size > 400_000 && (!meta || summariesDbFailed)) {
+          if ((await probeAntigravityDbSteps(dbFile.path)) > 0) hasActivity = true;
+        }
         if (transcriptFile) seenPaths.add(transcriptFile.path);
         pending.push({
           kind: "antigravity",
           root,
           sessionId,
-          dbFile: dbFiles.get(sessionId) ?? null,
+          dbFile,
           brainDir,
           transcriptFile,
           annotationFile,
           presenceFile,
           meta,
+          history,
+          isShell: !hasActivity,
         });
       }
     }
@@ -411,24 +435,31 @@ export class Scanner {
         }
         if (value) parsedMap.set(item, { parsed: value, extraSubagents: 0 });
       } else {
-        const metaHash = item.meta ? `${item.meta.title}|${item.meta.cwd}|${item.meta.updatedAt ?? ""}` : "";
+        const metaHash = [
+          item.meta?.title ?? "",
+          item.meta?.cwd ?? "",
+          item.meta?.updatedAt ?? "",
+          item.meta?.ftsUserBody ?? "",
+          item.history?.firstPrompt ?? "",
+          item.history?.endedAt ?? "",
+        ].join("|");
         let result: ParsedAntigravityTranscript | null = null;
-        if (item.transcriptFile) {
+        if (item.transcriptFile && !item.isShell) {
           const { path, size, mtimeMs } = item.transcriptFile;
           const cached = this.parsed.get(path);
           if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.metaHash === metaHash) {
             result = { parsed: cached.value, subagentCount: cached.subagentCount };
           } else {
             try {
-              result = await parseAntigravityTranscript(path, item.sessionId, item.meta);
+              result = await parseAntigravityTranscript(path, item.sessionId, item.meta, item.history);
               this.parsed.set(path, { size, mtimeMs, metaHash, value: result.parsed, subagentCount: result.subagentCount });
             } catch {
               warn("unreadable_file", path);
-              result = metadataOnlyTranscript(item.sessionId, item.meta);
+              result = metadataOnlyTranscript(item.sessionId, item.meta, item.history);
             }
           }
         } else {
-          result = metadataOnlyTranscript(item.sessionId, item.meta);
+          result = metadataOnlyTranscript(item.sessionId, item.meta, item.history);
         }
         if (result) parsedMap.set(item, { parsed: result.parsed, extraSubagents: result.subagentCount });
       }
@@ -478,6 +509,7 @@ export class Scanner {
           sessionId: item.sessionId,
           transcript: item.transcript,
           antigravityTranscriptPath: null,
+          isShell: false,
           sessionDir,
           sessionDirBytes,
           sessionDirNewestMs,
@@ -509,6 +541,7 @@ export class Scanner {
           sessionId: canonicalId,
           transcript: item.transcript,
           antigravityTranscriptPath: null,
+          isShell: false,
           sessionDir: null,
           sessionDirBytes: 0,
           sessionDirNewestMs: 0,
@@ -525,7 +558,7 @@ export class Scanner {
         const key = sessionKey(item.root.id, "conversations", item.sessionId, "antigravity");
         let brainBytes = 0;
         let brainNewestMs = 0;
-        if (item.brainDir) {
+        if (item.brainDir && !item.isShell) {
           seenDirs.add(item.brainDir);
           const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}`;
           const measured = await this.measureSessionDir(item.brainDir, anchor, false, warn);
@@ -549,6 +582,8 @@ export class Scanner {
           sessionId: item.sessionId,
           transcript: primary,
           antigravityTranscriptPath: item.transcriptFile?.path ?? null,
+          antigravityFallbackPreview: item.transcriptFile ? undefined : fallbackAntigravityPreview(item.history, item.meta),
+          isShell: item.isShell,
           sessionDir: item.brainDir,
           sessionDirBytes: brainBytes,
           sessionDirNewestMs: brainNewestMs,

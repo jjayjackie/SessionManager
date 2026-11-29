@@ -1,8 +1,8 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState, type ReactNode } from "react";
+import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
-import type { ProviderId } from "../shared/schema";
+import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
 import { PROVIDER_BRAND } from "./icons/brands";
 
 /**
@@ -379,3 +379,242 @@ export function Field({ theme, label, children, value, mono }: { theme: PluginTh
 export function Divider({ theme }: { theme: PluginTheme }) {
   return <View style={{ height: 1, backgroundColor: theme.colors.border }} />;
 }
+
+/** Compact industrial toggle switch compatible with Paseo >=0.13.0 using theme tokens only. */
+export function Switch({
+  theme,
+  value,
+  onValueChange,
+  disabled,
+  busy,
+  label,
+}: {
+  theme: PluginTheme;
+  value: boolean;
+  onValueChange(next: boolean): void;
+  disabled?: boolean;
+  busy?: boolean;
+  label: string;
+}) {
+  const c = theme.colors;
+  const inactive = Boolean(disabled || busy);
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: value, disabled: inactive, busy: Boolean(busy) }}
+      disabled={inactive}
+      hitSlop={8}
+      onPress={() => onValueChange(!value)}
+      style={({ pressed }) => ({
+        width: 38,
+        height: 20,
+        borderRadius: 10,
+        padding: 2,
+        borderWidth: 1,
+        borderColor: value ? c.accent : c.border,
+        backgroundColor: value ? c.accent : c.surface2,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: busy ? "center" : value ? "flex-end" : "flex-start",
+        opacity: inactive ? 0.5 : pressed ? 0.8 : 1,
+      })}
+    >
+      {busy ? (
+        <ActivityIndicator size="small" color={value ? c.accentForeground : c.foregroundMuted} />
+      ) : (
+        <View
+          style={{
+            width: 14,
+            height: 14,
+            borderRadius: 7,
+            backgroundColor: value ? c.accentForeground : c.foregroundMuted,
+          }}
+        />
+      )}
+    </Pressable>
+  );
+}
+
+export function TelemetryItem({ theme, label, value, mono, valueColor }: { theme: PluginTheme; label: string; value: string; mono?: boolean; valueColor?: string }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>{label}</Text>
+      <Text
+        style={{
+          color: valueColor ?? theme.colors.foreground,
+          fontSize: 12,
+          fontWeight: "700",
+          fontFamily: mono ? "monospace" : undefined,
+          fontVariant: ["tabular-nums"],
+        }}
+      >
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+export function TelemetryDivider({ theme }: { theme: PluginTheme }) {
+  return <View style={{ width: 1, height: 12, backgroundColor: theme.colors.border }} />;
+}
+
+/** Isolated debounced search input that avoids parent re-renders while typing. */
+export const SearchBox = memo(function SearchBox({
+  theme,
+  compact,
+  placeholder,
+  clearLabel,
+  resetToken,
+  onCommit,
+}: {
+  theme: PluginTheme;
+  compact: boolean;
+  placeholder: string;
+  clearLabel: string;
+  resetToken: number;
+  onCommit(value: string): void;
+}) {
+  const [draft, setDraft] = useState("");
+  const c = theme.colors;
+
+  useEffect(() => {
+    if (resetToken > 0) setDraft("");
+  }, [resetToken]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      onCommit(draft.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [draft, onCommit]);
+
+  return (
+    <View
+      style={{
+        flex: compact ? undefined : 1,
+        minWidth: compact ? undefined : 220,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        minHeight: 32,
+        paddingHorizontal: 10,
+        borderRadius: 5,
+        borderWidth: 1,
+        borderColor: draft ? c.accent : c.border,
+        backgroundColor: c.surface1,
+      }}
+    >
+      <Icon name="Search" size={14} color={c.foregroundMuted} />
+      <TextInput
+        value={draft}
+        onChangeText={setDraft}
+        placeholder={placeholder}
+        placeholderTextColor={c.foregroundMuted}
+        accessibilityLabel={placeholder}
+        autoCapitalize="none"
+        autoCorrect={false}
+        returnKeyType="search"
+        style={{ flex: 1, color: c.foreground, fontSize: 13, paddingVertical: 6 }}
+      />
+      {draft ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={clearLabel} hitSlop={8} onPress={() => setDraft("")}>
+          <Icon name="X" size={14} color={c.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+});
+
+export const ProviderBar = memo(function ProviderBar({
+  theme,
+  value,
+  total,
+  counts,
+  onChange,
+  labels,
+}: {
+  theme: PluginTheme;
+  value: ProviderFilter;
+  total: number;
+  counts?: ProviderCounts;
+  onChange(value: ProviderFilter): void;
+  labels: Record<ProviderFilter, string>;
+}) {
+  const c = theme.colors;
+  const allActive = value === "all";
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ alignItems: "center" }}>
+      <View
+        accessibilityRole="tablist"
+        style={{
+          flexDirection: "row",
+          padding: 2,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface1,
+          gap: 2,
+        }}
+      >
+        <Pressable
+          key="all"
+          accessibilityRole="tab"
+          accessibilityLabel={`${labels.all}, ${total}`}
+          accessibilityState={{ selected: allActive }}
+          onPress={() => onChange("all")}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 9,
+            paddingVertical: 5,
+            borderRadius: 4,
+            backgroundColor: allActive ? c.surface2 : pressed ? c.surface0 : "transparent",
+            borderWidth: 1,
+            borderColor: allActive ? c.border : "transparent",
+            borderBottomWidth: allActive ? 2 : 1,
+            borderBottomColor: allActive ? c.accent : "transparent",
+          })}
+        >
+          <Icon name="Layers" size={13} color={allActive ? c.foreground : c.foregroundMuted} />
+          <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: allActive ? "700" : "500" }}>{labels.all}</Text>
+          <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{total}</Text>
+        </Pressable>
+        {PROVIDERS.map((provider) => {
+          const active = value === provider;
+          const count = counts?.[provider] ?? 0;
+          const brandColor = providerBrandColor(provider);
+          return (
+            <Pressable
+              key={provider}
+              accessibilityRole="tab"
+              accessibilityLabel={`${labels[provider]}, ${count}`}
+              accessibilityState={{ selected: active }}
+              onPress={() => onChange(provider)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 4,
+                backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
+                borderWidth: 1,
+                borderColor: active ? c.border : "transparent",
+                borderBottomWidth: active ? 2 : 1,
+                borderBottomColor: active ? brandColor : "transparent",
+                opacity: !active && count === 0 ? 0.55 : 1,
+              })}
+            >
+              <ProviderLogo provider={provider} size={14} />
+              <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11.5, fontWeight: active ? "700" : "500", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                {count}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </ScrollView>
+  );
+});

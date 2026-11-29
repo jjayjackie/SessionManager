@@ -65,6 +65,8 @@ export const SessionSummarySchema = z.object({
   paseo: z.object({ agentId: z.string(), title: z.string(), archived: z.boolean() }).nullable(),
   /** Matching text around the first search hit, when a search is active. */
   snippet: z.string().nullable(),
+  /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
+  isShell: z.boolean().default(false),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -108,6 +110,8 @@ export const StatsSchema = z.object({
   trashEntries: z.number(),
   trashBytes: z.number(),
   byProvider: ProviderCountsSchema,
+  shells: z.number().default(0),
+  shellBytes: z.number().default(0),
 });
 export type Stats = z.infer<typeof StatsSchema>;
 
@@ -135,6 +139,7 @@ export const ListInputSchema = z.object({
   direction: z.enum(["asc", "desc"]).default("desc"),
   page: z.number().int().min(0).max(100_000).default(0),
   pageSize: z.number().int().min(5).max(200).default(50),
+  includeShells: z.boolean().default(false),
   refresh: z.boolean().default(false),
 });
 export type ListInput = z.input<typeof ListInputSchema>;

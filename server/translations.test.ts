@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import {
+  ExtensionKindSchema,
+  ExtensionMechanismSchema,
+  ExtensionReasonCodeSchema,
+  ExtensionRestartHintSchema,
+  ExtensionScopeSchema,
+  ExtensionWarningSchema,
+} from "../shared/extensions-schema";
 import { PROVIDERS, ReasonCodeSchema, WarningSchema } from "../shared/schema";
 
 /**
@@ -53,5 +61,11 @@ describe("translations", () => {
     for (const code of ReasonCodeSchema.options) assert.ok(en.has(`reason.${code}`), code);
     for (const code of WarningSchema.shape.code.options) assert.ok(en.has(`warning.${code}`), code);
     for (const status of ["idle", "connecting", "online", "offline", "error"]) assert.ok(en.has(`host.${status}`), status);
+    for (const code of ExtensionReasonCodeSchema.options) assert.ok(en.has(`extReason.${code}`), code);
+    for (const code of ExtensionWarningSchema.shape.code.options) assert.ok(en.has(`extWarning.${code}`), code);
+    for (const kind of ExtensionKindSchema.options) assert.ok(en.has(`ext.kind.${kind}`), kind);
+    for (const scope of ExtensionScopeSchema.options) assert.ok(en.has(`ext.scope.${scope}`), scope);
+    for (const mech of ExtensionMechanismSchema.options) assert.ok(en.has(`ext.mechanism.${mech}`), mech);
+    for (const hint of ExtensionRestartHintSchema.options) assert.ok(en.has(`ext.restart.${hint}`), hint);
   });
 });

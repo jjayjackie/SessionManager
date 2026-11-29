@@ -62,6 +62,8 @@ interface Catalog extends ScanResult {
   totalProjects: number;
   totalBytes: number;
   damagedCount: number;
+  shellCount: number;
+  shellBytes: number;
 }
 
 export function defaultTrashDir(home: string): string {
@@ -152,6 +154,18 @@ export class SessionManager {
     return this.trash.dir;
   }
 
+  /** Distinct discovered working directory paths across non-shell sessions (for project-scoped extension management). */
+  knownProjectPaths(): string[] {
+    if (!this.catalog) return [];
+    const seen = new Set<string>();
+    for (const entry of this.catalog.indexed) {
+      if (entry.session.isShell) continue;
+      const cwd = entry.summary.cwd.trim();
+      if (cwd) seen.add(cwd);
+    }
+    return [...seen].sort();
+  }
+
   private async trashSummary(force = false): Promise<{ count: number; bytes: number }> {
     const currentNow = this.now();
     if (!force && this.trashCache && currentNow - this.trashCache.at < TRASH_CACHE_MS) {
@@ -202,6 +216,7 @@ export class SessionManager {
       duplicateId: (bySessionId.get(lookup)?.length ?? 0) > 1,
       paseo: agent ? { agentId: agent.agentId, title: agent.title, archived: agent.archived } : null,
       snippet: null,
+      isShell: session.isShell,
     };
     const metaHaystack = `${title}\n${p.cwd}\n${session.sessionId}\n${p.gitBranch}\n${session.provider}\n${agent?.title ?? ""}`.toLowerCase();
     return { session, summary, newestMs, metaHaystack };
@@ -230,9 +245,16 @@ export class SessionManager {
             const allProjectKeys = new Set<string>();
             let totalBytes = 0;
             let damagedCount = 0;
+            let shellCount = 0;
+            let shellBytes = 0;
             for (const session of result.sessions.values()) {
               const entry = this.buildSummary(session, live, agents, result.bySessionId, scannedAt);
               indexed.push(entry);
+              if (session.isShell) {
+                shellCount += 1;
+                shellBytes += entry.summary.bytes;
+                continue;
+              }
               byProvider[session.provider] += 1;
               countByRoot.set(session.root.id, (countByRoot.get(session.root.id) ?? 0) + 1);
               allProjectKeys.add(session.projectKey);
@@ -259,6 +281,8 @@ export class SessionManager {
               totalProjects: allProjectKeys.size,
               totalBytes,
               damagedCount,
+              shellCount,
+              shellBytes,
             };
             return;
           }
@@ -325,6 +349,8 @@ export class SessionManager {
           trashEntries: trash.count,
           trashBytes: trash.bytes,
           byProvider: emptyProviderCounts(),
+          shells: 0,
+          shellBytes: 0,
         },
         warnings: this.scanFailed ? [{ code: "scan_failed", path: "" }] : [],
       };
@@ -332,11 +358,19 @@ export class SessionManager {
 
     const currentNow = this.now();
     const terms = searchTerms(query.search);
+    const includeShells = Boolean(query.includeShells);
     const inProvider: { entry: IndexedSession; summary: SessionSummary }[] = [];
+    const visibleByProvider = emptyProviderCounts();
+    let visibleSessions = 0;
+    let visibleBytes = 0;
     let activeCount = 0;
 
     for (const entry of catalog.indexed) {
+      if (!includeShells && entry.session.isShell) continue;
       const summary = this.effectiveSummary(entry, currentNow);
+      visibleSessions += 1;
+      visibleBytes += summary.bytes;
+      visibleByProvider[summary.provider] += 1;
       if (summary.state !== "idle") activeCount += 1;
       if (query.provider === "all" || summary.provider === query.provider) {
         inProvider.push({ entry, summary });
@@ -416,14 +450,16 @@ export class SessionManager {
       page,
       pageSize: query.pageSize,
       stats: {
-        sessions: catalog.indexed.length,
-        projects: catalog.totalProjects,
-        bytes: catalog.totalBytes,
+        sessions: includeShells ? visibleSessions : catalog.indexed.length - catalog.shellCount,
+        projects: includeShells ? projectMap.size : catalog.totalProjects,
+        bytes: includeShells ? visibleBytes : catalog.totalBytes,
         active: activeCount,
         damaged: catalog.damagedCount,
         trashEntries: trash.count,
         trashBytes: trash.bytes,
-        byProvider: catalog.byProvider,
+        byProvider: includeShells ? visibleByProvider : catalog.byProvider,
+        shells: catalog.shellCount,
+        shellBytes: catalog.shellBytes,
       },
       scannedAt: new Date(catalog.scannedAt).toISOString(),
       scanning,
@@ -466,6 +502,9 @@ export class SessionManager {
       }
     } catch {
       // Shown as an empty preview.
+    }
+    if (session.provider === "antigravity" && preview.length === 0 && session.antigravityFallbackPreview?.length) {
+      preview = session.antigravityFallbackPreview;
     }
     const toInfo = (file: (typeof plan.files)[number]) => ({ path: file.rel, kind: file.kind, bytes: file.bytes });
     const lookup = sessionIdLookupKey(session.provider, session.sessionId);

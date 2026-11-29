@@ -4,7 +4,7 @@
 
 # SessionManager
 
-**在 [Paseo](https://paseo.sh) 中统一浏览、搜索、删除和恢复 Claude Code、Codex 与 Antigravity 原生历史会话。**
+**在 [Paseo](https://paseo.sh) 中统一管理 Claude Code、Codex 与 Antigravity 的原生历史会话、Skills、MCP 服务与各引擎插件开关。**
 
 [English](./README.md) · 简体中文
 
@@ -21,9 +21,10 @@
 
 ## 功能
 
-- 🧩 **多引擎原生适配**：在同一界面统一管理 **Claude Code**、**Codex** 与 **Antigravity** 的原生会话记录，包括在 Paseo 之外直接通过终端启动的会话。
+- 🧩 **多引擎原生适配**：在同一界面统一管理 **Claude Code**、**Codex** 与 **Antigravity** 的原生会话记录，包括在 Paseo 之外直接通过终端启动的会话，并自动从 `history.jsonl` 召回因地区/网络报错中断的 Antigravity 会话。
+- 🎛️ **Skills / MCP / Agent 插件统一开关**：集中管理 Claude Code、Codex 与 Antigravity 各自原生的 Skills、MCP 服务与插件开关（绝不介入 Paseo 自身插件），内置零依赖保注释 TOML 编辑、写前 `0600` 自动快照与一键回滚，以及服务端严格脱敏。
 - 🗂️ **跨引擎统一项目分组**：共享同一工作目录的各引擎会话自动合并至同一项目条目，带引擎色标指示，并支持顶部一键切换（`全部` · `Claude Code` · `Codex` · `Antigravity`）。
-- 🔎 **高速检索与筛选**：全文搜索标题、提问、回复、工作目录、分支与会话 ID；支持状态、完整性、来源筛选以及排序和分页。
+- 🔎 **高速检索与筛选**：全文搜索标题、提问、回复、工作目录、分支与会话 ID；支持状态、完整性、来源及未启动空壳按需筛选，以及排序和分页。
 - 🏭 **简洁工业风界面**：完全采用 Paseo 原生主题 Token（支持深浅色），顶部集成指标状态带、分段引擎切换栏，右侧采用 2×2 结构化数据卡片、等宽参数面板与终端恢复指令区，适配桌面与移动端。
 - 📋 **一键复制恢复命令**：按引擎自动生成带安全引号转义的 CLI 恢复命令（`claude --resume`、`codex resume`、`agy --conversation`），非默认配置目录自动补全环境变量。
 - 🗑️ **安全可恢复删除**：两步预览并校验 SHA-256 文件指纹，每台主机独立回收站支持字节级原样恢复与永久清除，并同步维护各引擎的会话索引。
@@ -32,11 +33,11 @@
 
 ## 支持的 Agent
 
-| Agent | 扫描目录 | 恢复命令 | 移入回收站的文件 | 绝不改动 |
-| --- | --- | --- | --- | --- |
-| **Claude Code** | `$CLAUDE_CONFIG_DIR`、`~/.claude`、Paseo Provider 配置 | `claude --resume <id>` | `projects/<目录>/<id>.jsonl`、`<id>/`、旧版 `agent-*.jsonl`；该 ID 在 `todos/`、`file-history/`、`session-env/`、`debug/`、`tasks/` 中的条目¹ | `settings.json`、登录凭据、`history.jsonl`、`CLAUDE.md`、`skills/`、`plugins/`、MCP 配置、`memory/`、项目源码 |
-| **Codex** | `$CODEX_HOME`、`~/.codex`、Paseo Provider 配置 | `codex resume <id>` | `sessions/.../rollout-...-<id>.jsonl`、`archived_sessions/rollout-...`；该 ID 在 `tui-thread-reference-capabilities/`、`shell_snapshots/` 中的条目¹ | `auth.json`、`config.toml`、`history.jsonl`、`skills/`、`plugins/`、`state_5.sqlite`、`models_cache.json`、项目源码 |
-| **Antigravity** | `$ANTIGRAVITY_DATA_DIR`、`$ANTIGRAVITY_CLI_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity`、Paseo Provider 配置 | `agy --conversation <id>` | `conversations/<id>.db`、`brain/<id>/`、`annotations/<id>.pbtxt`、`presence/<id>.lock` | `settings.json`、`builtin/`、`bin/`、`history.jsonl`、`conversation_summaries.db`、登录缓存、项目源码 |
+| Agent | 扫描目录 | 恢复命令 | 移入回收站（会话） | 受控管理配置（扩展开关） | 绝不改动 |
+| --- | --- | --- | --- | --- | --- |
+| **Claude Code** | `$CLAUDE_CONFIG_DIR`、`~/.claude`、`~/.claude.json`、Paseo Provider 配置 | `claude --resume <id>` | `projects/<目录>/<id>.jsonl`、`<id>/`、旧版 `agent-*.jsonl`；该 ID 在 `todos/`、`file-history/`、`session-env/`、`debug/`、`tasks/` 中的条目¹ | `settings.json` / `.claude/settings*.json`（`enabledPlugins`、`disabledMcpjsonServers`、`permissions.deny`）、`~/.claude.json`（项目 `disabledMcpServers` 与可逆 `0600` 顶层 MCP 暂存）、全局独立 Skill 可逆暂存 | 登录凭据（`.credentials.json`）、`history.jsonl`、`CLAUDE.md`、`memory/`、项目源码、Paseo 自身插件 |
+| **Codex** | `$CODEX_HOME`、`~/.codex`、Paseo Provider 配置 | `codex resume <id>` | `sessions/.../rollout-...-<id>.jsonl`、`archived_sessions/rollout-...`；该 ID 在 `tui-thread-reference-capabilities/`、`shell_snapshots/` 中的条目¹ | 保注释局部编辑 `config.toml`（`[[skills.config]]`、`[mcp_servers.<name>].enabled`、`[plugins."<id>"].enabled`） | `auth.json`、`history.jsonl`、`state_*.sqlite`、`models_cache.json`、项目源码、Paseo 自身插件 |
+| **Antigravity** | `$ANTIGRAVITY_DATA_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity`、`~/.gemini/config`、Paseo Provider 配置 | `agy --conversation <id>` | `conversations/<id>.db`（含 `-wal`/`-shm`）、`brain/<id>/`、`annotations/<id>.pbtxt`、`presence/<id>.lock` | `~/.gemini/config/config.json`（`plugins.<dir>.enabled`）、`mcp_config.json`（`disabled`）、`skills.json`（`exclude`）、全局独立 Skill 可逆暂存 | `settings.json`、`builtin/skills/`、`bin/`、`history.jsonl`、`conversation_summaries.db`、登录缓存、项目源码、Paseo 自身插件 |
 
 ¹ 当同一根目录下仍有其他记录共用该会话 ID 时自动保留共享文件。
 
@@ -56,9 +57,9 @@ paseo --host <地址> plugin add git:jjayjackie/SessionManager   # 远程主机
 
 ```bash
 curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.2.2/session-manager-0.2.2.tar.gz
+curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.3.0/session-manager-0.3.0.tar.gz
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.2.2.tar.gz -C ~/paseo-plugins
+mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.3.0.tar.gz -C ~/paseo-plugins
 paseo plugin install ~/paseo-plugins/session-manager
 paseo plugin ls   # 状态应为 running
 ```

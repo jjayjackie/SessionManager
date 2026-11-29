@@ -1,18 +1,17 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useHosts, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import type { ExtensionKindFilter } from "../shared/extensions-schema";
 import { formatBytes } from "../shared/format";
 import {
   PAGE_SIZES,
-  PROVIDERS,
   type HealthFilter,
   type ListInput,
   type OperationOutput,
   type OriginFilter,
   type ProjectSummary,
-  type ProviderCounts,
   type ProviderFilter,
   type SortKey,
   type StateFilter,
@@ -20,12 +19,25 @@ import {
 import { useRefresh, useSessionList } from "./data";
 import { DeleteDialog } from "./delete-dialog";
 import { DetailPane } from "./detail-pane";
+import { ExtensionsView } from "./extensions-view";
 import { errorText, formatTime } from "./format";
 import { SESSION_MANAGER_ICON } from "./icons/brands";
 import { messages } from "./messages";
 import { SessionList } from "./session-list";
 import { TrashView } from "./trash-view";
-import { Banner, Button, ProviderLogo, Select, providerBrandColor, type SelectOption } from "./ui";
+import {
+  Banner,
+  Button,
+  ProviderBar,
+  ProviderLogo,
+  SearchBox,
+  Select,
+  TelemetryDivider,
+  TelemetryItem,
+  type SelectOption,
+} from "./ui";
+
+type MainTab = "sessions" | "extensions" | "trash";
 
 interface Filters {
   provider: ProviderFilter;
@@ -35,6 +47,7 @@ interface Filters {
   sort: SortKey;
   direction: "asc" | "desc";
   pageSize: number;
+  includeShells: boolean;
 }
 const DEFAULT_FILTERS: Filters = {
   provider: "all",
@@ -44,6 +57,7 @@ const DEFAULT_FILTERS: Filters = {
   sort: "updated",
   direction: "desc",
   pageSize: 50,
+  includeShells: false,
 };
 
 /** View preferences survive leaving the screen, per host, capped to avoid unbounded growth. */
@@ -68,86 +82,29 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
+function parseTabParam(raw?: string): MainTab | null {
+  if (raw === "sessions" || raw === "extensions" || raw === "trash") return raw;
+  return null;
+}
+
+function parseKindParam(raw?: string): ExtensionKindFilter | undefined {
+  if (raw === "all" || raw === "skill" || raw === "mcp" || raw === "plugin") return raw;
+  return undefined;
+}
+
 export function SessionManagerScreen(props: PluginScreenProps) {
   // Keyed by host: switching hosts in the header resets selection and never shows another host's data.
   return <ManagerView key={props.host.id} {...props} />;
 }
 
-/**
- * Isolated search input so typing characters never re-renders the project rail, session list,
- * or detail inspector until the 250ms debounce commits the query.
- */
-const SearchBox = memo(function SearchBox({
-  theme,
-  compact,
-  placeholder,
-  clearLabel,
-  resetToken,
-  onCommit,
-}: {
-  theme: PluginTheme;
-  compact: boolean;
-  placeholder: string;
-  clearLabel: string;
-  resetToken: number;
-  onCommit(value: string): void;
-}) {
-  const [draft, setDraft] = useState("");
-  const c = theme.colors;
-
-  useEffect(() => {
-    if (resetToken > 0) setDraft("");
-  }, [resetToken]);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      onCommit(draft.trim());
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [draft, onCommit]);
-
-  return (
-    <View
-      style={{
-        flex: compact ? undefined : 1,
-        minWidth: compact ? undefined : 220,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 8,
-        minHeight: 32,
-        paddingHorizontal: 10,
-        borderRadius: 5,
-        borderWidth: 1,
-        borderColor: draft ? c.accent : c.border,
-        backgroundColor: c.surface1,
-      }}
-    >
-      <Icon name="Search" size={14} color={c.foregroundMuted} />
-      <TextInput
-        value={draft}
-        onChangeText={setDraft}
-        placeholder={placeholder}
-        placeholderTextColor={c.foregroundMuted}
-        accessibilityLabel={placeholder}
-        autoCapitalize="none"
-        autoCorrect={false}
-        returnKeyType="search"
-        style={{ flex: 1, color: c.foreground, fontSize: 13, paddingVertical: 6 }}
-      />
-      {draft ? (
-        <Pressable accessibilityRole="button" accessibilityLabel={clearLabel} hitSlop={8} onPress={() => setDraft("")}>
-          <Icon name="X" size={14} color={c.foregroundMuted} />
-        </Pressable>
-      ) : null}
-    </View>
-  );
-});
-
-function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
+function ManagerView({ theme, layout, host, navigation, params }: PluginScreenProps) {
   const { t, locale } = useTranslation(messages);
   const c = theme.colors;
   const saved = remembered.get(host.id);
-  const [tab, setTab] = useState<"sessions" | "trash">("sessions");
+  const paramTab = parseTabParam(params?.tab);
+  const paramKind = parseKindParam(params?.kind);
+
+  const [tab, setTab] = useState<MainTab>(paramTab ?? "sessions");
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
   const [filters, setFilters] = useState<Filters>(saved?.filters ?? DEFAULT_FILTERS);
@@ -157,6 +114,10 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [deleteKeys, setDeleteKeys] = useState<string[] | null>(null);
   const [width, setWidth] = useState(0);
+
+  useEffect(() => {
+    if (paramTab) setTab(paramTab);
+  }, [paramTab]);
 
   useEffect(() => {
     rememberHost(host.id, { filters, projectKey });
@@ -182,6 +143,7 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
       direction: filters.direction,
       page,
       pageSize: filters.pageSize,
+      includeShells: filters.includeShells,
     }),
     [search, projectKey, filters, page],
   );
@@ -222,7 +184,8 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
     filters.provider !== "all" ||
     filters.state !== "all" ||
     filters.health !== "all" ||
-    filters.origin !== "all";
+    filters.origin !== "all" ||
+    filters.includeShells;
 
   const toggle = useCallback((key: string) => {
     setSelected((current) => {
@@ -351,55 +314,72 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
         </View>
         <HostChip theme={theme} label={host.label} status={hostStatus} statusLabel={hostStatus ? t(`host.${hostStatus}`) : ""} />
         <View style={{ flex: 1 }} />
-        <Tabs theme={theme} tab={tab} onTab={setTab} sessionsLabel={t("toolbar.sessions")} trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })} />
-        <Button theme={theme} compact iconOnly={mode === "compact"} icon="RefreshCw" label={t("toolbar.refresh")} busy={refresh.isPending} onPress={() => refresh.mutate()} />
+        <Tabs
+          theme={theme}
+          tab={tab}
+          onTab={setTab}
+          sessionsLabel={t("toolbar.sessions")}
+          extensionsLabel={t("toolbar.extensions")}
+          trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })}
+        />
+        {tab !== "extensions" ? (
+          <Button theme={theme} compact iconOnly={mode === "compact"} icon="RefreshCw" label={t("toolbar.refresh")} busy={refresh.isPending} onPress={() => refresh.mutate()} />
+        ) : null}
       </View>
 
-      {/* Industrial Telemetry Strip */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: mode === "compact" ? 10 : 16,
-          paddingHorizontal: px,
-          paddingVertical: 7,
-          borderTopWidth: 1,
-          borderTopColor: c.border,
-          backgroundColor: c.surface1,
-        }}
-      >
-        <TelemetryItem theme={theme} label={t("telemetry.sessions")} value={String(stats?.sessions ?? 0)} />
-        <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("telemetry.projects")} value={String(stats?.projects ?? 0)} />
-        <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("telemetry.storage")} value={formatBytes(stats?.bytes ?? 0)} mono />
-        {stats && stats.active > 0 ? (
-          <>
-            <TelemetryDivider theme={theme} />
-            <TelemetryItem theme={theme} label={t("telemetry.active")} value={String(stats.active)} valueColor={c.statusSuccess} />
-          </>
-        ) : null}
-        {stats && stats.damaged > 0 ? (
-          <>
-            <TelemetryDivider theme={theme} />
-            <TelemetryItem theme={theme} label={t("telemetry.damaged")} value={String(stats.damaged)} valueColor={c.statusDanger} />
-          </>
-        ) : null}
-        <View style={{ flex: 1 }} />
-        {scanning ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <ActivityIndicator size="small" color={c.accent} />
+      {/* Industrial Telemetry Strip (Sessions / Trash) */}
+      {tab !== "extensions" ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: mode === "compact" ? 10 : 16,
+            paddingHorizontal: px,
+            paddingVertical: 7,
+            borderTopWidth: 1,
+            borderTopColor: c.border,
+            backgroundColor: c.surface1,
+          }}
+        >
+          <TelemetryItem theme={theme} label={t("telemetry.sessions")} value={String(stats?.sessions ?? 0)} />
+          <TelemetryDivider theme={theme} />
+          <TelemetryItem theme={theme} label={t("telemetry.projects")} value={String(stats?.projects ?? 0)} />
+          <TelemetryDivider theme={theme} />
+          <TelemetryItem theme={theme} label={t("telemetry.storage")} value={formatBytes(stats?.bytes ?? 0)} mono />
+          {stats && stats.active > 0 ? (
+            <>
+              <TelemetryDivider theme={theme} />
+              <TelemetryItem theme={theme} label={t("telemetry.active")} value={String(stats.active)} valueColor={c.statusSuccess} />
+            </>
+          ) : null}
+          {stats && stats.damaged > 0 ? (
+            <>
+              <TelemetryDivider theme={theme} />
+              <TelemetryItem theme={theme} label={t("telemetry.damaged")} value={String(stats.damaged)} valueColor={c.statusDanger} />
+            </>
+          ) : null}
+          {stats && stats.shells > 0 ? (
+            <>
+              <TelemetryDivider theme={theme} />
+              <TelemetryItem theme={theme} label={t("telemetry.shells")} value={`${stats.shells} (${formatBytes(stats.shellBytes)})`} mono />
+            </>
+          ) : null}
+          <View style={{ flex: 1 }} />
+          {scanning ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <ActivityIndicator size="small" color={c.accent} />
+              <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                {t("status.scanning", { done: scanning.done, total: scanning.total || "…" })}
+              </Text>
+            </View>
+          ) : data?.scannedAt ? (
             <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {t("status.scanning", { done: scanning.done, total: scanning.total || "…" })}
+              {t("status.updated", { time: formatTime(data.scannedAt, locale) })}
             </Text>
-          </View>
-        ) : data?.scannedAt ? (
-          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-            {t("status.updated", { time: formatTime(data.scannedAt, locale) })}
-          </Text>
-        ) : null}
-      </View>
+          ) : null}
+        </View>
+      ) : null}
 
       {/* Provider Switcher + Search & Filter Bar */}
       {tab === "sessions" ? (
@@ -448,22 +428,32 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
               onPress={() => changeFilters({ direction: filters.direction === "desc" ? "asc" : "desc" })}
             />
             <Select theme={theme} compact label={t("filter.perPage")} value={String(filters.pageSize)} options={pageSizeOptions} onChange={(value) => changeFilters({ pageSize: Number(value) })} />
+            {(stats?.shells ?? 0) > 0 || filters.includeShells ? (
+              <Button
+                theme={theme}
+                compact
+                variant={filters.includeShells ? "primary" : "secondary"}
+                icon="PackageOpen"
+                label={t("filter.shells", { count: stats?.shells ?? 0 })}
+                onPress={() => changeFilters({ includeShells: !filters.includeShells })}
+              />
+            ) : null}
             {hasActiveFilters ? <Button theme={theme} compact variant="ghost" icon="X" label={t("filter.reset")} onPress={resetFilters} /> : null}
           </ScrollView>
         </View>
       ) : null}
 
-      {offline && data ? (
+      {tab !== "extensions" && offline && data ? (
         <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
           <Banner theme={theme} tone="warning" text={t("status.offline")} />
         </View>
       ) : null}
-      {list.isError ? (
+      {tab !== "extensions" && list.isError ? (
         <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
           <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(list.error) })} action={<Button theme={theme} compact label={t("status.retry")} onPress={() => void list.refetch()} />} />
         </View>
       ) : null}
-      {data?.warnings.length ? (
+      {tab !== "extensions" && data?.warnings.length ? (
         <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
           <Banner
             theme={theme}
@@ -485,7 +475,9 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       {header}
-      {tab === "trash" ? (
+      {tab === "extensions" ? (
+        <ExtensionsView theme={theme} hostId={host.id} mode={mode} extraWide={extraWide} initialKind={paramKind} />
+      ) : tab === "trash" ? (
         <ScrollView style={{ flex: 1 }}>
           <TrashView theme={theme} hostId={host.id} compact={mode === "compact"} />
         </ScrollView>
@@ -525,7 +517,7 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
           ) : null}
         </View>
       )}
-      {!wide ? (
+      {tab === "sessions" && !wide ? (
         <Modal title={t("detail.title")} open={Boolean(activeKey)} onOpenChange={(value) => (value ? undefined : setActiveKey(null))}>
           <Modal.Content contentContainerStyle={{ padding: 0, gap: 0 }}>{detail}</Modal.Content>
         </Modal>
@@ -534,122 +526,6 @@ function ManagerView({ theme, layout, host, navigation }: PluginScreenProps) {
     </View>
   );
 }
-
-function TelemetryItem({ theme, label, value, mono, valueColor }: { theme: PluginTheme; label: string; value: string; mono?: boolean; valueColor?: string }) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>{label}</Text>
-      <Text
-        style={{
-          color: valueColor ?? theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "700",
-          fontFamily: mono ? "monospace" : undefined,
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {value}
-      </Text>
-    </View>
-  );
-}
-
-function TelemetryDivider({ theme }: { theme: PluginTheme }) {
-  return <View style={{ width: 1, height: 12, backgroundColor: theme.colors.border }} />;
-}
-
-const ProviderBar = memo(function ProviderBar({
-  theme,
-  value,
-  total,
-  counts,
-  onChange,
-  labels,
-}: {
-  theme: PluginTheme;
-  value: ProviderFilter;
-  total: number;
-  counts?: ProviderCounts;
-  onChange(value: ProviderFilter): void;
-  labels: Record<ProviderFilter, string>;
-}) {
-  const c = theme.colors;
-  const allActive = value === "all";
-  return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ alignItems: "center" }}>
-      <View
-        accessibilityRole="tablist"
-        style={{
-          flexDirection: "row",
-          padding: 2,
-          borderRadius: 5,
-          borderWidth: 1,
-          borderColor: c.border,
-          backgroundColor: c.surface1,
-          gap: 2,
-        }}
-      >
-        <Pressable
-          key="all"
-          accessibilityRole="tab"
-          accessibilityLabel={`${labels.all}, ${total}`}
-          accessibilityState={{ selected: allActive }}
-          onPress={() => onChange("all")}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 9,
-            paddingVertical: 5,
-            borderRadius: 4,
-            backgroundColor: allActive ? c.surface2 : pressed ? c.surface0 : "transparent",
-            borderWidth: 1,
-            borderColor: allActive ? c.border : "transparent",
-            borderBottomWidth: allActive ? 2 : 1,
-            borderBottomColor: allActive ? c.accent : "transparent",
-          })}
-        >
-          <Icon name="Layers" size={13} color={allActive ? c.foreground : c.foregroundMuted} />
-          <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: allActive ? "700" : "500" }}>{labels.all}</Text>
-          <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{total}</Text>
-        </Pressable>
-        {PROVIDERS.map((provider) => {
-          const active = value === provider;
-          const count = counts?.[provider] ?? 0;
-          const brandColor = providerBrandColor(provider);
-          return (
-            <Pressable
-              key={provider}
-              accessibilityRole="tab"
-              accessibilityLabel={`${labels[provider]}, ${count}`}
-              accessibilityState={{ selected: active }}
-              onPress={() => onChange(provider)}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 9,
-                paddingVertical: 5,
-                borderRadius: 4,
-                backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
-                borderWidth: 1,
-                borderColor: active ? c.border : "transparent",
-                borderBottomWidth: active ? 2 : 1,
-                borderBottomColor: active ? brandColor : "transparent",
-                opacity: !active && count === 0 ? 0.55 : 1,
-              })}
-            >
-              <ProviderLogo provider={provider} size={14} />
-              <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11.5, fontWeight: active ? "700" : "500", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                {count}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-    </ScrollView>
-  );
-});
 
 function HostChip({ theme, label, status, statusLabel }: { theme: PluginTheme; label: string; status?: string; statusLabel: string }) {
   const c = theme.colors;
@@ -681,9 +557,23 @@ function HostChip({ theme, label, status, statusLabel }: { theme: PluginTheme; l
   );
 }
 
-function Tabs({ theme, tab, onTab, sessionsLabel, trashLabel }: { theme: PluginTheme; tab: "sessions" | "trash"; onTab(tab: "sessions" | "trash"): void; sessionsLabel: string; trashLabel: string }) {
+function Tabs({
+  theme,
+  tab,
+  onTab,
+  sessionsLabel,
+  extensionsLabel,
+  trashLabel,
+}: {
+  theme: PluginTheme;
+  tab: MainTab;
+  onTab(tab: MainTab): void;
+  sessionsLabel: string;
+  extensionsLabel: string;
+  trashLabel: string;
+}) {
   const c = theme.colors;
-  const item = (value: "sessions" | "trash", label: string, icon: string) => (
+  const item = (value: MainTab, label: string, icon: string) => (
     <Pressable
       key={value}
       accessibilityRole="tab"
@@ -708,6 +598,7 @@ function Tabs({ theme, tab, onTab, sessionsLabel, trashLabel }: { theme: PluginT
   return (
     <View accessibilityRole="tablist" style={{ flexDirection: "row", padding: 2, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, gap: 2 }}>
       {item("sessions", sessionsLabel, "MessagesSquare")}
+      {item("extensions", extensionsLabel, "Blocks")}
       {item("trash", trashLabel, "Trash2")}
     </View>
   );

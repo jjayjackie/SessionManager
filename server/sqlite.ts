@@ -1,9 +1,10 @@
 import { lstat } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 
 /**
  * Optional read-only SQLite query helper backed by Node's built-in `node:sqlite` (Node 22.5+).
- * Never writes to agent databases and gracefully returns `null` when `node:sqlite` is unavailable
- * or the database is absent/locked.
+ * Never writes to agent databases. Handles WAL-mode databases safely by retrying with an
+ * immutable read-only file URI when a regular read-only open hits lock or `-shm` restrictions.
  */
 
 interface SqliteStatement {
@@ -31,26 +32,17 @@ async function getDatabaseSync(): Promise<DatabaseSyncCtor | null> {
   return cachedCtor;
 }
 
-export async function querySqliteReadOnly(dbPath: string, sql: string): Promise<Record<string, unknown>[] | null> {
-  try {
-    const info = await lstat(dbPath);
-    if (!info.isFile()) return null;
-  } catch {
-    return null;
-  }
-  const DatabaseSync = await getDatabaseSync();
-  if (!DatabaseSync) return null;
+export interface SqliteQueryResult {
+  rows: Record<string, unknown>[] | null;
+  /** True only when the file exists, `node:sqlite` is available, and every read attempt failed. */
+  failed: boolean;
+}
 
+function tryQuery(DatabaseSync: DatabaseSyncCtor, target: string, sql: string, options: { readOnly?: boolean; timeout?: number }): Record<string, unknown>[] {
   let db: SqliteDatabase | null = null;
   try {
-    try {
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
-    } catch {
-      db = new DatabaseSync(dbPath, { readOnly: true });
-    }
+    db = new DatabaseSync(target, options);
     return db.prepare(sql).all();
-  } catch {
-    return null;
   } finally {
     try {
       db?.close();
@@ -58,4 +50,37 @@ export async function querySqliteReadOnly(dbPath: string, sql: string): Promise<
       // ignore close errors
     }
   }
+}
+
+export async function querySqliteReadOnlyResult(dbPath: string, sql: string): Promise<SqliteQueryResult> {
+  try {
+    const info = await lstat(dbPath);
+    if (!info.isFile()) return { rows: null, failed: false };
+  } catch {
+    return { rows: null, failed: false };
+  }
+  const DatabaseSync = await getDatabaseSync();
+  if (!DatabaseSync) return { rows: null, failed: false };
+
+  const immutableUri = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
+  const attempts: Array<{ target: string; options: { readOnly?: boolean; timeout?: number } }> = [
+    { target: dbPath, options: { readOnly: true, timeout: 1000 } },
+    { target: dbPath, options: { readOnly: true } },
+    { target: immutableUri, options: { readOnly: true } },
+  ];
+
+  for (const attempt of attempts) {
+    try {
+      const rows = tryQuery(DatabaseSync, attempt.target, sql, attempt.options);
+      return { rows, failed: false };
+    } catch {
+      // Try next strategy.
+    }
+  }
+  return { rows: null, failed: true };
+}
+
+export async function querySqliteReadOnly(dbPath: string, sql: string): Promise<Record<string, unknown>[] | null> {
+  const { rows } = await querySqliteReadOnlyResult(dbPath, sql);
+  return rows;
 }

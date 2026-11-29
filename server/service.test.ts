@@ -4,9 +4,10 @@ import { appendFile, lstat, mkdir, readFile, readdir, symlink, writeFile } from 
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { hostKey, resumeCommand } from "../shared/format";
-import { DeleteInputSchema, PurgeInputSchema, RestoreInputSchema } from "../shared/schema";
+import { DeleteInputSchema, ListInputSchema, PurgeInputSchema, RestoreInputSchema } from "../shared/schema";
 import { discoverRoots, rootId } from "./roots";
 import { sessionKey } from "./scanner";
+import { SessionManager } from "./service";
 import {
   age,
   assistant,
@@ -576,5 +577,77 @@ describe("roots and helpers", () => {
       resumeCommand({ provider: "antigravity", sessionId: "agy-99", cwd: "", rootPath: "/r", isDefaultRoot: true }),
       "agy --conversation agy-99",
     );
+  });
+});
+
+describe("Antigravity history.jsonl recovery, shells toggle, and WAL artifacts", () => {
+  it("surfaces aborted 0-step conversations recorded in history.jsonl while hiding truly unstarted shells until requested", async () => {
+    const host = await makeHost("agy-history-shells");
+    try {
+      const abortedId = "97c40f8b-6fda-4d94-bb81-83fed446bba2";
+      const shellId = "aeae5632-d6a1-41a8-9fc5-979324e0b1e2";
+      const cwd = "/work/pdf";
+
+      // Aborted "hi" session: .db + brain + history.jsonl, but step_count=0 and no transcript.jsonl
+      await writeFileDeep(join(host.antigravity, "conversations", `${abortedId}.db`), "synthetic-aborted-db");
+      await writeFileDeep(join(host.antigravity, "conversations", `${abortedId}.db-wal`), "wal-bytes");
+      await writeFileDeep(join(host.antigravity, "conversations", `${abortedId}.db-shm`), "shm-bytes");
+      await mkdir(join(host.antigravity, "brain", abortedId), { recursive: true });
+      await writeFileDeep(
+        join(host.antigravity, "history.jsonl"),
+        `${JSON.stringify({ display: "hi", timestamp: 1795900000000, workspace: cwd, conversationId: abortedId })}\n`,
+      );
+
+      // Truly unstarted 0-step pre-allocated shell: .db + empty brain, NO history/transcript/steps
+      await writeFileDeep(join(host.antigravity, "conversations", `${shellId}.db`), "synthetic-shell-db");
+      await mkdir(join(host.antigravity, "brain", shellId), { recursive: true });
+
+      await age(join(host.antigravity, "conversations", `${abortedId}.db`));
+      await age(join(host.antigravity, "conversations", `${abortedId}.db-wal`));
+      await age(join(host.antigravity, "conversations", `${abortedId}.db-shm`));
+      await age(join(host.antigravity, "brain", abortedId));
+      await age(join(host.antigravity, "conversations", `${shellId}.db`));
+      await age(join(host.antigravity, "brain", shellId));
+
+      const manager = new SessionManager({
+        roots: async () => [
+          { id: rootId(host.antigravity, "antigravity"), provider: "antigravity", path: host.antigravity, real: host.antigravity, isDefault: true, source: "default", available: true },
+        ],
+        paseoHome: host.paseo,
+        alive: () => false,
+      });
+
+      // Default list: aborted "hi" session IS visible, unstarted shell is hidden and counted in stats.shells
+      const defaultList = await manager.list(ListInputSchema.parse({}));
+      assert.equal(defaultList.items.length, 1);
+      assert.equal(defaultList.items[0].sessionId, abortedId);
+      assert.equal(defaultList.items[0].title, "hi");
+      assert.equal(defaultList.items[0].cwd, cwd);
+      assert.equal(defaultList.items[0].isShell, false);
+      assert.equal(defaultList.stats.shells, 1);
+      assert.ok(defaultList.stats.shellBytes > 0);
+
+      // Detail pane synthesizes preview from history.jsonl and includes companion .db-wal / .db-shm
+      const detail = await manager.detail(defaultList.items[0].key);
+      assert.equal(detail.preview.length, 1);
+      assert.equal(detail.preview[0].text, "hi");
+      const filePaths = detail.files.map((f) => f.path);
+      assert.ok(filePaths.includes(`conversations/${abortedId}.db`));
+      assert.ok(filePaths.includes(`conversations/${abortedId}.db-wal`));
+      assert.ok(filePaths.includes(`conversations/${abortedId}.db-shm`));
+
+      // With includeShells: true, the unstarted shell becomes visible and can be previewed/deleted
+      const withShells = await manager.list(ListInputSchema.parse({ includeShells: true }));
+      assert.equal(withShells.items.length, 2);
+      const shellSummary = withShells.items.find((item) => item.sessionId === shellId)!;
+      assert.equal(shellSummary.isShell, true);
+
+      const preview = await manager.previewDelete([shellSummary.key]);
+      assert.equal(preview.deletable, 1);
+      const deleted = await manager.deleteSessions([{ key: shellSummary.key, fingerprint: preview.items[0].fingerprint }]);
+      assert.equal(deleted.results[0].ok, true);
+    } finally {
+      await host.cleanup();
+    }
   });
 });
