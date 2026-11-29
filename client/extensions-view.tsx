@@ -238,14 +238,14 @@ export function ExtensionsView({
             highlighted={Boolean(projectPath)}
             onChange={(val) => setProjectPath(val || null)}
           />
-          <Select
+          <Select<ExtensionStatusFilter>
             theme={theme}
             compact
             label={t("ext.statusLabel")}
             value={status}
             options={statusOptions}
             highlighted={status !== "all"}
-            onChange={setStatus}
+            onChange={(next) => setStatus(next)}
           />
           {hasActiveFilters ? <Button theme={theme} compact variant="ghost" icon="X" label={t("filter.reset")} onPress={resetFilters} /> : null}
         </ScrollView>
