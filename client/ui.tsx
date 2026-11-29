@@ -459,6 +459,29 @@ export function TelemetryDivider({ theme }: { theme: PluginTheme }) {
   return <View style={{ width: 1, height: 12, backgroundColor: theme.colors.border }} />;
 }
 
+/** Shared industrial telemetry strip rendered directly below the top command bar on every tab. */
+export function TelemetryStrip({ theme, compact, children }: { theme: PluginTheme; compact: boolean; children: ReactNode }) {
+  const c = theme.colors;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        flexWrap: "wrap",
+        gap: compact ? 10 : 16,
+        minHeight: 34,
+        paddingHorizontal: compact ? 12 : 16,
+        paddingVertical: 7,
+        borderBottomWidth: 1,
+        borderBottomColor: c.border,
+        backgroundColor: c.surface1,
+      }}
+    >
+      {children}
+    </View>
+  );
+}
+
 /** Isolated debounced search input that avoids parent re-renders while typing. */
 export const SearchBox = memo(function SearchBox({
   theme,

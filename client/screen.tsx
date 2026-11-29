@@ -16,7 +16,7 @@ import {
   type SortKey,
   type StateFilter,
 } from "../shared/schema";
-import { useRefresh, useSessionList } from "./data";
+import { useRefresh, useSessionList, useTabFetchState } from "./data";
 import { DeleteDialog } from "./delete-dialog";
 import { DetailPane } from "./detail-pane";
 import { ExtensionsView } from "./extensions-view";
@@ -34,6 +34,7 @@ import {
   Select,
   TelemetryDivider,
   TelemetryItem,
+  TelemetryStrip,
   type SelectOption,
 } from "./ui";
 
@@ -149,9 +150,17 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   );
   const list = useSessionList(host.id, input);
   const refresh = useRefresh(host.id, input);
+  const tabFetch = useTabFetchState(host.id);
   const hosts = useHosts();
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status;
   const data = list.data;
+
+  const refreshBusy = tab === "sessions" ? refresh.isPending : tab === "extensions" ? tabFetch.extFetching : tabFetch.trashFetching;
+  const onRefreshActiveTab = useCallback(() => {
+    if (tab === "sessions") refresh.mutate();
+    else if (tab === "extensions") tabFetch.refreshExtensions();
+    else tabFetch.refreshTrash();
+  }, [refresh, tab, tabFetch]);
 
   const mode = layout.compact || (width > 0 && width < MEDIUM) ? "compact" : width >= WIDE ? "wide" : "medium";
   const wide = mode === "wide";
@@ -292,9 +301,20 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const px = mode === "compact" ? 12 : 16;
 
   const header = (
-    <View style={{ backgroundColor: c.surface0, borderBottomWidth: 1, borderBottomColor: c.border }}>
-      {/* Top Command Bar */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap", paddingHorizontal: px, paddingVertical: mode === "compact" ? 10 : 12 }}>
+    <View style={{ backgroundColor: c.surface0 }}>
+      {/* Band 1: Unified Top Command Bar (identical across Sessions, Extensions, and Trash) */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          paddingHorizontal: px,
+          paddingVertical: mode === "compact" ? 10 : 12,
+          borderBottomWidth: 1,
+          borderBottomColor: c.border,
+        }}
+      >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <View
             style={{
@@ -322,26 +342,20 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           extensionsLabel={t("toolbar.extensions")}
           trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })}
         />
-        {tab !== "extensions" ? (
-          <Button theme={theme} compact iconOnly={mode === "compact"} icon="RefreshCw" label={t("toolbar.refresh")} busy={refresh.isPending} onPress={() => refresh.mutate()} />
-        ) : null}
+        <Button
+          theme={theme}
+          compact
+          iconOnly={mode === "compact"}
+          icon="RefreshCw"
+          label={t("toolbar.refresh")}
+          busy={refreshBusy}
+          onPress={onRefreshActiveTab}
+        />
       </View>
 
-      {/* Industrial Telemetry Strip (Sessions / Trash) */}
-      {tab !== "extensions" ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: mode === "compact" ? 10 : 16,
-            paddingHorizontal: px,
-            paddingVertical: 7,
-            borderTopWidth: 1,
-            borderTopColor: c.border,
-            backgroundColor: c.surface1,
-          }}
-        >
+      {/* Band 2: Sessions Industrial Telemetry Strip */}
+      {tab === "sessions" ? (
+        <TelemetryStrip theme={theme} compact={mode === "compact"}>
           <TelemetryItem theme={theme} label={t("telemetry.sessions")} value={String(stats?.sessions ?? 0)} />
           <TelemetryDivider theme={theme} />
           <TelemetryItem theme={theme} label={t("telemetry.projects")} value={String(stats?.projects ?? 0)} />
@@ -378,12 +392,12 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
               {t("status.updated", { time: formatTime(data.scannedAt, locale) })}
             </Text>
           ) : null}
-        </View>
+        </TelemetryStrip>
       ) : null}
 
-      {/* Provider Switcher + Search & Filter Bar */}
+      {/* Band 3: Sessions Provider Switcher + Search & Filter Bar */}
       {tab === "sessions" ? (
-        <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderTopWidth: 1, borderTopColor: c.border }}>
+        <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border }}>
           <View style={{ flexDirection: mode === "compact" ? "column" : "row", alignItems: mode === "compact" ? "stretch" : "center", gap: 8 }}>
             <ProviderBar
               theme={theme}
@@ -443,18 +457,18 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
         </View>
       ) : null}
 
-      {tab !== "extensions" && offline && data ? (
-        <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
+      {offline && data ? (
+        <View style={{ paddingHorizontal: px, paddingTop: 10, paddingBottom: tab === "sessions" ? 10 : 0 }}>
           <Banner theme={theme} tone="warning" text={t("status.offline")} />
         </View>
       ) : null}
-      {tab !== "extensions" && list.isError ? (
-        <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
+      {tab === "sessions" && list.isError ? (
+        <View style={{ paddingHorizontal: px, paddingVertical: 8 }}>
           <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(list.error) })} action={<Button theme={theme} compact label={t("status.retry")} onPress={() => void list.refetch()} />} />
         </View>
       ) : null}
-      {tab !== "extensions" && data?.warnings.length ? (
-        <View style={{ paddingHorizontal: px, paddingBottom: 10 }}>
+      {tab === "sessions" && data?.warnings.length ? (
+        <View style={{ paddingHorizontal: px, paddingVertical: 8 }}>
           <Banner
             theme={theme}
             tone="warning"
@@ -478,9 +492,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
       {tab === "extensions" ? (
         <ExtensionsView theme={theme} hostId={host.id} mode={mode} extraWide={extraWide} initialKind={paramKind} />
       ) : tab === "trash" ? (
-        <ScrollView style={{ flex: 1 }}>
-          <TrashView theme={theme} hostId={host.id} compact={mode === "compact"} />
-        </ScrollView>
+        <TrashView theme={theme} hostId={host.id} compact={mode === "compact"} />
       ) : list.isPending && !data ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <ActivityIndicator color={c.foregroundMuted} />

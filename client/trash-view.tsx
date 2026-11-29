@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { formatBytes } from "../shared/format";
@@ -8,7 +8,7 @@ import type { OperationOutput, TrashEntry } from "../shared/schema";
 import { usePurge, useRestore, useTrash } from "./data";
 import { errorText, formatDateTime } from "./format";
 import { messages } from "./messages";
-import { Badge, Banner, Button, Checkbox, ProviderTag } from "./ui";
+import { Badge, Banner, Button, Checkbox, ProviderTag, TelemetryDivider, TelemetryItem, TelemetryStrip } from "./ui";
 
 interface Props {
   theme: PluginTheme;
@@ -27,6 +27,7 @@ export function TrashView({ theme, hostId, compact }: Props) {
   const c = theme.colors;
   const entries = trash.data?.entries ?? [];
   const busy = restore.isPending || purge.isPending;
+  const px = compact ? 12 : 16;
 
   function prune(result: OperationOutput) {
     const done = new Set(result.results.filter((item) => item.ok).map((item) => item.id));
@@ -62,6 +63,15 @@ export function TrashView({ theme, hostId, compact }: Props) {
     }
   }
 
+  async function copyPath(path: string) {
+    try {
+      await copyText(path);
+      toast.show(t("detail.copied"), { variant: "success" });
+    } catch {
+      toast.error(t("detail.copyFailed"));
+    }
+  }
+
   const toggle = (id: string) =>
     setSelected((current) => {
       const next = new Set(current);
@@ -73,28 +83,38 @@ export function TrashView({ theme, hostId, compact }: Props) {
   const purgeEntries = purgeTarget ? (purgeTarget.all ? entries : entries.filter((entry) => purgeTarget.ids.includes(entry.trashId))) : [];
   const purgeBytes = purgeEntries.reduce((sum, entry) => sum + entry.bytes, 0);
 
-  if (trash.isPending) {
-    return (
-      <View style={{ padding: 28, alignItems: "center" }}>
-        <ActivityIndicator color={c.foregroundMuted} />
-      </View>
-    );
-  }
-
   return (
-    <View style={{ gap: 12, padding: compact ? 12 : 16 }}>
-      {trash.isError ? <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(trash.error) })} /> : null}
-      {trash.data ? (
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}>
-          <Text selectable style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", flex: 1 }}>
-            {t("trash.location", { path: trash.data.path })}
-          </Text>
-          <Text style={{ color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-            {formatBytes(trash.data.bytes)}
-          </Text>
-        </View>
-      ) : null}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap", paddingHorizontal: 10, paddingVertical: 8, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1 }}>
+    <View style={{ flex: 1, minHeight: 0 }}>
+      {/* Band 2: Unified Telemetry Strip */}
+      <TelemetryStrip theme={theme} compact={compact}>
+        <TelemetryItem theme={theme} label={t("trash.entries")} value={String(entries.length)} />
+        <TelemetryDivider theme={theme} />
+        <TelemetryItem theme={theme} label={t("trash.storage")} value={formatBytes(trash.data?.bytes ?? 0)} mono />
+        <View style={{ flex: 1 }} />
+        {trash.data?.path ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, maxWidth: compact ? "100%" : "55%" }}>
+            <Text selectable numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", flexShrink: 1 }}>
+              {t("trash.location", { path: trash.data.path })}
+            </Text>
+            <Button theme={theme} compact iconOnly icon="Copy" label={t("detail.copy")} onPress={() => void copyPath(trash.data!.path)} />
+          </View>
+        ) : null}
+      </TelemetryStrip>
+
+      {/* Band 3: Bulk Action Control Bar */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          paddingHorizontal: px,
+          paddingVertical: 9,
+          borderBottomWidth: 1,
+          borderBottomColor: c.border,
+          backgroundColor: c.surface0,
+        }}
+      >
         <Checkbox
           theme={theme}
           checked={allSelected}
@@ -103,34 +123,51 @@ export function TrashView({ theme, hostId, compact }: Props) {
           disabled={!entries.length}
           onToggle={() => setSelected(allSelected ? new Set() : new Set(entries.map((entry) => entry.trashId)))}
         />
-        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600", flex: 1 }}>{selected.size ? t("list.selected", { count: selected.size }) : t("trash.selectAll")}</Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12, fontWeight: "600", flex: 1 }}>
+          {selected.size ? t("list.selected", { count: selected.size }) : t("trash.selectAll")}
+        </Text>
         <Button theme={theme} compact icon="RotateCcw" label={t("trash.restoreSelected")} disabled={!selected.size || busy} busy={restore.isPending} onPress={() => void runRestore([...selected])} />
         <Button theme={theme} compact icon="Trash2" variant="danger" label={t("trash.purgeSelected")} disabled={!selected.size || busy} onPress={() => setPurgeTarget({ ids: [...selected], all: false })} />
         <Button theme={theme} compact icon="Flame" variant="danger" label={t("trash.purgeAll")} disabled={!entries.length || busy} onPress={() => setPurgeTarget({ ids: [], all: true })} />
       </View>
-      {entries.length ? (
-        <View style={{ borderWidth: 1, borderColor: c.border, borderRadius: 5, overflow: "hidden" }}>
-          {entries.map((entry, index) => (
-            <TrashRow
-              key={entry.trashId}
-              theme={theme}
-              entry={entry}
-              locale={locale}
-              last={index === entries.length - 1}
-              selected={selected.has(entry.trashId)}
-              busy={busy}
-              onToggle={() => toggle(entry.trashId)}
-              onRestore={() => void runRestore([entry.trashId])}
-              onPurge={() => setPurgeTarget({ ids: [entry.trashId], all: false })}
-            />
-          ))}
+
+      {trash.isError ? (
+        <View style={{ paddingHorizontal: px, paddingTop: 10 }}>
+          <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(trash.error) })} />
+        </View>
+      ) : null}
+
+      {/* Band 4: Flat Industrial List */}
+      {trash.isPending ? (
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
+          <ActivityIndicator color={c.foregroundMuted} />
         </View>
       ) : (
-        <View style={{ alignItems: "center", padding: 44, gap: 10 }}>
-          <Icon name="Trash" size={26} color={c.foregroundMuted} />
-          <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("trash.empty")}</Text>
-        </View>
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+          {entries.length ? (
+            entries.map((entry) => (
+              <TrashRow
+                key={entry.trashId}
+                theme={theme}
+                compact={compact}
+                entry={entry}
+                locale={locale}
+                selected={selected.has(entry.trashId)}
+                busy={busy}
+                onToggle={() => toggle(entry.trashId)}
+                onRestore={() => void runRestore([entry.trashId])}
+                onPurge={() => setPurgeTarget({ ids: [entry.trashId], all: false })}
+              />
+            ))
+          ) : (
+            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
+              <Icon name="Trash" size={26} color={c.foregroundMuted} />
+              <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("trash.empty")}</Text>
+            </View>
+          )}
+        </ScrollView>
       )}
+
       <Modal
         title={t("trash.purgeTitle")}
         icon={<Icon name="TriangleAlert" size={18} color={c.statusDanger} />}
@@ -153,9 +190,9 @@ export function TrashView({ theme, hostId, compact }: Props) {
 
 function TrashRow({
   theme,
+  compact,
   entry,
   locale,
-  last,
   selected,
   busy,
   onToggle,
@@ -163,9 +200,9 @@ function TrashRow({
   onPurge,
 }: {
   theme: PluginTheme;
+  compact: boolean;
   entry: TrashEntry;
   locale: string;
-  last: boolean;
   selected: boolean;
   busy: boolean;
   onToggle(): void;
@@ -180,9 +217,10 @@ function TrashRow({
       style={{
         flexDirection: "row",
         gap: 10,
-        padding: 12,
+        paddingHorizontal: compact ? 10 : 14,
+        paddingVertical: 11,
         alignItems: "flex-start",
-        borderBottomWidth: last ? 0 : 1,
+        borderBottomWidth: 1,
         borderBottomColor: c.border,
         backgroundColor: selected ? c.surface1 : "transparent",
         flexWrap: "wrap",

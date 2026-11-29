@@ -21,7 +21,8 @@ export function buildSessionBadges(session: SessionSummary, t: (key: string) => 
   if (session.state === "running") badges.push({ key: "running", label: t("badge.running"), tone: "success", icon: "Activity" });
   else if (session.state === "recent") badges.push({ key: "recent", label: t("badge.recent"), tone: "warning", icon: "Activity" });
   if (session.health === "damaged") badges.push({ key: "damaged", label: t("badge.damaged"), tone: "danger", icon: "TriangleAlert" });
-  if (session.health === "empty") badges.push({ key: "empty", label: t("badge.empty"), tone: "neutral" });
+  if (session.isShell) badges.push({ key: "shell", label: t("badge.shell"), tone: "warning", icon: "PackageOpen" });
+  else if (session.health === "empty") badges.push({ key: "empty", label: t("badge.empty"), tone: "neutral" });
   if (session.duplicateId) badges.push({ key: "duplicate", label: t("badge.duplicate"), tone: "warning", icon: "Copy" });
   if (session.paseo) badges.push({ key: "paseo", label: session.paseo.archived ? t("badge.archived") : t("badge.paseo"), tone: "accent" });
   return badges;
