@@ -1,5 +1,6 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback } from "react";
 import {
   deleteSessions,
   listSessions,
@@ -103,4 +104,22 @@ export function usePurge(hostId: string) {
     mutationFn: (input: { trashIds: string[]; all: boolean }) => purge({ ...input, confirm: true }),
     onSettled: () => client.invalidateQueries({ queryKey: hostKey(hostId) }),
   });
+}
+
+/** Unified fetch status and refresh dispatchers for Extensions and Trash tabs from the shared top bar. */
+export function useTabFetchState(hostId: string) {
+  const client = useQueryClient();
+  const extFetching = useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
+  const trashFetching = useIsFetching({ queryKey: hostKey(hostId, "trash") }) > 0;
+
+  const refreshExtensions = useCallback(() => {
+    void client.refetchQueries({ queryKey: hostKey(hostId, "extensions"), type: "active" });
+    void client.refetchQueries({ queryKey: hostKey(hostId, "extension-backups"), type: "active" });
+  }, [client, hostId]);
+
+  const refreshTrash = useCallback(() => {
+    void client.refetchQueries({ queryKey: hostKey(hostId, "trash"), type: "active" });
+  }, [client, hostId]);
+
+  return { extFetching, trashFetching, refreshExtensions, refreshTrash };
 }

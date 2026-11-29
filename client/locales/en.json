@@ -91,6 +91,7 @@
     "recent": "In use",
     "damaged": "Damaged",
     "empty": "Empty",
+    "shell": "Shell",
     "duplicate": "Duplicate ID",
     "paseo": "Paseo",
     "archived": "Archived"
@@ -130,6 +131,7 @@
     "you": "Prompt",
     "damaged_one": "{{count}} line could not be parsed. Everything else is shown.",
     "damaged_other": "{{count}} lines could not be parsed. Everything else is shown.",
+    "shellNotice": "Unstarted pre-allocated Antigravity workspace shell (0 steps, no messages). Safe to move to trash to reclaim disk space.",
     "loading": "Loading details"
   },
   "delete": {
@@ -149,6 +151,8 @@
     "failed": "Nothing was deleted."
   },
   "trash": {
+    "entries": "Entries",
+    "storage": "Reclaimable",
     "empty": "The trash is empty.",
     "location": "Host trash: {{path}}",
     "restore": "Restore",
@@ -195,6 +199,7 @@
     "disabled": "Disabled",
     "readonly": "Read-only",
     "searchPlaceholder": "Search skills, MCP servers, plugins, commands, or paths",
+    "showing": "Showing {{shown}} of {{total}}",
     "emptyFiltered": "No extensions match the current filters.",
     "emptyHost": "No Claude Code, Codex, or Antigravity skills, MCP servers, or plugins found on this host.",
     "detailTitle": "Extension details",

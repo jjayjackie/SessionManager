@@ -88,6 +88,7 @@
     "recent": "使用中",
     "damaged": "已损坏",
     "empty": "空会话",
+    "shell": "空壳",
     "duplicate": "ID 重复",
     "paseo": "Paseo",
     "archived": "已归档"
@@ -124,6 +125,7 @@
     "noPreview": "此会话没有可读取的消息。",
     "you": "提问",
     "damaged_other": "{{count}} 行无法解析，其余内容已正常显示。",
+    "shellNotice": "Antigravity 预分配的未启动空壳（0 步、无对话内容），可安全移入回收站释放磁盘空间。",
     "loading": "正在加载详情"
   },
   "delete": {
@@ -140,6 +142,8 @@
     "failed": "未删除任何会话。"
   },
   "trash": {
+    "entries": "条目",
+    "storage": "可回收占用",
     "empty": "回收站为空。",
     "location": "主机回收站：{{path}}",
     "restore": "恢复",
@@ -182,6 +186,7 @@
     "disabled": "已禁用",
     "readonly": "只读",
     "searchPlaceholder": "搜索 Skills、MCP 服务、插件、命令或路径",
+    "showing": "当前显示 {{shown}} / 共 {{total}}",
     "emptyFiltered": "没有符合当前筛选条件的扩展项。",
     "emptyHost": "此主机上尚未发现 Claude Code、Codex 或 Antigravity 的 Skill、MCP 或插件。",
     "detailTitle": "扩展详情",

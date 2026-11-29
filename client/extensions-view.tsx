@@ -13,8 +13,8 @@ import {
 import type { ProviderFilter } from "../shared/schema";
 import { BackupModal } from "./backup-modal";
 import { ExtensionDetail } from "./extension-detail";
-import { useExtensionsList, useRefreshExtensions, useToggleExtension } from "./extensions-data";
-import { errorText } from "./format";
+import { useExtensionsList, useToggleExtension } from "./extensions-data";
+import { errorText, formatTime } from "./format";
 import { messages } from "./messages";
 import {
   Badge,
@@ -27,6 +27,8 @@ import {
   Switch,
   TelemetryDivider,
   TelemetryItem,
+  TelemetryStrip,
+  providerBrandColor,
   type SelectOption,
 } from "./ui";
 
@@ -48,7 +50,7 @@ export function ExtensionsView({
   extraWide: boolean;
   initialKind?: ExtensionKindFilter;
 }) {
-  const { t } = useTranslation(messages);
+  const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const c = theme.colors;
 
@@ -67,14 +69,14 @@ export function ExtensionsView({
     [provider, kind, projectPath, status, search],
   );
   const query = useExtensionsList(hostId, input, true);
-  const refresh = useRefreshExtensions(hostId, input);
   const toggle = useToggleExtension(hostId);
 
   const data = query.data;
   const items = useMemo(() => data?.items ?? [], [data?.items]);
   const stats = data?.stats;
   const wide = mode === "wide";
-  const px = mode === "compact" ? 12 : 16;
+  const compact = mode === "compact";
+  const px = compact ? 12 : 16;
 
   const activeItem = useMemo(() => (activeId ? items.find((item) => item.id === activeId) ?? null : null), [activeId, items]);
 
@@ -154,20 +156,8 @@ export function ExtensionsView({
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      {/* Telemetry Strip */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: mode === "compact" ? 10 : 16,
-          paddingHorizontal: px,
-          paddingVertical: 7,
-          borderBottomWidth: 1,
-          borderBottomColor: c.border,
-          backgroundColor: c.surface1,
-        }}
-      >
+      {/* Band 2: Unified Telemetry Strip (refresh lives in the top command bar, identical to Sessions & Trash) */}
+      <TelemetryStrip theme={theme} compact={compact}>
         <TelemetryItem theme={theme} label={t("ext.telemetryEnabled")} value={`${stats?.enabled ?? 0}/${stats?.total ?? 0}`} valueColor={c.statusSuccess} mono />
         <TelemetryDivider theme={theme} />
         <TelemetryItem theme={theme} label={t("ext.kind.skill")} value={String(stats?.byKind.skill ?? 0)} />
@@ -183,20 +173,16 @@ export function ExtensionsView({
           label={t("ext.backupsButton", { count: stats?.backupCount ?? 0 })}
           onPress={() => setBackupsOpen(true)}
         />
-        <Button
-          theme={theme}
-          compact
-          iconOnly={mode === "compact"}
-          icon="RefreshCw"
-          label={t("toolbar.refresh")}
-          busy={refresh.isPending}
-          onPress={() => refresh.mutate()}
-        />
-      </View>
+        {data?.scannedAt ? (
+          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            {t("status.updated", { time: formatTime(data.scannedAt, locale) })}
+          </Text>
+        ) : null}
+      </TelemetryStrip>
 
-      {/* Filter Toolbar */}
+      {/* Band 3: Filter Toolbar (mirrors Sessions' 2-row control bar) */}
       <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface0 }}>
-        <View style={{ flexDirection: mode === "compact" ? "column" : "row", alignItems: mode === "compact" ? "stretch" : "center", gap: 8 }}>
+        <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
           <ProviderBar
             theme={theme}
             value={provider}
@@ -207,7 +193,7 @@ export function ExtensionsView({
           />
           <SearchBox
             theme={theme}
-            compact={mode === "compact"}
+            compact={compact}
             placeholder={t("ext.searchPlaceholder")}
             clearLabel={t("toolbar.clearSearch")}
             resetToken={searchResetToken}
@@ -216,7 +202,6 @@ export function ExtensionsView({
         </View>
 
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 6, alignItems: "center" }}>
-          {/* Kind segmented control */}
           <KindBar
             theme={theme}
             value={kind}
@@ -271,35 +256,59 @@ export function ExtensionsView({
         ) : null}
       </View>
 
-      {/* Main Content */}
+      {/* Band 4: Main Content Workspace */}
       {query.isPending && !data ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <ActivityIndicator color={c.foregroundMuted} />
         </View>
       ) : (
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: px, gap: 6, flexGrow: 1 }}>
-            {items.length === 0 ? (
-              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 8 }}>
-                <Icon name="Blocks" size={24} color={c.foregroundMuted} />
-                <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-                  {hasActiveFilters ? t("ext.emptyFiltered") : t("ext.emptyHost")}
+          <View style={{ flex: 1, minHeight: 0 }}>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: compact ? 10 : 14,
+                paddingVertical: 7,
+                borderBottomWidth: 1,
+                borderBottomColor: c.border,
+                backgroundColor: c.surface1,
+              }}
+            >
+              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                {t("ext.showing", { shown: items.length, total: stats?.total ?? items.length })}
+              </Text>
+              {projectPath ? (
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", maxWidth: "55%" }}>
+                  {projectPath}
                 </Text>
-              </View>
-            ) : (
-              items.map((item) => (
-                <ExtensionRow
-                  key={item.id}
-                  theme={theme}
-                  item={item}
-                  active={activeId === item.id}
-                  busy={busyId === item.id}
-                  onOpen={setActiveId}
-                  onToggle={handleToggle}
-                />
-              ))
-            )}
-          </ScrollView>
+              ) : null}
+            </View>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+              {items.length === 0 ? (
+                <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 36, gap: 8 }}>
+                  <Icon name="Blocks" size={24} color={c.foregroundMuted} />
+                  <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+                    {hasActiveFilters ? t("ext.emptyFiltered") : t("ext.emptyHost")}
+                  </Text>
+                </View>
+              ) : (
+                items.map((item) => (
+                  <ExtensionRow
+                    key={item.id}
+                    theme={theme}
+                    compact={compact}
+                    item={item}
+                    active={activeId === item.id}
+                    busy={busyId === item.id}
+                    onOpen={setActiveId}
+                    onToggle={handleToggle}
+                  />
+                ))
+              )}
+            </ScrollView>
+          </View>
 
           {wide ? (
             <View style={{ width: extraWide ? 428 : 376, borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
@@ -392,6 +401,7 @@ const KindBar = memo(function KindBar({
 
 const ExtensionRow = memo(function ExtensionRow({
   theme,
+  compact,
   item,
   active,
   busy,
@@ -399,6 +409,7 @@ const ExtensionRow = memo(function ExtensionRow({
   onToggle,
 }: {
   theme: PluginTheme;
+  compact: boolean;
   item: ExtensionItem;
   active: boolean;
   busy: boolean;
@@ -432,18 +443,19 @@ const ExtensionRow = memo(function ExtensionRow({
         flexDirection: "row",
         alignItems: "center",
         gap: 10,
-        paddingHorizontal: 11,
-        paddingVertical: 9,
-        borderRadius: 5,
-        borderWidth: 1,
-        borderColor: active ? c.accent : c.border,
-        backgroundColor: active ? c.surface2 : pressed ? c.surface1 : c.surface0,
-        opacity: item.enabled ? 1 : 0.72,
+        paddingHorizontal: compact ? 10 : 14,
+        paddingVertical: 11,
+        borderBottomWidth: 1,
+        borderBottomColor: c.border,
+        borderLeftWidth: 2.5,
+        borderLeftColor: active ? providerBrandColor(item.provider) : "transparent",
+        backgroundColor: active ? c.surface2 : pressed ? c.surface1 : "transparent",
+        opacity: item.enabled ? 1 : 0.74,
       })}
     >
       <ProviderTag theme={theme} provider={item.provider} />
 
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13.5, fontWeight: "600", flexShrink: 1 }}>
             {item.displayName}

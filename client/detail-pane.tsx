@@ -126,6 +126,7 @@ function DetailBody({
 
       {detail.blocked ? <Banner theme={theme} tone="warning" text={t(`reason.${detail.blocked}`)} /> : null}
       {s.badLines ? <Banner theme={theme} tone="danger" text={t("detail.damaged", { count: s.badLines })} /> : null}
+      {s.isShell ? <Banner theme={theme} tone="neutral" text={t("detail.shellNotice")} /> : null}
 
       {/* Terminal Resume Command */}
       <View style={{ gap: 6 }}>
