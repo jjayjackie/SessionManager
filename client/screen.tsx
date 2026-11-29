@@ -16,7 +16,7 @@ import {
   type SortKey,
   type StateFilter,
 } from "../shared/schema";
-import { useRefresh, useSessionList, useTabFetchState } from "./data";
+import { useMatchingSessionKeys, useRefresh, useSessionList, useTabFetchState } from "./data";
 import { DeleteDialog } from "./delete-dialog";
 import { DetailPane } from "./detail-pane";
 import { ExtensionsView } from "./extensions-view";
@@ -149,6 +149,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     [search, projectKey, filters, page],
   );
   const list = useSessionList(host.id, input);
+  const matchingKeys = useMatchingSessionKeys(host.id);
   const refresh = useRefresh(host.id, input);
   const tabFetch = useTabFetchState(host.id);
   const hosts = useHosts();
@@ -218,6 +219,18 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     });
   }, [items]);
   const clearSelection = useCallback(() => setSelected(new Set()), []);
+  const selectAllMatching = useCallback(async () => {
+    try {
+      const res = await matchingKeys.mutateAsync(input);
+      setSelected((current) => {
+        const next = new Set(current);
+        for (const key of res.keys) next.add(key);
+        return next;
+      });
+    } catch {
+      // Handled via list error state on next refresh if host is unavailable.
+    }
+  }, [input, matchingKeys]);
   const requestDelete = useCallback(
     (keys: string[]) => {
       if (!wide) setActiveKey(null);
@@ -502,7 +515,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           {mode !== "compact" ? (
             <ProjectNav theme={theme} width={wide ? (extraWide ? 248 : 216) : 204} projects={projects} total={providerTotal} active={projectKey} onSelect={changeProject} />
           ) : null}
-          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+          <View style={{ flex: 1, minHeight: 0 }}>
             <SessionList
               theme={theme}
               compact={mode === "compact"}
@@ -516,12 +529,14 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
               emptyHost={Boolean(data && data.stats.sessions === 0)}
               onToggle={toggle}
               onTogglePage={togglePage}
+              onSelectAllMatching={() => void selectAllMatching()}
+              selectingAll={matchingKeys.isPending}
               onClearSelection={clearSelection}
               onDeleteSelected={deleteSelected}
               onOpen={open}
               onPage={setPage}
             />
-          </ScrollView>
+          </View>
           {wide ? (
             <View style={{ width: extraWide ? 428 : 376, borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
               <ScrollView style={{ flex: 1 }}>{detail}</ScrollView>

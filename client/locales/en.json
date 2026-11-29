@@ -69,6 +69,7 @@
   },
   "list": {
     "selectPage": "Select all on this page",
+    "selectAllMatching": "Select all {{count}}",
     "showing": "Showing {{shown}} of {{total}}",
     "selected_one": "{{count}} selected",
     "selected_other": "{{count}} selected",
@@ -153,6 +154,9 @@
   "trash": {
     "entries": "Entries",
     "storage": "Reclaimable",
+    "searchPlaceholder": "Search trash titles, paths, or IDs",
+    "emptyFiltered": "No trash entries match the current filter.",
+    "copyPath": "Copy path",
     "empty": "The trash is empty.",
     "location": "Host trash: {{path}}",
     "restore": "Restore",
@@ -251,6 +255,7 @@
     "toggleFailed": "Could not update extension state.",
     "loadError": "Could not load extensions: {{message}}",
     "backupsButton": "Snapshots ({{count}})",
+    "snapshotsCount": "Snapshots",
     "backupsTitle": "Configuration snapshots",
     "backupsLocation": "Snapshot folder: {{path}}",
     "backupsEmpty": "No configuration snapshots recorded yet.",

@@ -650,4 +650,45 @@ describe("Antigravity history.jsonl recovery, shells toggle, and WAL artifacts",
       await host.cleanup();
     }
   });
+
+  it("supports listMatchingKeys and bulk preview/delete/restore beyond 500 shells", async () => {
+    const host = await makeHost("agy-bulk-shells");
+    try {
+      const count = 520;
+      const convDir = join(host.antigravity, "conversations");
+      await mkdir(convDir, { recursive: true });
+      await Promise.all(
+        Array.from({ length: count }, async (_, i) => {
+          const id = `shell-${String(i).padStart(4, "0")}`;
+          const dbPath = join(convDir, `${id}.db`);
+          await writeFile(dbPath, "synthetic-shell");
+          await age(dbPath);
+        }),
+      );
+
+      const mgr = new SessionManager({
+        roots: async () => [
+          { id: rootId(host.antigravity, "antigravity"), provider: "antigravity", path: host.antigravity, real: host.antigravity, isDefault: true, source: "default", available: true },
+        ],
+        paseoHome: host.paseo,
+        alive: () => false,
+      });
+
+      const matching = await mgr.listMatchingKeys(ListInputSchema.parse({ includeShells: true }));
+      assert.equal(matching.total, count);
+      assert.equal(matching.keys.length, count);
+      assert.equal(matching.truncated, false);
+
+      const preview = await mgr.previewDelete(matching.keys);
+      assert.equal(preview.deletable, count);
+
+      const deleted = await mgr.deleteSessions(preview.items.map((item) => ({ key: item.key, fingerprint: item.fingerprint })));
+      assert.equal(deleted.results.filter((r) => r.ok).length, count);
+
+      const afterList = await mgr.list(ListInputSchema.parse({ includeShells: true }));
+      assert.equal(afterList.stats.shells, 0);
+    } finally {
+      await host.cleanup();
+    }
+  });
 });

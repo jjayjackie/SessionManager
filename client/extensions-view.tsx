@@ -156,7 +156,7 @@ export function ExtensionsView({
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      {/* Band 2: Unified Telemetry Strip (refresh lives in the top command bar, identical to Sessions & Trash) */}
+      {/* Band 2: Pure-Text Telemetry Strip (exact same 34px geometry as Sessions & Trash) */}
       <TelemetryStrip theme={theme} compact={compact}>
         <TelemetryItem theme={theme} label={t("ext.telemetryEnabled")} value={`${stats?.enabled ?? 0}/${stats?.total ?? 0}`} valueColor={c.statusSuccess} mono />
         <TelemetryDivider theme={theme} />
@@ -165,14 +165,9 @@ export function ExtensionsView({
         <TelemetryItem theme={theme} label={t("ext.kind.mcp")} value={String(stats?.byKind.mcp ?? 0)} />
         <TelemetryDivider theme={theme} />
         <TelemetryItem theme={theme} label={t("ext.kind.plugin")} value={String(stats?.byKind.plugin ?? 0)} />
+        <TelemetryDivider theme={theme} />
+        <TelemetryItem theme={theme} label={t("ext.snapshotsCount")} value={String(stats?.backupCount ?? 0)} mono />
         <View style={{ flex: 1 }} />
-        <Button
-          theme={theme}
-          compact
-          icon="History"
-          label={t("ext.backupsButton", { count: stats?.backupCount ?? 0 })}
-          onPress={() => setBackupsOpen(true)}
-        />
         {data?.scannedAt ? (
           <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
             {t("status.updated", { time: formatTime(data.scannedAt, locale) })}
@@ -180,7 +175,7 @@ export function ExtensionsView({
         ) : null}
       </TelemetryStrip>
 
-      {/* Band 3: Filter Toolbar (mirrors Sessions' 2-row control bar) */}
+      {/* Band 3: 2-Row Filter Toolbar (exact same coordinates as Sessions & Trash) */}
       <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface0 }}>
         <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
           <ProviderBar
@@ -231,6 +226,13 @@ export function ExtensionsView({
             options={statusOptions}
             highlighted={status !== "all"}
             onChange={(next) => setStatus(next)}
+          />
+          <Button
+            theme={theme}
+            compact
+            icon="History"
+            label={t("ext.backupsButton", { count: stats?.backupCount ?? 0 })}
+            onPress={() => setBackupsOpen(true)}
           />
           {hasActiveFilters ? <Button theme={theme} compact variant="ghost" icon="X" label={t("filter.reset")} onPress={resetFilters} /> : null}
         </ScrollView>

@@ -3,6 +3,7 @@ import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient 
 import { useCallback } from "react";
 import {
   deleteSessions,
+  listSessionKeys,
   listSessions,
   listTrash,
   previewDelete,
@@ -11,12 +12,23 @@ import {
   sessionDetail,
 } from "../shared/contracts";
 import { hostKey } from "../shared/format";
-import type { ListInput } from "../shared/schema";
+import type { ListInput, OperationResult, PreviewItem, PreviewOutput } from "../shared/schema";
 
 /**
  * Query hooks. Paseo gives each host its own query client; keys still start with the host ID so
- * data from one host can never be shown for another.
+ * data from one host can never be shown for another. Large bulk operations are automatically
+ * chunked into safe RPC batches so selecting thousands of items never hits payload or batch limits.
  */
+
+const RPC_CHUNK_SIZE = 300;
+
+function chunkArray<T>(items: readonly T[], size = RPC_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
 
 export function useSessionList(hostId: string, input: ListInput) {
   const list = useRpc(listSessions);
@@ -28,6 +40,13 @@ export function useSessionList(hostId: string, input: ListInput) {
     // Poll quickly while the first scan runs, then refresh periodically and after reconnects.
     refetchInterval: (query) => (query.state.data?.scanning ? 1500 : 30_000),
     retry: 2,
+  });
+}
+
+export function useMatchingSessionKeys(_hostId: string) {
+  const fetchKeys = useRpc(listSessionKeys);
+  return useMutation({
+    mutationFn: (input: ListInput) => fetchKeys(input),
   });
 }
 
@@ -58,7 +77,22 @@ export function useDeletePreview(hostId: string, keys: string[] | null) {
   const preview = useRpc(previewDelete);
   return useQuery({
     queryKey: hostKey(hostId, "preview", keys),
-    queryFn: () => preview({ keys: keys ?? [] }),
+    queryFn: async (): Promise<PreviewOutput> => {
+      const list = keys ?? [];
+      if (list.length <= RPC_CHUNK_SIZE) return preview({ keys: list });
+      const items: PreviewItem[] = [];
+      let deletable = 0;
+      let files = 0;
+      let bytes = 0;
+      for (const chunk of chunkArray(list)) {
+        const res = await preview({ keys: chunk });
+        items.push(...res.items);
+        deletable += res.deletable;
+        files += res.files;
+        bytes += res.bytes;
+      }
+      return { items, deletable, files, bytes };
+    },
     enabled: Boolean(keys?.length),
     staleTime: 0,
     gcTime: 0,
@@ -70,7 +104,15 @@ export function useDeleteSessions(hostId: string) {
   const remove = useRpc(deleteSessions);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (items: { key: string; fingerprint: string }[]) => remove({ items, confirm: true }),
+    mutationFn: async (items: { key: string; fingerprint: string }[]) => {
+      if (items.length <= RPC_CHUNK_SIZE) return remove({ items, confirm: true });
+      const results: OperationResult[] = [];
+      for (const chunk of chunkArray(items)) {
+        const res = await remove({ items: chunk, confirm: true });
+        results.push(...res.results);
+      }
+      return { results };
+    },
     onSettled: () => client.invalidateQueries({ queryKey: hostKey(hostId) }),
   });
 }
@@ -92,7 +134,15 @@ export function useRestore(hostId: string) {
   const restore = useRpc(restoreTrash);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (trashIds: string[]) => restore({ trashIds }),
+    mutationFn: async (trashIds: string[]) => {
+      if (trashIds.length <= RPC_CHUNK_SIZE) return restore({ trashIds });
+      const results: OperationResult[] = [];
+      for (const chunk of chunkArray(trashIds)) {
+        const res = await restore({ trashIds: chunk });
+        results.push(...res.results);
+      }
+      return { results };
+    },
     onSettled: () => client.invalidateQueries({ queryKey: hostKey(hostId) }),
   });
 }
@@ -101,7 +151,15 @@ export function usePurge(hostId: string) {
   const purge = useRpc(purgeTrash);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (input: { trashIds: string[]; all: boolean }) => purge({ ...input, confirm: true }),
+    mutationFn: async (input: { trashIds: string[]; all: boolean }) => {
+      if (input.all || input.trashIds.length <= RPC_CHUNK_SIZE) return purge({ ...input, confirm: true });
+      const results: OperationResult[] = [];
+      for (const chunk of chunkArray(input.trashIds)) {
+        const res = await purge({ trashIds: chunk, all: false, confirm: true });
+        results.push(...res.results);
+      }
+      return { results };
+    },
     onSettled: () => client.invalidateQueries({ queryKey: hostKey(hostId) }),
   });
 }
