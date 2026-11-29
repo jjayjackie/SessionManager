@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import type { ExtensionItem, ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
+import type { ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
 import { clip } from "../../shared/format";
 import type { ConfigPaths } from "../roots";
 import { assertSafeConfigFile, SAFE_SEGMENT } from "../safety";
