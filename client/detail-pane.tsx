@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { formatBytes, resumeCommand } from "../shared/format";
 import type { DetailOutput, FileKind } from "../shared/schema";
@@ -22,7 +22,7 @@ interface Props {
 
 const FOLDER_KINDS = new Set<FileKind>(["session-dir", "file-history", "session-env", "tasks", "brain-dir"]);
 
-export function DetailPane({ theme, hostId, sessionKey, onDelete, onOpenSession, openAgent }: Props) {
+export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, onDelete, onOpenSession, openAgent }: Props) {
   const { t } = useTranslation(messages);
   const query = useSessionDetail(hostId, sessionKey);
   const c = theme.colors;
@@ -63,7 +63,7 @@ export function DetailPane({ theme, hostId, sessionKey, onDelete, onOpenSession,
     );
   }
   return <DetailBody theme={theme} detail={query.data} onDelete={onDelete} onOpenSession={onOpenSession} openAgent={openAgent} />;
-}
+});
 
 function DetailBody({
   theme,

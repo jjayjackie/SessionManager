@@ -3,7 +3,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
 import { clip } from "../../shared/format";
 import type { ConfigPaths } from "../roots";
-import { assertSafeConfigFile, assertSafeSkillDir, SAFE_SEGMENT } from "../safety";
+import { assertSafeConfigFile, assertSafeSkillDir, mapConcurrent, SAFE_SEGMENT } from "../safety";
 import {
   atomicWriteFile,
   ExtensionOpError,
@@ -92,15 +92,13 @@ async function listSkillsFolder(rootDir: string): Promise<DiskSkill[]> {
   } catch {
     return [];
   }
-  const out: DiskSkill[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".") || !SAFE_SEGMENT.test(entry.name)) continue;
+  const candidates = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && SAFE_SEGMENT.test(entry.name));
+  const loaded = await mapConcurrent(candidates, 16, async (entry): Promise<DiskSkill | null> => {
     const dir = join(rootDir, entry.name);
     const parsed = await readSkillDir(dir);
-    if (!parsed) continue;
-    out.push({ dirName: entry.name, dir, name: parsed.name || entry.name, description: parsed.description, skillMd: parsed.skillMd });
-  }
-  return out;
+    return parsed ? { dirName: entry.name, dir, name: parsed.name || entry.name, description: parsed.description, skillMd: parsed.skillMd } : null;
+  });
+  return loaded.filter((item): item is DiskSkill => item !== null);
 }
 
 function resolveManifestEntryPath(rawPath: string, baseDir: string, homeDir: string): string {
@@ -144,9 +142,9 @@ export async function scanAntigravityExtensions(
   if (projMcpRes && !projMcpRes.ok) warnings.push({ code: "corrupt_config", provider: "antigravity", path: projectMcpPath! });
   if (projSkillsJsonRes && !projSkillsJsonRes.ok) warnings.push({ code: "corrupt_config", provider: "antigravity", path: projectSkillsJsonPath! });
 
-  const configRev = await fileRevision(configJsonPath);
-  const globalMcpRev = await fileRevision(globalMcpPath);
-  const projMcpRev = projectMcpPath ? await fileRevision(projectMcpPath) : "missing";
+  const configRev = configRes.rev;
+  const globalMcpRev = globalMcpRes.rev;
+  const projMcpRev = projMcpRes?.rev ?? "missing";
 
   // ---------------------------------------------------------------------------
   // 1. Antigravity Plugins (global, workspace, and built-in e.g. swarm)
@@ -160,148 +158,161 @@ export async function scanAntigravityExtensions(
     pluginRoots.push({ dir: join(projectPath, ".agents", "plugins"), scope: "project", projPath: projectPath });
   }
 
+  const pluginRootListings = await Promise.all(
+    pluginRoots.map(async (root) => {
+      try {
+        return { root, dirEntries: await readdir(root.dir, { withFileTypes: true }) };
+      } catch {
+        return { root, dirEntries: [] };
+      }
+    }),
+  );
+
   const seenPluginDirs = new Set<string>();
-  for (const root of pluginRoots) {
-    let dirEntries;
-    try {
-      dirEntries = await readdir(root.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+  const pluginTargets: Array<{ root: (typeof pluginRoots)[number]; pluginDirName: string; pluginDir: string }> = [];
+  for (const { root, dirEntries } of pluginRootListings) {
     for (const dirEntry of dirEntries) {
       if (!dirEntry.isDirectory() || dirEntry.name.startsWith(".") || !SAFE_SEGMENT.test(dirEntry.name)) continue;
       const pluginDirName = dirEntry.name;
       const dedupeKey = `${root.scope}:${pluginDirName}`;
       if (seenPluginDirs.has(dedupeKey)) continue;
       seenPluginDirs.add(dedupeKey);
+      pluginTargets.push({ root, pluginDirName, pluginDir: join(root.dir, pluginDirName) });
+    }
+  }
 
-      const pluginDir = join(root.dir, pluginDirName);
-      const manifestPath = join(pluginDir, "plugin.json");
-      const manifestRes = await readJsonObjectSafe(manifestPath);
-      if (!manifestRes.ok || !manifestRes.existed) continue;
+  const pluginEntryGroups = await mapConcurrent(pluginTargets, 12, async ({ root, pluginDirName, pluginDir }): Promise<ManagedExtension[]> => {
+    const manifestPath = join(pluginDir, "plugin.json");
+    const bundledMcpPath = join(pluginDir, "mcp_config.json");
+    const manifestRes = await readJsonObjectSafe(manifestPath);
+    if (!manifestRes.ok || !manifestRes.existed) return [];
 
-      const manifest = manifestRes.data;
-      const displayName = asString(manifest.displayName) || asString(manifest.name) || pluginDirName;
-      const description = clip(asString(manifest.description), 400);
-      const version = asString(manifest.version);
-      const auth = manifest.author;
-      const author = typeof auth === "string" ? auth : asString(asRecord(auth).name);
+    const [bundledSkills, bundledMcpRes] = await Promise.all([
+      listSkillsFolder(join(pluginDir, "skills")),
+      readJsonObjectSafe(bundledMcpPath),
+    ]);
 
-      // Precedence: ~/.gemini/config/config.json wins over plugin.json `disabled: true`.
-      const cfgEntry = asRecord(configPluginsMap[pluginDirName]);
-      const enabled = typeof cfgEntry.enabled === "boolean" ? cfgEntry.enabled : manifest.disabled !== true;
+    const group: ManagedExtension[] = [];
+    const manifest = manifestRes.data;
+    const displayName = asString(manifest.displayName) || asString(manifest.name) || pluginDirName;
+    const description = clip(asString(manifest.description), 400);
+    const version = asString(manifest.version);
+    const auth = manifest.author;
+    const author = typeof auth === "string" ? auth : asString(asRecord(auth).name);
 
-      const bundledSkills = await listSkillsFolder(join(pluginDir, "skills"));
-      const bundledMcpPath = join(pluginDir, "mcp_config.json");
-      const bundledMcpRes = await readJsonObjectSafe(bundledMcpPath);
-      const bundledMcpServers = bundledMcpRes.ok ? asRecord(bundledMcpRes.data.mcpServers) : {};
-      const bundledMcpNames = Object.keys(bundledMcpServers).sort();
+    // Precedence: ~/.gemini/config/config.json wins over plugin.json `disabled: true`.
+    const cfgEntry = asRecord(configPluginsMap[pluginDirName]);
+    const enabled = typeof cfgEntry.enabled === "boolean" ? cfgEntry.enabled : manifest.disabled !== true;
 
-      const itemId = `antigravity:plugin:${root.scope}:${pluginDirName}`;
-      entries.push({
+    const bundledMcpServers = bundledMcpRes.ok ? asRecord(bundledMcpRes.data.mcpServers) : {};
+    const bundledMcpNames = Object.keys(bundledMcpServers).sort();
+
+    const itemId = `antigravity:plugin:${root.scope}:${pluginDirName}`;
+    group.push({
+      item: {
+        id: itemId,
+        provider: "antigravity",
+        kind: "plugin",
+        name: pluginDirName,
+        displayName,
+        scope: root.scope,
+        projectPath: root.projPath,
+        enabled,
+        canToggle: configRes.ok,
+        readonlyReason: configRes.ok ? "" : "corrupt_config",
+        mechanism: "native-config",
+        restartHint: "new-session",
+        configPath: configJsonPath,
+        sourcePath: manifestPath,
+        revision: configRev,
+        meta: {
+          ...emptyMeta(),
+          description,
+          version,
+          author,
+          bundledSkills: bundledSkills.map((s) => s.name),
+          bundledMcps: bundledMcpNames,
+        },
+      },
+      toggle: async (nextEnabled, expectedRevision) => {
+        const safePath = await assertSafeConfigFile(configJsonPath, allowedParents);
+        return store.withLock(safePath, async () => {
+          if ((await fileRevision(safePath)) !== expectedRevision) throw new ExtensionOpError("conflict");
+          const current = await readJsonObjectSafe(safePath);
+          if (!current.ok) throw new ExtensionOpError("corrupt_config");
+          const backupId = await store.createBackup(
+            { provider: "antigravity", kind: "plugin", itemName: pluginDirName, action: nextEnabled ? "enable" : "disable" },
+            safePath,
+          );
+          const nextData = { ...current.data };
+          const plugins = { ...asRecord(nextData.plugins) };
+          plugins[pluginDirName] = { ...asRecord(plugins[pluginDirName]), enabled: nextEnabled };
+          nextData.plugins = plugins;
+          await atomicWriteFile(safePath, `${JSON.stringify(nextData, null, 2)}\n`, 0o644);
+          return { backupId };
+        });
+      },
+    });
+
+    for (const sk of bundledSkills) {
+      group.push({
         item: {
-          id: itemId,
+          id: `antigravity:skill:plugin:${pluginDirName}:${sk.dirName}`,
           provider: "antigravity",
-          kind: "plugin",
-          name: pluginDirName,
-          displayName,
-          scope: root.scope,
+          kind: "skill",
+          name: `${pluginDirName}:${sk.name}`,
+          displayName: sk.name,
+          scope: "plugin",
           projectPath: root.projPath,
           enabled,
-          canToggle: configRes.ok,
-          readonlyReason: configRes.ok ? "" : "corrupt_config",
-          mechanism: "native-config",
+          canToggle: false,
+          readonlyReason: "plugin_bundled",
+          mechanism: "plugin-bundled",
           restartHint: "new-session",
           configPath: configJsonPath,
-          sourcePath: manifestPath,
+          sourcePath: sk.skillMd,
           revision: configRev,
           meta: {
             ...emptyMeta(),
-            description,
-            version,
-            author,
-            bundledSkills: bundledSkills.map((s) => s.name),
-            bundledMcps: bundledMcpNames,
+            description: sk.description,
+            managedByPluginId: itemId,
+            managedByPluginName: displayName,
           },
-        },
-        toggle: async (nextEnabled, expectedRevision) => {
-          const safePath = await assertSafeConfigFile(configJsonPath, allowedParents);
-          return store.withLock(safePath, async () => {
-            if ((await fileRevision(safePath)) !== expectedRevision) throw new ExtensionOpError("conflict");
-            const current = await readJsonObjectSafe(safePath);
-            if (!current.ok) throw new ExtensionOpError("corrupt_config");
-            const backupId = await store.createBackup(
-              { provider: "antigravity", kind: "plugin", itemName: pluginDirName, action: nextEnabled ? "enable" : "disable" },
-              safePath,
-            );
-            const nextData = { ...current.data };
-            const plugins = { ...asRecord(nextData.plugins) };
-            plugins[pluginDirName] = { ...asRecord(plugins[pluginDirName]), enabled: nextEnabled };
-            nextData.plugins = plugins;
-            await atomicWriteFile(safePath, `${JSON.stringify(nextData, null, 2)}\n`, 0o644);
-            return { backupId };
-          });
         },
       });
-
-      for (const sk of bundledSkills) {
-        entries.push({
-          item: {
-            id: `antigravity:skill:plugin:${pluginDirName}:${sk.dirName}`,
-            provider: "antigravity",
-            kind: "skill",
-            name: `${pluginDirName}:${sk.name}`,
-            displayName: sk.name,
-            scope: "plugin",
-            projectPath: root.projPath,
-            enabled,
-            canToggle: false,
-            readonlyReason: "plugin_bundled",
-            mechanism: "plugin-bundled",
-            restartHint: "new-session",
-            configPath: configJsonPath,
-            sourcePath: sk.skillMd,
-            revision: configRev,
-            meta: {
-              ...emptyMeta(),
-              description: sk.description,
-              managedByPluginId: itemId,
-              managedByPluginName: displayName,
-            },
-          },
-        });
-      }
-
-      for (const mName of bundledMcpNames) {
-        const mVal = asRecord(bundledMcpServers[mName]);
-        entries.push({
-          item: {
-            id: `antigravity:mcp:plugin:${pluginDirName}:${mName}`,
-            provider: "antigravity",
-            kind: "mcp",
-            name: mName,
-            displayName: mName,
-            scope: "plugin",
-            projectPath: root.projPath,
-            enabled: enabled && mVal.disabled !== true,
-            canToggle: false,
-            readonlyReason: "plugin_bundled",
-            mechanism: "plugin-bundled",
-            restartHint: "new-session",
-            configPath: configJsonPath,
-            sourcePath: bundledMcpPath,
-            revision: configRev,
-            meta: {
-              ...emptyMeta(),
-              ...redactAgyMcp(mVal),
-              managedByPluginId: itemId,
-              managedByPluginName: displayName,
-            },
-          },
-        });
-      }
     }
-  }
+
+    for (const mName of bundledMcpNames) {
+      const mVal = asRecord(bundledMcpServers[mName]);
+      group.push({
+        item: {
+          id: `antigravity:mcp:plugin:${pluginDirName}:${mName}`,
+          provider: "antigravity",
+          kind: "mcp",
+          name: mName,
+          displayName: mName,
+          scope: "plugin",
+          projectPath: root.projPath,
+          enabled: enabled && mVal.disabled !== true,
+          canToggle: false,
+          readonlyReason: "plugin_bundled",
+          mechanism: "plugin-bundled",
+          restartHint: "new-session",
+          configPath: configJsonPath,
+          sourcePath: bundledMcpPath,
+          revision: configRev,
+          meta: {
+            ...emptyMeta(),
+            ...redactAgyMcp(mVal),
+            managedByPluginId: itemId,
+            managedByPluginName: displayName,
+          },
+        },
+      });
+    }
+    return group;
+  });
+  for (const group of pluginEntryGroups) entries.push(...group);
 
   // ---------------------------------------------------------------------------
   // 2. Antigravity MCP Servers (`mcp_config.json` `disabled: true | false`)
@@ -367,113 +378,34 @@ export async function scanAntigravityExtensions(
   if (projMcpRes && projectMcpPath) addMcpsFromFile(projMcpRes, projectMcpPath, projMcpRev, "project", projectPath);
 
   // ---------------------------------------------------------------------------
-  // 3. Antigravity Skills
+  // 3. Antigravity Skills (all buckets, manifests, builtin, and project loaded concurrently)
   // ---------------------------------------------------------------------------
-  // 3a. Global standalone skill directories (stashed cleanly in plugin stash dir when disabled)
   const globalSkillBuckets: Array<{ bucket: string; root: string }> = [
     { bucket: "config", root: join(paths.antigravityConfigDir, "skills") },
     { bucket: "cli", root: join(paths.antigravityCliDir, "skills") },
     { bucket: "legacy", root: paths.antigravityLegacySkillsDir },
   ];
 
-  const seenGlobalSkillKeys = new Set<string>();
-  for (const { bucket, root } of globalSkillBuckets) {
-    const activeSkills = await listSkillsFolder(root);
-    for (const sk of activeSkills) {
-      const id = `antigravity:skill:global:${bucket}:${sk.dirName}`;
-      seenGlobalSkillKeys.add(id);
-      const rev = hashStrings(["enabled", sk.dir]);
-      entries.push({
-        item: {
-          id,
-          provider: "antigravity",
-          kind: "skill",
-          name: sk.name,
-          displayName: sk.name,
-          scope: "global",
-          projectPath: null,
-          enabled: true,
-          canToggle: true,
-          readonlyReason: "",
-          mechanism: "stash-dir",
-          restartHint: "reload-skills",
-          configPath: sk.dir,
-          sourcePath: sk.skillMd,
-          revision: rev,
-          meta: { ...emptyMeta(), description: sk.description },
-        },
-        toggle: async (nextEnabled, expectedRevision) => {
-          if (nextEnabled) return { backupId: null };
-          return store.withLock(sk.dir, async () => {
-            if (hashStrings(["enabled", sk.dir]) !== expectedRevision) throw new ExtensionOpError("conflict");
-            const safeDir = await assertSafeSkillDir(sk.dir, root);
-            await store.stashSkill("antigravity", bucket, sk.dirName, safeDir, root);
-            return { backupId: null };
-          });
-        },
-      });
-    }
-
-    const stashedSkills = await store.listStashedSkills("antigravity", bucket);
-    for (const stashed of stashedSkills) {
-      const dirName = stashed.meta.name;
-      const id = `antigravity:skill:global:${bucket}:${dirName}`;
-      if (seenGlobalSkillKeys.has(id)) continue;
-      const parsed = await readSkillDir(stashed.dir);
-      const targetDir = join(root, dirName);
-      const rev = hashStrings(["disabled", targetDir]);
-      entries.push({
-        item: {
-          id,
-          provider: "antigravity",
-          kind: "skill",
-          name: parsed?.name || dirName,
-          displayName: parsed?.name || dirName,
-          scope: "global",
-          projectPath: null,
-          enabled: false,
-          canToggle: true,
-          readonlyReason: "",
-          mechanism: "stash-dir",
-          restartHint: "reload-skills",
-          configPath: targetDir,
-          sourcePath: parsed?.skillMd ?? stashed.dir,
-          revision: rev,
-          meta: { ...emptyMeta(), description: parsed?.description ?? "" },
-        },
-        toggle: async (nextEnabled, expectedRevision) => {
-          if (!nextEnabled) return { backupId: null };
-          return store.withLock(targetDir, async () => {
-            if (hashStrings(["disabled", targetDir]) !== expectedRevision) throw new ExtensionOpError("conflict");
-            await store.unstashSkill("antigravity", bucket, dirName, targetDir);
-            return { backupId: null };
-          });
-        },
-      });
-    }
-  }
-
-  // 3b. Manifest-declared skills (`skills.json` `entries[]` -> native `exclude` array)
-  const addManifestSkills = async (
+  const loadManifestEntries = async (
     res: Awaited<ReturnType<typeof readJsonObjectSafe>>,
     manifestPath: string,
     baseDir: string,
     scope: "global" | "project",
     projPath: string | null,
-  ) => {
-    if (!res.ok || !res.existed) return;
-    const rev = await fileRevision(manifestPath);
+  ): Promise<ManagedExtension[]> => {
+    if (!res.ok || !res.existed) return [];
+    const rev = res.rev;
     const list = Array.isArray(res.data.entries) ? res.data.entries : [];
-    for (let idx = 0; idx < list.length; idx += 1) {
-      const entry = asRecord(list[idx]);
+    const groups = await mapConcurrent(list, 8, async (rawEntry, idx): Promise<ManagedExtension[]> => {
+      const entry = asRecord(rawEntry);
       const rawPath = asString(entry.path);
-      if (!rawPath) continue;
+      if (!rawPath) return [];
       const entryDir = resolveManifestEntryPath(rawPath, baseDir, paths.home);
       const excludeSet = new Set(asStringArray(entry.exclude));
       const skills = await listSkillsFolder(entryDir);
-      for (const sk of skills) {
+      return skills.map((sk) => {
         const excluded = excludeSet.has(sk.dirName) || excludeSet.has(sk.name);
-        entries.push({
+        return {
           item: {
             id: `antigravity:skill:manifest:${scope}:${idx}:${sk.dirName}`,
             provider: "antigravity",
@@ -520,18 +452,108 @@ export async function scanAntigravityExtensions(
               return { backupId };
             });
           },
-        });
-      }
-    }
+        };
+      });
+    });
+    return groups.flat();
   };
 
-  await addManifestSkills(globalSkillsJsonRes, globalSkillsJsonPath, paths.antigravityConfigDir, "global", null);
-  if (projSkillsJsonRes && projectSkillsJsonPath && projectPath) {
-    await addManifestSkills(projSkillsJsonRes, projectSkillsJsonPath, projectPath, "project", projectPath);
+  const [bucketResults, globalManifestEntries, projManifestEntries, builtinSkills, projectSkills] = await Promise.all([
+    Promise.all(
+      globalSkillBuckets.map(async ({ bucket, root }) => {
+        const [activeSkills, stashedRaw] = await Promise.all([listSkillsFolder(root), store.listStashedSkills("antigravity", bucket)]);
+        const stashedSkills = await mapConcurrent(stashedRaw, 16, async (stashed) => ({
+          stashed,
+          parsed: await readSkillDir(stashed.dir),
+        }));
+        return { bucket, root, activeSkills, stashedSkills };
+      }),
+    ),
+    loadManifestEntries(globalSkillsJsonRes, globalSkillsJsonPath, paths.antigravityConfigDir, "global", null),
+    projSkillsJsonRes && projectSkillsJsonPath && projectPath
+      ? loadManifestEntries(projSkillsJsonRes, projectSkillsJsonPath, projectPath, "project", projectPath)
+      : Promise.resolve([]),
+    listSkillsFolder(join(paths.antigravityCliDir, "builtin", "skills")),
+    projectPath ? listSkillsFolder(join(projectPath, ".agents", "skills")) : Promise.resolve([]),
+  ]);
+
+  const seenGlobalSkillKeys = new Set<string>();
+  for (const { bucket, root, activeSkills, stashedSkills } of bucketResults) {
+    for (const sk of activeSkills) {
+      const id = `antigravity:skill:global:${bucket}:${sk.dirName}`;
+      seenGlobalSkillKeys.add(id);
+      const rev = hashStrings(["enabled", sk.dir]);
+      entries.push({
+        item: {
+          id,
+          provider: "antigravity",
+          kind: "skill",
+          name: sk.name,
+          displayName: sk.name,
+          scope: "global",
+          projectPath: null,
+          enabled: true,
+          canToggle: true,
+          readonlyReason: "",
+          mechanism: "stash-dir",
+          restartHint: "reload-skills",
+          configPath: sk.dir,
+          sourcePath: sk.skillMd,
+          revision: rev,
+          meta: { ...emptyMeta(), description: sk.description },
+        },
+        toggle: async (nextEnabled, expectedRevision) => {
+          if (nextEnabled) return { backupId: null };
+          return store.withLock(sk.dir, async () => {
+            if (hashStrings(["enabled", sk.dir]) !== expectedRevision) throw new ExtensionOpError("conflict");
+            const safeDir = await assertSafeSkillDir(sk.dir, root);
+            await store.stashSkill("antigravity", bucket, sk.dirName, safeDir, root);
+            return { backupId: null };
+          });
+        },
+      });
+    }
+
+    for (const { stashed, parsed } of stashedSkills) {
+      const dirName = stashed.meta.name;
+      const id = `antigravity:skill:global:${bucket}:${dirName}`;
+      if (seenGlobalSkillKeys.has(id)) continue;
+      const targetDir = join(root, dirName);
+      const rev = hashStrings(["disabled", targetDir]);
+      entries.push({
+        item: {
+          id,
+          provider: "antigravity",
+          kind: "skill",
+          name: parsed?.name || dirName,
+          displayName: parsed?.name || dirName,
+          scope: "global",
+          projectPath: null,
+          enabled: false,
+          canToggle: true,
+          readonlyReason: "",
+          mechanism: "stash-dir",
+          restartHint: "reload-skills",
+          configPath: targetDir,
+          sourcePath: parsed?.skillMd ?? stashed.dir,
+          revision: rev,
+          meta: { ...emptyMeta(), description: parsed?.description ?? "" },
+        },
+        toggle: async (nextEnabled, expectedRevision) => {
+          if (!nextEnabled) return { backupId: null };
+          return store.withLock(targetDir, async () => {
+            if (hashStrings(["disabled", targetDir]) !== expectedRevision) throw new ExtensionOpError("conflict");
+            await store.unstashSkill("antigravity", bucket, dirName, targetDir);
+            return { backupId: null };
+          });
+        },
+      });
+    }
   }
 
+  entries.push(...globalManifestEntries, ...projManifestEntries);
+
   // 3c. Built-in Antigravity skills (read-only)
-  const builtinSkills = await listSkillsFolder(join(paths.antigravityCliDir, "builtin", "skills"));
   for (const sk of builtinSkills) {
     entries.push({
       item: {
@@ -557,7 +579,6 @@ export async function scanAntigravityExtensions(
 
   // 3d. Project .agents/skills/ (read-only by default so Git working trees are never dirtied unexpectedly)
   if (projectPath) {
-    const projectSkills = await listSkillsFolder(join(projectPath, ".agents", "skills"));
     for (const sk of projectSkills) {
       entries.push({
         item: {

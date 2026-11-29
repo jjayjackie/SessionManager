@@ -4,10 +4,11 @@ import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/cl
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { formatBytes } from "../shared/format";
-import type { OperationOutput, ProviderCounts, ProviderFilter, TrashEntry } from "../shared/schema";
+import { PROVIDERS, type OperationOutput, type ProviderCounts, type ProviderFilter, type TrashEntry } from "../shared/schema";
 import { usePurge, useRestore, useTrash } from "./data";
 import { errorText, formatDateTime } from "./format";
 import { messages } from "./messages";
+import { readStoredJson, writeStoredJson } from "./web";
 import {
   Badge,
   Banner,
@@ -28,6 +29,23 @@ interface Props {
 }
 
 const TRASH_PAGE_SIZE = 50;
+const TRASH_STORAGE_PREFIX = "sm.trash.v1:";
+const VALID_TRASH_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
+const rememberedTrash = new Map<string, ProviderFilter>();
+
+function loadRememberedTrashProvider(hostId: string): ProviderFilter {
+  const mem = rememberedTrash.get(hostId);
+  if (mem) return mem;
+  const stored = readStoredJson<{ provider?: string }>(`${TRASH_STORAGE_PREFIX}${hostId}`);
+  const next = stored && typeof stored.provider === "string" && VALID_TRASH_PROVIDERS.has(stored.provider) ? (stored.provider as ProviderFilter) : "all";
+  rememberedTrash.set(hostId, next);
+  return next;
+}
+
+function saveRememberedTrashProvider(hostId: string, provider: ProviderFilter) {
+  rememberedTrash.set(hostId, provider);
+  writeStoredJson(`${TRASH_STORAGE_PREFIX}${hostId}`, { provider });
+}
 
 export function TrashView({ theme, hostId, compact }: Props) {
   const { t, locale } = useTranslation(messages);
@@ -35,7 +53,7 @@ export function TrashView({ theme, hostId, compact }: Props) {
   const trash = useTrash(hostId, true);
   const restore = useRestore(hostId);
   const purge = usePurge(hostId);
-  const [provider, setProvider] = useState<ProviderFilter>("all");
+  const [provider, setProvider] = useState<ProviderFilter>(() => loadRememberedTrashProvider(hostId));
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
   const [page, setPage] = useState(0);
@@ -46,6 +64,10 @@ export function TrashView({ theme, hostId, compact }: Props) {
   const allEntries = useMemo(() => trash.data?.entries ?? [], [trash.data?.entries]);
   const busy = restore.isPending || purge.isPending;
   const px = compact ? 12 : 16;
+
+  useEffect(() => {
+    saveRememberedTrashProvider(hostId, provider);
+  }, [hostId, provider]);
 
   const byProvider = useMemo<ProviderCounts>(() => {
     const counts: ProviderCounts = { claude: 0, codex: 0, antigravity: 0 };

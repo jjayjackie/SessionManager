@@ -288,16 +288,20 @@ export class Scanner {
           const transcripts = new Map<string, FileInfo>();
           const directories = new Set<string>();
           const legacyBySession = new Map<string, FileInfo[]>();
-          for (const entry of await list(projectPath)) {
-            const path = join(projectPath, entry.name);
+          const projectEntries = await list(projectPath);
+          const fileCandidates: Dirent[] = [];
+          for (const entry of projectEntries) {
             if (entry.isDirectory()) {
               if (!RESERVED_DIRS.has(entry.name)) directories.add(entry.name);
               continue;
             }
-            if (!entry.isFile()) continue;
+            if (entry.isFile()) fileCandidates.push(entry);
+          }
+          await mapLimit(fileCandidates, 24, async (entry) => {
+            const path = join(projectPath, entry.name);
             if (LEGACY_AGENT_FILE.test(entry.name)) {
               const file = await info(path);
-              if (!file) continue;
+              if (!file) return;
               seenPaths.add(path);
               const cached = this.legacy.get(path);
               let sessionId = cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs ? cached.sessionId : null;
@@ -311,13 +315,13 @@ export class Scanner {
                 this.legacy.set(path, { size: file.size, mtimeMs: file.mtimeMs, sessionId });
               }
               if (sessionId) legacyBySession.set(sessionId, [...(legacyBySession.get(sessionId) ?? []), file]);
-              continue;
+              return;
             }
             const match = SESSION_FILE.exec(entry.name);
-            if (!match) continue;
+            if (!match) return;
             const file = await info(path);
             if (file) transcripts.set(match[1], file);
-          }
+          });
           for (const [sessionId, transcript] of transcripts) {
             seenPaths.add(transcript.path);
             pending.push({
@@ -343,17 +347,15 @@ export class Scanner {
       }
 
       // Antigravity
-      const [{ map: metadata, summariesDbFailed }, historyMap] = await Promise.all([
+      const [{ map: metadata, summariesDbFailed }, historyMap, convEntries, brainEntries, annotationEntries, presenceEntries] = await Promise.all([
         readAntigravityMetadataDetailed(root.real),
         readAntigravityHistory(root.real),
-      ]);
-      if (summariesDbFailed) warn("index_invalid", join(root.real, "conversation_summaries.db"));
-      const [convEntries, brainEntries, annotationEntries, presenceEntries] = await Promise.all([
         list(join(root.real, "conversations")),
         list(join(root.real, "brain")),
         list(join(root.real, "annotations")),
         list(join(root.real, "presence")),
       ]);
+      if (summariesDbFailed) warn("index_invalid", join(root.real, "conversation_summaries.db"));
       const dbFiles = new Map<string, FileInfo>();
       const brainDirs = new Map<string, string>();
       const annotationFiles = new Set<string>();
@@ -489,6 +491,25 @@ export class Scanner {
       onProgress?.(done, pending.length);
     });
 
+    // Pre-measure Claude session dirs and non-shell Antigravity brain dirs in parallel.
+    const dirMeasureJobs: Array<{ dir: string; anchor: string; countSubagents: boolean }> = [];
+    for (const item of pending) {
+      if (!parsedMap.has(item)) continue;
+      if (item.kind === "claude" && item.hasDir) {
+        const sessionDir = join(item.projectPath, item.sessionId);
+        seenDirs.add(sessionDir);
+        dirMeasureJobs.push({ dir: sessionDir, anchor: `${item.transcript.size}:${item.transcript.mtimeMs}`, countSubagents: true });
+      } else if (item.kind === "antigravity" && item.brainDir && !item.isShell) {
+        seenDirs.add(item.brainDir);
+        const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}`;
+        dirMeasureJobs.push({ dir: item.brainDir, anchor, countSubagents: false });
+      }
+    }
+    const measuredDirs = new Map<string, { bytes: number; newestMs: number; subagentCount: number }>();
+    await mapLimit(dirMeasureJobs, 16, async (job) => {
+      measuredDirs.set(job.dir, await this.measureSessionDir(job.dir, job.anchor, job.countSubagents, warn));
+    });
+
     const sessions = new Map<string, CatalogSession>();
     const bySessionId = new Map<string, string[]>();
     const claudeDirVotes = new Map<string, Map<string, number>>();
@@ -507,11 +528,12 @@ export class Scanner {
         let subagentCount = 0;
         if (item.hasDir) {
           sessionDir = join(item.projectPath, item.sessionId);
-          seenDirs.add(sessionDir);
-          const measured = await this.measureSessionDir(sessionDir, `${item.transcript.size}:${item.transcript.mtimeMs}`, true, warn);
-          sessionDirBytes = measured.bytes;
-          sessionDirNewestMs = measured.newestMs;
-          subagentCount = measured.subagentCount;
+          const measured = measuredDirs.get(sessionDir);
+          if (measured) {
+            sessionDirBytes = measured.bytes;
+            sessionDirNewestMs = measured.newestMs;
+            subagentCount = measured.subagentCount;
+          }
         }
         const normalized = normalizeCwd(parsed.cwd);
         const dirGroupKey = `${item.root.id}/${item.projectDir}`;
@@ -581,11 +603,11 @@ export class Scanner {
         let brainBytes = 0;
         let brainNewestMs = 0;
         if (item.brainDir && !item.isShell) {
-          seenDirs.add(item.brainDir);
-          const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}`;
-          const measured = await this.measureSessionDir(item.brainDir, anchor, false, warn);
-          brainBytes = measured.bytes;
-          brainNewestMs = measured.newestMs;
+          const measured = measuredDirs.get(item.brainDir);
+          if (measured) {
+            brainBytes = measured.bytes;
+            brainNewestMs = measured.newestMs;
+          }
         }
         const primary: FileInfo =
           item.dbFile ?? item.transcriptFile ?? { path: item.brainDir ?? join(item.root.real, "conversations", `${item.sessionId}.db`), size: 0, mtimeMs: brainNewestMs };

@@ -6,29 +6,33 @@ import {
   rollbackExtensionBackup,
   toggleExtension,
 } from "../shared/contracts";
-import type { ExtensionListInput, ExtensionListOutput, ToggleExtensionInput } from "../shared/extensions-schema";
+import type { ExtensionListOutput, ToggleExtensionInput } from "../shared/extensions-schema";
 import { hostKey } from "../shared/format";
 
-export function useExtensionsList(hostId: string, input: ExtensionListInput, enabled: boolean) {
+/**
+ * Fetches the full extension inventory for `(hostId, projectPath)` in a single RPC so switching
+ * agent, kind, status, or search filters runs synchronously in memory with zero disk rescans.
+ */
+export function useExtensionsList(hostId: string, projectPath: string | null, enabled: boolean) {
   const list = useRpc(listExtensions);
   return useQuery({
-    queryKey: hostKey(hostId, "extensions", input),
-    queryFn: () => list(input),
+    queryKey: hostKey(hostId, "extensions", projectPath ?? ""),
+    queryFn: () => list({ projectPath }),
     enabled,
     placeholderData: keepPreviousData,
-    staleTime: 10_000,
+    staleTime: 15_000,
     refetchInterval: enabled ? 30_000 : false,
     retry: 2,
   });
 }
 
-export function useRefreshExtensions(hostId: string, input: ExtensionListInput) {
+export function useRefreshExtensions(hostId: string, projectPath: string | null) {
   const list = useRpc(listExtensions);
   const client = useQueryClient();
   return useMutation({
-    mutationFn: () => list({ ...input, refresh: true }),
+    mutationFn: () => list({ projectPath, refresh: true }),
     onSuccess: (data) => {
-      client.setQueryData(hostKey(hostId, "extensions", input), data);
+      client.setQueryData(hostKey(hostId, "extensions", projectPath ?? ""), data);
       void client.invalidateQueries({ queryKey: hostKey(hostId, "extensions") });
     },
   });
@@ -47,10 +51,31 @@ export function useToggleExtension(hostId: string) {
         if (!data) continue;
         client.setQueryData<ExtensionListOutput>(key, {
           ...data,
-          items: data.items.map((item) => (item.id === variables.id ? { ...item, enabled: variables.enabled } : item)),
+          items: data.items.map((item) => {
+            if (item.id === variables.id) return { ...item, enabled: variables.enabled };
+            if (item.meta.managedByPluginId === variables.id) return { ...item, enabled: variables.enabled };
+            return item;
+          }),
         });
       }
       return { previous };
+    },
+    onSuccess: (res, variables) => {
+      if (!res.ok || !res.item) return;
+      const updated = res.item;
+      const prefix = hostKey(hostId, "extensions");
+      const current = client.getQueriesData<ExtensionListOutput>({ queryKey: prefix });
+      for (const [key, data] of current) {
+        if (!data) continue;
+        client.setQueryData<ExtensionListOutput>(key, {
+          ...data,
+          items: data.items.map((item) => {
+            if (item.id === updated.id) return updated;
+            if (item.meta.managedByPluginId === variables.id) return { ...item, enabled: updated.enabled };
+            return item;
+          }),
+        });
+      }
     },
     onError: (_err, _vars, context) => {
       if (!context?.previous) return;

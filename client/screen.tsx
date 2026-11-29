@@ -7,6 +7,8 @@ import type { ExtensionKindFilter } from "../shared/extensions-schema";
 import { formatBytes } from "../shared/format";
 import {
   PAGE_SIZES,
+  PROVIDERS,
+  SORT_KEYS,
   type HealthFilter,
   type ListInput,
   type OperationOutput,
@@ -25,6 +27,7 @@ import { SESSION_MANAGER_ICON } from "./icons/brands";
 import { messages } from "./messages";
 import { SessionList } from "./session-list";
 import { TrashView } from "./trash-view";
+import { readStoredJson, writeStoredJson } from "./web";
 import {
   Banner,
   Button,
@@ -61,17 +64,60 @@ const DEFAULT_FILTERS: Filters = {
   includeShells: false,
 };
 
-/** View preferences survive leaving the screen, per host, capped to avoid unbounded growth. */
-const MAX_REMEMBERED_HOSTS = 32;
-const remembered = new Map<string, { filters: Filters; projectKey: string | null }>();
+/** View preferences (including active tab) survive leaving the screen and reloads, per host. */
+interface RememberedHostState {
+  tab: MainTab;
+  filters: Filters;
+  projectKey: string | null;
+}
 
-function rememberHost(hostId: string, state: { filters: Filters; projectKey: string | null }) {
+const MAX_REMEMBERED_HOSTS = 32;
+const VIEW_STORAGE_PREFIX = "sm.view.v1:";
+const remembered = new Map<string, RememberedHostState>();
+const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
+const VALID_STATES = new Set<string>(["all", "active", "idle"]);
+const VALID_HEALTH = new Set<string>(["all", "ok", "damaged", "empty"]);
+const VALID_ORIGIN = new Set<string>(["all", "paseo", "native"]);
+const VALID_SORT = new Set<string>(SORT_KEYS);
+const VALID_PAGE_SIZES = new Set<number>(PAGE_SIZES);
+
+function parseFilters(raw: unknown): Filters {
+  if (!raw || typeof raw !== "object") return DEFAULT_FILTERS;
+  const f = raw as Partial<Filters>;
+  return {
+    provider: typeof f.provider === "string" && VALID_PROVIDERS.has(f.provider) ? (f.provider as ProviderFilter) : DEFAULT_FILTERS.provider,
+    state: typeof f.state === "string" && VALID_STATES.has(f.state) ? (f.state as StateFilter) : DEFAULT_FILTERS.state,
+    health: typeof f.health === "string" && VALID_HEALTH.has(f.health) ? (f.health as HealthFilter) : DEFAULT_FILTERS.health,
+    origin: typeof f.origin === "string" && VALID_ORIGIN.has(f.origin) ? (f.origin as OriginFilter) : DEFAULT_FILTERS.origin,
+    sort: typeof f.sort === "string" && VALID_SORT.has(f.sort) ? (f.sort as SortKey) : DEFAULT_FILTERS.sort,
+    direction: f.direction === "asc" || f.direction === "desc" ? f.direction : DEFAULT_FILTERS.direction,
+    pageSize: typeof f.pageSize === "number" && VALID_PAGE_SIZES.has(f.pageSize) ? f.pageSize : DEFAULT_FILTERS.pageSize,
+    includeShells: typeof f.includeShells === "boolean" ? f.includeShells : DEFAULT_FILTERS.includeShells,
+  };
+}
+
+function loadRememberedHost(hostId: string): RememberedHostState | null {
+  const inMemory = remembered.get(hostId);
+  if (inMemory) return inMemory;
+  const stored = readStoredJson<Partial<RememberedHostState>>(`${VIEW_STORAGE_PREFIX}${hostId}`);
+  if (!stored || typeof stored !== "object") return null;
+  const state: RememberedHostState = {
+    tab: parseTabParam(typeof stored.tab === "string" ? stored.tab : undefined) ?? "sessions",
+    filters: parseFilters(stored.filters),
+    projectKey: typeof stored.projectKey === "string" && stored.projectKey ? stored.projectKey : null,
+  };
+  remembered.set(hostId, state);
+  return state;
+}
+
+function saveRememberedHost(hostId: string, state: RememberedHostState) {
   remembered.delete(hostId);
   remembered.set(hostId, state);
   if (remembered.size > MAX_REMEMBERED_HOSTS) {
     const oldest = remembered.keys().next().value;
     if (oldest !== undefined) remembered.delete(oldest);
   }
+  writeStoredJson(`${VIEW_STORAGE_PREFIX}${hostId}`, state);
 }
 
 const XL = 1280;
@@ -101,11 +147,11 @@ export function SessionManagerScreen(props: PluginScreenProps) {
 function ManagerView({ theme, layout, host, navigation, params }: PluginScreenProps) {
   const { t, locale } = useTranslation(messages);
   const c = theme.colors;
-  const saved = remembered.get(host.id);
+  const saved = useMemo(() => loadRememberedHost(host.id), [host.id]);
   const paramTab = parseTabParam(params?.tab);
   const paramKind = parseKindParam(params?.kind);
 
-  const [tab, setTab] = useState<MainTab>(paramTab ?? "sessions");
+  const [tab, setTab] = useState<MainTab>(paramTab ?? saved?.tab ?? "sessions");
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
   const [filters, setFilters] = useState<Filters>(saved?.filters ?? DEFAULT_FILTERS);
@@ -121,8 +167,8 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   }, [paramTab]);
 
   useEffect(() => {
-    rememberHost(host.id, { filters, projectKey });
-  }, [host.id, filters, projectKey]);
+    saveRememberedHost(host.id, { tab, filters, projectKey });
+  }, [host.id, tab, filters, projectKey]);
 
   const commitSearch = useCallback((value: string) => {
     setSearch((current) => {
@@ -148,7 +194,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     }),
     [search, projectKey, filters, page],
   );
-  const list = useSessionList(host.id, input);
+  const list = useSessionList(host.id, input, tab === "sessions");
   const matchingKeys = useMatchingSessionKeys(host.id);
   const refresh = useRefresh(host.id, input);
   const tabFetch = useTabFetchState(host.id);
