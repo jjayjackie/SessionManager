@@ -1,14 +1,15 @@
-SessionManager 0.3.2 for Paseo: unlimited chunked bulk delete, one-click Select All Matching, sticky pagination/actions, and pixel-aligned top layout across all three tabs.
+SessionManager 0.3.3 for Paseo: major end-to-end performance optimization for bulk shell deletion, Trash browsing, bulk restore, and emptying Trash.
 
-- **Fixed >500 bulk delete error (`too_big` on `keys`) & 50× faster large-batch deletion**:
-  - Raised `MAX_BATCH` from `500` to `2000` and added automatic 300-item client-side batch chunking in `previewDelete`, `deleteSessions`, `restoreTrash`, and `purgeTrash`, so deleting 1,400+ Antigravity shells or thousands of sessions works smoothly without RPC size errors.
-  - Cached per-root liveness checks (`liveSessionIds` + `paseoAgents`) once per batch instead of once per session in `previewDelete` and `deleteSessions`.
-  - Added `sm.sessions.keys` RPC and a one-click **Select all {{count}}** (`选中全部 N 项`) button in the Sessions bar so users can select all matching sessions or shells in a single click without paging.
-- **Sticky selection, action & pagination bars (zero scroll-back)**:
-  - Made the top selection/action/inline-pagination bar and bottom pagination/quick-action bar sticky inside `SessionList`, with only the session rows scrolling and automatic scroll-to-top on page change.
-- **Pixel-aligned top chrome across Sessions, Extensions & Trash**:
-  - Standardized Band 2 (`TelemetryStrip`) as pure text at a fixed `34px` height across all three tabs (moving Extensions' `Snapshots (N)` and Trash's `Copy path` buttons into Band 3 Row 2).
-  - Unified Band 3 to the exact same 2-row geometry across all three tabs (Row 1: `ProviderBar` + `SearchBox`, adding provider filtering and instant search to Trash; Row 2: compact tab-specific controls), eliminating vertical layout shift when switching tabs.
+- **Eliminated O(N²) provider index rewrite storm (`BatchIndexSession`)**:
+  - Previously, moving 1,400+ Antigravity shells to Trash read, parsed, stringified, and atomically rewrote the ~1.1 MB `conversation_metadata.json` file once per session (~1.5 GB of JSON I/O). `BatchIndexSession` now loads each touched Claude, Codex, and Antigravity index file at most once per batch and flushes each modified file atomically once at batch end.
+- **Bounded-concurrency filesystem I/O & zero redundant disk rescans**:
+  - Added `mapConcurrent` execution across `previewDelete` (16), `deleteSessions` (16, serializing only duplicate-ID siblings), `restore` (16, serializing only same-sessionId targets), `purge` / Empty Trash (24), `Trash.list()` (32), and Antigravity `Scanner` discovery (24).
+  - Reuses the fresh in-memory catalog in `previewDelete` / `deleteSessions` and updates catalog aggregates in place after deletion instead of blocking on repeated full disk rescans across chunks.
+  - Added batch-scoped directory listing (`PlanContext`) and `realpath` caching (`assertContained` / `assertRestorable`), plus `lstat`-validated `Trash` manifest caching (still immediately detecting external tampering).
+  - Raised `MAX_BATCH` to `5000` and client `RPC_CHUNK_SIZE` to `1500`, so 1,400+ shell operations execute in a single RPC call with a compact hashed TanStack Query key.
+- **Responsive Trash UI (paginated + memoized, zero JS-thread freezes)**:
+  - Added client-side pagination (50 rows/page) with sticky top and bottom pagination bars, automatic scroll-to-top on page change, and `React.memo` on `TrashRow` with stable callbacks.
+  - Replaced an O(N²) `Array.prototype.includes` filter in the Trash purge confirmation dialog with a single-pass O(N) `Set` summary.
 
 Install: `paseo plugin add git:jjayjackie/SessionManager`, or extract the archive below on the daemon machine and run `paseo plugin install <path>`.
 Verify downloads with `SHA256SUMS.txt`.

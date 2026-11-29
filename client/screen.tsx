@@ -231,6 +231,10 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
       // Handled via list error state on next refresh if host is unavailable.
     }
   }, [input, matchingKeys]);
+  const handleSelectAllMatching = useCallback(() => {
+    void selectAllMatching();
+  }, [selectAllMatching]);
+  const closeDeleteDialog = useCallback(() => setDeleteKeys(null), []);
   const requestDelete = useCallback(
     (keys: string[]) => {
       if (!wide) setActiveKey(null);
@@ -529,7 +533,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
               emptyHost={Boolean(data && data.stats.sessions === 0)}
               onToggle={toggle}
               onTogglePage={togglePage}
-              onSelectAllMatching={() => void selectAllMatching()}
+              onSelectAllMatching={handleSelectAllMatching}
               selectingAll={matchingKeys.isPending}
               onClearSelection={clearSelection}
               onDeleteSelected={deleteSelected}
@@ -549,7 +553,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           <Modal.Content contentContainerStyle={{ padding: 0, gap: 0 }}>{detail}</Modal.Content>
         </Modal>
       ) : null}
-      <DeleteDialog theme={theme} hostId={host.id} keys={deleteKeys} onClose={() => setDeleteKeys(null)} onDeleted={onDeleted} />
+      <DeleteDialog theme={theme} hostId={host.id} keys={deleteKeys} onClose={closeDeleteDialog} onDeleted={onDeleted} />
     </View>
   );
 }

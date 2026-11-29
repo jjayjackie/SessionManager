@@ -20,7 +20,7 @@ import type { ListInput, OperationResult, PreviewItem, PreviewOutput } from "../
  * chunked into safe RPC batches so selecting thousands of items never hits payload or batch limits.
  */
 
-const RPC_CHUNK_SIZE = 300;
+const RPC_CHUNK_SIZE = 1500;
 
 function chunkArray<T>(items: readonly T[], size = RPC_CHUNK_SIZE): T[][] {
   const chunks: T[][] = [];
@@ -28,6 +28,24 @@ function chunkArray<T>(items: readonly T[], size = RPC_CHUNK_SIZE): T[][] {
     chunks.push(items.slice(i, i + size));
   }
   return chunks;
+}
+
+/** Compact deterministic key fingerprint so TanStack Query does not deep-serialize thousands of keys. */
+function keysSignature(keys: readonly string[] | null): string | null {
+  if (!keys || keys.length === 0) return null;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    for (let j = 0; j < key.length; j += 1) {
+      const code = key.charCodeAt(j);
+      h1 = Math.imul(h1 ^ code, 0x01000193);
+      h2 = Math.imul(h2 ^ (code + j + 1), 0x85ebca6b);
+    }
+    h1 = Math.imul(h1 ^ 0xff, 0x01000193);
+    h2 = Math.imul(h2 ^ i, 0xc2b2ae35);
+  }
+  return `${keys.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
 export function useSessionList(hostId: string, input: ListInput) {
@@ -75,8 +93,9 @@ export function useSessionDetail(hostId: string, key: string | null) {
 
 export function useDeletePreview(hostId: string, keys: string[] | null) {
   const preview = useRpc(previewDelete);
+  const signature = keysSignature(keys);
   return useQuery({
-    queryKey: hostKey(hostId, "preview", keys),
+    queryKey: hostKey(hostId, "preview", signature),
     queryFn: async (): Promise<PreviewOutput> => {
       const list = keys ?? [];
       if (list.length <= RPC_CHUNK_SIZE) return preview({ keys: list });

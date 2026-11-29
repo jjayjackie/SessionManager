@@ -37,6 +37,29 @@ export interface Plan {
   fingerprint: string;
 }
 
+export interface PlanContext {
+  dirNames: Map<string, Promise<ReadonlySet<string> | null>>;
+}
+
+export function createPlanContext(): PlanContext {
+  return { dirNames: new Map() };
+}
+
+function listDirNames(dirPath: string, context?: PlanContext): Promise<ReadonlySet<string> | null> {
+  if (!context) {
+    return readdir(dirPath)
+      .then((names) => new Set<string>(names))
+      .catch(() => null);
+  }
+  const cached = context.dirNames.get(dirPath);
+  if (cached) return cached;
+  const promise = readdir(dirPath)
+    .then((names) => new Set<string>(names))
+    .catch(() => null);
+  context.dirNames.set(dirPath, promise);
+  return promise;
+}
+
 async function entry(root: string, absolute: string, kind: FileKind): Promise<PlannedFile | null> {
   try {
     const info = await lstat(absolute);
@@ -49,47 +72,40 @@ async function entry(root: string, absolute: string, kind: FileKind): Promise<Pl
   }
 }
 
-async function claudeSharedArtifacts(root: string, sessionId: string): Promise<PlannedFile[]> {
+async function claudeSharedArtifacts(root: string, sessionId: string, context?: PlanContext): Promise<PlannedFile[]> {
   if (!SAFE_SEGMENT.test(sessionId)) return [];
-  const result: PlannedFile[] = [];
-  const add = async (absolute: string, kind: FileKind) => {
-    const file = await entry(root, absolute, kind);
-    if (file) result.push(file);
-  };
-  try {
-    for (const name of await readdir(join(root, "todos"))) {
+  const todoNames = await listDirNames(join(root, "todos"), context);
+  const checks: Promise<PlannedFile | null>[] = [];
+  if (todoNames) {
+    for (const name of todoNames) {
       if (name === `${sessionId}.json` || (name.startsWith(`${sessionId}-agent-`) && name.endsWith(".json"))) {
-        await add(join(root, "todos", name), "todo");
+        checks.push(entry(root, join(root, "todos", name), "todo"));
       }
     }
-  } catch {
-    // No todos directory.
   }
-  await add(join(root, "file-history", sessionId), "file-history");
-  await add(join(root, "session-env", sessionId), "session-env");
-  await add(join(root, "debug", `${sessionId}.txt`), "debug");
-  await add(join(root, "tasks", sessionId), "tasks");
-  return result;
+  checks.push(
+    entry(root, join(root, "file-history", sessionId), "file-history"),
+    entry(root, join(root, "session-env", sessionId), "session-env"),
+    entry(root, join(root, "debug", `${sessionId}.txt`), "debug"),
+    entry(root, join(root, "tasks", sessionId), "tasks"),
+  );
+  return (await Promise.all(checks)).filter((item): item is PlannedFile => Boolean(item));
 }
 
-async function codexSharedArtifacts(root: string, sessionId: string): Promise<PlannedFile[]> {
+async function codexSharedArtifacts(root: string, sessionId: string, context?: PlanContext): Promise<PlannedFile[]> {
   if (!SAFE_SEGMENT.test(sessionId)) return [];
-  const result: PlannedFile[] = [];
-  const add = async (absolute: string, kind: FileKind) => {
-    const file = await entry(root, absolute, kind);
-    if (file) result.push(file);
-  };
-  await add(join(root, "tui-thread-reference-capabilities", sessionId), "codex-capabilities");
-  try {
-    for (const name of await readdir(join(root, "shell_snapshots"))) {
+  const snapshotNames = await listDirNames(join(root, "shell_snapshots"), context);
+  const checks: Promise<PlannedFile | null>[] = [
+    entry(root, join(root, "tui-thread-reference-capabilities", sessionId), "codex-capabilities"),
+  ];
+  if (snapshotNames) {
+    for (const name of snapshotNames) {
       if (name === `${sessionId}.sh` || (name.startsWith(`${sessionId}.`) && name.endsWith(".sh"))) {
-        await add(join(root, "shell_snapshots", name), "shell-snapshot");
+        checks.push(entry(root, join(root, "shell_snapshots", name), "shell-snapshot"));
       }
     }
-  } catch {
-    // No shell_snapshots directory.
   }
-  return result;
+  return (await Promise.all(checks)).filter((item): item is PlannedFile => Boolean(item));
 }
 
 export function fingerprintOf(files: PlannedFile[]): string {
@@ -100,7 +116,7 @@ export function fingerprintOf(files: PlannedFile[]): string {
   return hash.digest("hex");
 }
 
-export async function planSession(session: CatalogSession, scan: ScanResult): Promise<Plan> {
+export async function planSession(session: CatalogSession, scan: ScanResult, context?: PlanContext): Promise<Plan> {
   const root = session.root.real;
   const files: PlannedFile[] = [];
   const lookup = sessionIdLookupKey(session.provider, session.sessionId);
@@ -109,26 +125,22 @@ export async function planSession(session: CatalogSession, scan: ScanResult): Pr
   );
 
   if (session.provider === "claude") {
-    const transcript = await entry(root, session.transcript.path, "transcript");
-    if (transcript) files.push(transcript);
-    if (session.sessionDir) {
-      const dir = await entry(root, session.sessionDir, "session-dir");
-      if (dir) files.push(dir);
-    }
-    for (const legacy of session.legacyAgents) {
-      const file = await entry(root, legacy.path, "legacy-subagent");
-      if (file) files.push(file);
-    }
-    const shared = await claudeSharedArtifacts(root, session.sessionId);
+    const primaryChecks: Promise<PlannedFile | null>[] = [entry(root, session.transcript.path, "transcript")];
+    if (session.sessionDir) primaryChecks.push(entry(root, session.sessionDir, "session-dir"));
+    for (const legacy of session.legacyAgents) primaryChecks.push(entry(root, legacy.path, "legacy-subagent"));
+    const [primary, shared] = await Promise.all([Promise.all(primaryChecks), claudeSharedArtifacts(root, session.sessionId, context)]);
+    for (const item of primary) if (item) files.push(item);
     const keptShared = siblings.length ? shared : [];
     if (!siblings.length) files.push(...shared);
     return { files, keptShared, fingerprint: fingerprintOf(files) };
   }
 
   if (session.provider === "codex") {
-    const rollout = await entry(root, session.transcript.path, "rollout");
+    const [rollout, shared] = await Promise.all([
+      entry(root, session.transcript.path, "rollout"),
+      codexSharedArtifacts(root, session.sessionId, context),
+    ]);
     if (rollout) files.push(rollout);
-    const shared = await codexSharedArtifacts(root, session.sessionId);
     const keptShared = siblings.length ? shared : [];
     if (!siblings.length) files.push(...shared);
     return { files, keptShared, fingerprint: fingerprintOf(files) };
@@ -136,18 +148,26 @@ export async function planSession(session: CatalogSession, scan: ScanResult): Pr
 
   // Antigravity
   if (SAFE_SEGMENT.test(session.sessionId)) {
-    const db = await entry(root, join(root, "conversations", `${session.sessionId}.db`), "conversation-db");
-    if (db) files.push(db);
-    const dbWal = await entry(root, join(root, "conversations", `${session.sessionId}.db-wal`), "conversation-db");
-    if (dbWal) files.push(dbWal);
-    const dbShm = await entry(root, join(root, "conversations", `${session.sessionId}.db-shm`), "conversation-db");
-    if (dbShm) files.push(dbShm);
-    const brain = await entry(root, join(root, "brain", session.sessionId), "brain-dir");
-    if (brain) files.push(brain);
-    const annotation = await entry(root, join(root, "annotations", `${session.sessionId}.pbtxt`), "annotation");
-    if (annotation) files.push(annotation);
-    const presence = await entry(root, join(root, "presence", `${session.sessionId}.lock`), "presence");
-    if (presence) files.push(presence);
+    const [annotationNames, presenceNames] = context
+      ? await Promise.all([listDirNames(join(root, "annotations"), context), listDirNames(join(root, "presence"), context)])
+      : [undefined, undefined];
+    const checks: Promise<PlannedFile | null>[] = [
+      entry(root, join(root, "conversations", `${session.sessionId}.db`), "conversation-db"),
+      entry(root, join(root, "conversations", `${session.sessionId}.db-wal`), "conversation-db"),
+      entry(root, join(root, "conversations", `${session.sessionId}.db-shm`), "conversation-db"),
+      entry(root, join(root, "brain", session.sessionId), "brain-dir"),
+    ];
+    const annotationName = `${session.sessionId}.pbtxt`;
+    if (annotationNames === undefined || annotationNames?.has(annotationName)) {
+      checks.push(entry(root, join(root, "annotations", annotationName), "annotation"));
+    }
+    const presenceName = `${session.sessionId}.lock`;
+    if (presenceNames === undefined || presenceNames?.has(presenceName)) {
+      checks.push(entry(root, join(root, "presence", presenceName), "presence"));
+    }
+    for (const item of await Promise.all(checks)) {
+      if (item) files.push(item);
+    }
   }
   return { files, keptShared: [], fingerprint: fingerprintOf(files) };
 }

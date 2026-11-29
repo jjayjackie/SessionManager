@@ -126,7 +126,7 @@ export type HealthFilter = z.infer<typeof HealthFilterSchema>;
 export type OriginFilter = z.infer<typeof OriginFilterSchema>;
 
 export const PAGE_SIZES = [25, 50, 100] as const;
-export const MAX_BATCH = 2000;
+export const MAX_BATCH = 5000;
 
 export const ListInputSchema = z.object({
   provider: ProviderFilterSchema.default("all"),

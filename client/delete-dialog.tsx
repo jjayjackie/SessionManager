@@ -1,6 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { useMemo } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { formatBytes } from "../shared/format";
 import type { OperationOutput } from "../shared/schema";
@@ -29,8 +30,8 @@ export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props)
   const remove = useDeleteSessions(hostId);
   const c = theme.colors;
   const data = preview.data;
-  const deletable = data?.items.filter((item) => !item.blocked) ?? [];
-  const blocked = data?.items.filter((item) => item.blocked) ?? [];
+  const deletable = useMemo(() => data?.items.filter((item) => !item.blocked) ?? [], [data?.items]);
+  const blocked = useMemo(() => data?.items.filter((item) => item.blocked) ?? [], [data?.items]);
 
   async function confirm() {
     try {
