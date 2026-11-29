@@ -180,3 +180,80 @@ export const RollbackBackupOutputSchema = z.object({
   restoredPath: z.string().nullable(),
 });
 export type RollbackBackupOutput = z.infer<typeof RollbackBackupOutputSchema>;
+
+const EXTENSION_KIND_ORDER: Record<ExtensionKind, number> = { plugin: 0, mcp: 1, skill: 2 };
+
+/**
+ * Unified priority tier for Extensions across Skills, MCP, Plugins, and All:
+ *  0-1: Enabled toggleable Project/Local -> Global
+ *  2-3: Enabled Built-in (toggleable -> read-only)
+ *  4-5: Disabled toggleable Project/Local -> Global
+ *    6: Disabled Built-in
+ *  7-8: Other read-only (enabled -> disabled, e.g. project_git_readonly / corrupt_config)
+ * 9-10: Plugin-bundled non-toggleable items (enabled -> disabled, clustered by parent plugin)
+ */
+export function extensionSortTier(item: ExtensionItem): number {
+  if (item.scope === "plugin" || item.mechanism === "plugin-bundled") {
+    return item.enabled ? 9 : 10;
+  }
+  if (item.scope === "builtin") {
+    if (item.enabled) return item.canToggle ? 2 : 3;
+    return 6;
+  }
+  if (!item.canToggle) {
+    return item.enabled ? 7 : 8;
+  }
+  if (item.enabled) {
+    return item.scope === "project" || item.scope === "local" ? 0 : 1;
+  }
+  return item.scope === "project" || item.scope === "local" ? 4 : 5;
+}
+
+export function compareExtensionItems(a: ExtensionItem, b: ExtensionItem): number {
+  const tierA = extensionSortTier(a);
+  const tierB = extensionSortTier(b);
+  if (tierA !== tierB) return tierA - tierB;
+  if (tierA >= 9) {
+    const pluginCmp = (a.meta.managedByPluginName ?? "").localeCompare(b.meta.managedByPluginName ?? "", undefined, {
+      sensitivity: "base",
+    });
+    if (pluginCmp !== 0) return pluginCmp;
+  }
+  const kindDiff = EXTENSION_KIND_ORDER[a.kind] - EXTENSION_KIND_ORDER[b.kind];
+  if (kindDiff !== 0) return kindDiff;
+  return (
+    a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }) ||
+    a.displayName.localeCompare(b.displayName) ||
+    a.provider.localeCompare(b.provider) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+export function extensionSearchTerms(search: string): string[] {
+  return search
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 12);
+}
+
+export function matchesExtensionSearch(item: ExtensionItem, terms: readonly string[]): boolean {
+  if (terms.length === 0) return true;
+  const haystack = [
+    item.name,
+    item.displayName,
+    item.provider,
+    item.kind,
+    item.scope,
+    item.meta.description,
+    item.meta.marketplace,
+    item.meta.author,
+    item.meta.command,
+    item.meta.endpoint,
+    item.meta.managedByPluginName ?? "",
+    item.configPath,
+  ]
+    .join("\n")
+    .toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}

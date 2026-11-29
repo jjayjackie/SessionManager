@@ -1,16 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useMemo, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
+  compareExtensionItems,
   EXTENSION_KINDS,
+  extensionSearchTerms,
+  matchesExtensionSearch,
   type ExtensionItem,
   type ExtensionKindFilter,
-  type ExtensionListInput,
   type ExtensionStatusFilter,
 } from "../shared/extensions-schema";
-import type { ProviderFilter } from "../shared/schema";
+import { PROVIDERS, type ProviderCounts, type ProviderFilter } from "../shared/schema";
 import { BackupModal } from "./backup-modal";
 import { ExtensionDetail } from "./extension-detail";
 import { useExtensionsList, useToggleExtension } from "./extensions-data";
@@ -31,6 +33,48 @@ import {
   providerBrandColor,
   type SelectOption,
 } from "./ui";
+import { readStoredJson, writeStoredJson } from "./web";
+
+const EXT_PAGE_SIZE = 50;
+const EXT_STORAGE_PREFIX = "sm.ext.v1:";
+const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
+const VALID_KINDS = new Set<string>(["all", ...EXTENSION_KINDS]);
+const VALID_STATUSES = new Set<string>(["all", "enabled", "disabled"]);
+
+interface RememberedExtState {
+  provider: ProviderFilter;
+  kind: ExtensionKindFilter;
+  projectPath: string | null;
+  status: ExtensionStatusFilter;
+}
+
+const DEFAULT_EXT_STATE: RememberedExtState = {
+  provider: "all",
+  kind: "all",
+  projectPath: null,
+  status: "all",
+};
+
+const rememberedExt = new Map<string, RememberedExtState>();
+
+function loadRememberedExt(hostId: string): RememberedExtState {
+  const mem = rememberedExt.get(hostId);
+  if (mem) return mem;
+  const stored = readStoredJson<Partial<RememberedExtState>>(`${EXT_STORAGE_PREFIX}${hostId}`);
+  const state: RememberedExtState = {
+    provider: stored && typeof stored.provider === "string" && VALID_PROVIDERS.has(stored.provider) ? (stored.provider as ProviderFilter) : DEFAULT_EXT_STATE.provider,
+    kind: stored && typeof stored.kind === "string" && VALID_KINDS.has(stored.kind) ? (stored.kind as ExtensionKindFilter) : DEFAULT_EXT_STATE.kind,
+    projectPath: stored && typeof stored.projectPath === "string" && stored.projectPath ? stored.projectPath : null,
+    status: stored && typeof stored.status === "string" && VALID_STATUSES.has(stored.status) ? (stored.status as ExtensionStatusFilter) : DEFAULT_EXT_STATE.status,
+  };
+  rememberedExt.set(hostId, state);
+  return state;
+}
+
+function saveRememberedExt(hostId: string, state: RememberedExtState) {
+  rememberedExt.set(hostId, state);
+  writeStoredJson(`${EXT_STORAGE_PREFIX}${hostId}`, state);
+}
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -53,35 +97,143 @@ export function ExtensionsView({
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const c = theme.colors;
+  const saved = useMemo(() => loadRememberedExt(hostId), [hostId]);
 
-  const [provider, setProvider] = useState<ProviderFilter>("all");
-  const [kind, setKind] = useState<ExtensionKindFilter>(initialKind ?? "all");
-  const [projectPath, setProjectPath] = useState<string | null>(null);
-  const [status, setStatus] = useState<ExtensionStatusFilter>("all");
+  const [provider, setProvider] = useState<ProviderFilter>(saved.provider);
+  const [kind, setKind] = useState<ExtensionKindFilter>(initialKind ?? saved.kind);
+  const [projectPath, setProjectPath] = useState<string | null>(saved.projectPath);
+  const [status, setStatus] = useState<ExtensionStatusFilter>(saved.status);
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
+  const [page, setPage] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [backupsOpen, setBackupsOpen] = useState(false);
+  const scrollRef = useRef<NativeScrollView | null>(null);
 
-  const input: ExtensionListInput = useMemo(
-    () => ({ provider, kind, projectPath, status, search }),
-    [provider, kind, projectPath, status, search],
-  );
-  const query = useExtensionsList(hostId, input, true);
+  useEffect(() => {
+    if (initialKind) setKind(initialKind);
+  }, [initialKind]);
+
+  useEffect(() => {
+    saveRememberedExt(hostId, { provider, kind, projectPath, status });
+  }, [hostId, provider, kind, projectPath, status]);
+
+  const query = useExtensionsList(hostId, projectPath, true);
   const toggle = useToggleExtension(hostId);
 
   const data = query.data;
-  const items = useMemo(() => data?.items ?? [], [data?.items]);
-  const stats = data?.stats;
+  const allItems = useMemo(() => data?.items ?? [], [data?.items]);
   const wide = mode === "wide";
   const compact = mode === "compact";
   const px = compact ? 12 : 16;
 
-  const activeItem = useMemo(() => (activeId ? items.find((item) => item.id === activeId) ?? null : null), [activeId, items]);
+  // Global per-provider counts for Row 1 ProviderBar ("All" always equals sum across all agents).
+  const { byProvider, allTotal } = useMemo(() => {
+    const counts: ProviderCounts = { claude: 0, codex: 0, antigravity: 0 };
+    for (const item of allItems) counts[item.provider] += 1;
+    return { byProvider: counts, allTotal: allItems.length };
+  }, [allItems]);
+
+  // Agent-scoped slice & stats for Band 2 TelemetryStrip + Band 3 Row 2 KindBar.
+  const providerScoped = useMemo(
+    () => (provider === "all" ? allItems : allItems.filter((item) => item.provider === provider)),
+    [allItems, provider],
+  );
+
+  const scopedStats = useMemo(() => {
+    const byKind = { skill: 0, mcp: 0, plugin: 0 };
+    let enabled = 0;
+    let disabled = 0;
+    for (const item of providerScoped) {
+      byKind[item.kind] += 1;
+      if (item.enabled) enabled += 1;
+      else disabled += 1;
+    }
+    return {
+      total: providerScoped.length,
+      enabled,
+      disabled,
+      byKind,
+      backupCount: data?.stats.backupCount ?? 0,
+    };
+  }, [providerScoped, data?.stats.backupCount]);
+
+  // Instant 0ms client-side filtering + unified tiered sorting.
+  const filteredItems = useMemo(() => {
+    const terms = extensionSearchTerms(search);
+    return providerScoped
+      .filter((item) => {
+        if (kind !== "all" && item.kind !== kind) return false;
+        if (status === "enabled" && !item.enabled) return false;
+        if (status === "disabled" && item.enabled) return false;
+        return matchesExtensionSearch(item, terms);
+      })
+      .sort(compareExtensionItems);
+  }, [providerScoped, kind, status, search]);
+
+  const pages = Math.max(1, Math.ceil(filteredItems.length / EXT_PAGE_SIZE));
+  const safePage = Math.min(page, pages - 1);
+  const pageItems = useMemo(
+    () => filteredItems.slice(safePage * EXT_PAGE_SIZE, (safePage + 1) * EXT_PAGE_SIZE),
+    [filteredItems, safePage],
+  );
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [safePage]);
+
+  // After jumping to a parent plugin, jump pagination directly to the page containing it.
+  useEffect(() => {
+    if (!pendingRevealId) return;
+    const idx = filteredItems.findIndex((item) => item.id === pendingRevealId);
+    if (idx >= 0) {
+      setPage(Math.floor(idx / EXT_PAGE_SIZE));
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+      setPendingRevealId(null);
+    }
+  }, [filteredItems, pendingRevealId]);
+
+  const activeItem = useMemo(
+    () => (activeId ? allItems.find((item) => item.id === activeId) ?? null : null),
+    [activeId, allItems],
+  );
+
+  const changeProvider = useCallback(
+    (next: ProviderFilter) => {
+      setProvider(next);
+      setPage(0);
+      setActiveId((cur) => {
+        if (!cur || next === "all") return cur;
+        const found = allItems.find((item) => item.id === cur);
+        return found && found.provider !== next ? null : cur;
+      });
+    },
+    [allItems],
+  );
+
+  const changeKind = useCallback((next: ExtensionKindFilter) => {
+    setKind(next);
+    setPage(0);
+  }, []);
+
+  const changeStatus = useCallback((next: ExtensionStatusFilter) => {
+    setStatus(next);
+    setPage(0);
+  }, []);
+
+  const changeProjectPath = useCallback((next: string | null) => {
+    setProjectPath(next);
+    setPage(0);
+  }, []);
 
   const commitSearch = useCallback((value: string) => {
-    setSearch((current) => (current === value ? current : value));
+    setSearch((current) => {
+      if (current === value) return current;
+      setPage(0);
+      return value;
+    });
   }, []);
 
   const resetFilters = useCallback(() => {
@@ -91,7 +243,39 @@ export function ExtensionsView({
     setStatus("all");
     setSearch("");
     setSearchResetToken((token) => token + 1);
+    setPage(0);
   }, []);
+
+  // Jumps cleanly to a linked extension (e.g., "Inspect plugin" from a plugin-bundled skill/MCP),
+  // relaxing any conflicting filter so the target is immediately visible and highlighted.
+  const handleSelectExtension = useCallback(
+    (targetId: string) => {
+      const target = allItems.find((candidate) => candidate.id === targetId);
+      if (!target) {
+        setActiveId(targetId);
+        return;
+      }
+      if (provider !== "all" && provider !== target.provider) {
+        setProvider(target.provider);
+      }
+      if (kind !== "all" && kind !== target.kind) {
+        setKind(target.kind);
+      }
+      if ((status === "enabled" && !target.enabled) || (status === "disabled" && target.enabled)) {
+        setStatus("all");
+      }
+      if (search) {
+        const terms = extensionSearchTerms(search);
+        if (!matchesExtensionSearch(target, terms)) {
+          setSearch("");
+          setSearchResetToken((token) => token + 1);
+        }
+      }
+      setPendingRevealId(target.id);
+      setActiveId(target.id);
+    },
+    [allItems, kind, provider, search, status],
+  );
 
   const hasActiveFilters = provider !== "all" || kind !== "all" || Boolean(projectPath) || status !== "all" || Boolean(search);
 
@@ -152,21 +336,40 @@ export function ExtensionsView({
     [t],
   );
 
-  const detail = <ExtensionDetail theme={theme} item={activeItem} busy={Boolean(activeItem && busyId === activeItem.id)} onToggle={handleToggle} onSelectId={setActiveId} />;
+  const pager =
+    pages > 1 ? (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Button theme={theme} compact iconOnly icon="ChevronLeft" label={t("list.previous")} disabled={safePage <= 0} onPress={() => setPage(safePage - 1)} />
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          {t("list.page", { page: safePage + 1, pages })}
+        </Text>
+        <Button theme={theme} compact iconOnly icon="ChevronRight" label={t("list.next")} disabled={safePage >= pages - 1} onPress={() => setPage(safePage + 1)} />
+      </View>
+    ) : null;
+
+  const detail = (
+    <ExtensionDetail
+      theme={theme}
+      item={activeItem}
+      busy={Boolean(activeItem && busyId === activeItem.id)}
+      onToggle={handleToggle}
+      onSelectId={handleSelectExtension}
+    />
+  );
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      {/* Band 2: Pure-Text Telemetry Strip (exact same 34px geometry as Sessions & Trash) */}
+      {/* Band 2: Pure-Text Telemetry Strip (scoped to selected agent; exact same 34px geometry) */}
       <TelemetryStrip theme={theme} compact={compact}>
-        <TelemetryItem theme={theme} label={t("ext.telemetryEnabled")} value={`${stats?.enabled ?? 0}/${stats?.total ?? 0}`} valueColor={c.statusSuccess} mono />
+        <TelemetryItem theme={theme} label={t("ext.telemetryEnabled")} value={`${scopedStats.enabled}/${scopedStats.total}`} valueColor={c.statusSuccess} mono />
         <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("ext.kind.skill")} value={String(stats?.byKind.skill ?? 0)} />
+        <TelemetryItem theme={theme} label={t("ext.kind.skill")} value={String(scopedStats.byKind.skill)} />
         <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("ext.kind.mcp")} value={String(stats?.byKind.mcp ?? 0)} />
+        <TelemetryItem theme={theme} label={t("ext.kind.mcp")} value={String(scopedStats.byKind.mcp)} />
         <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("ext.kind.plugin")} value={String(stats?.byKind.plugin ?? 0)} />
+        <TelemetryItem theme={theme} label={t("ext.kind.plugin")} value={String(scopedStats.byKind.plugin)} />
         <TelemetryDivider theme={theme} />
-        <TelemetryItem theme={theme} label={t("ext.snapshotsCount")} value={String(stats?.backupCount ?? 0)} mono />
+        <TelemetryItem theme={theme} label={t("ext.snapshotsCount")} value={String(scopedStats.backupCount)} mono />
         <View style={{ flex: 1 }} />
         {data?.scannedAt ? (
           <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
@@ -181,9 +384,9 @@ export function ExtensionsView({
           <ProviderBar
             theme={theme}
             value={provider}
-            total={stats?.total ?? 0}
-            counts={stats?.byProvider}
-            onChange={setProvider}
+            total={allTotal}
+            counts={byProvider}
+            onChange={changeProvider}
             labels={providerLabels}
           />
           <SearchBox
@@ -200,8 +403,8 @@ export function ExtensionsView({
           <KindBar
             theme={theme}
             value={kind}
-            stats={stats}
-            onChange={setKind}
+            stats={scopedStats}
+            onChange={changeKind}
             labels={{
               all: t("ext.kindAll"),
               skill: t("ext.kind.skill"),
@@ -216,7 +419,7 @@ export function ExtensionsView({
             value={projectPath ?? ""}
             options={scopeOptions}
             highlighted={Boolean(projectPath)}
-            onChange={(val) => setProjectPath(val || null)}
+            onChange={(val) => changeProjectPath(val || null)}
           />
           <Select<ExtensionStatusFilter>
             theme={theme}
@@ -225,13 +428,13 @@ export function ExtensionsView({
             value={status}
             options={statusOptions}
             highlighted={status !== "all"}
-            onChange={(next) => setStatus(next)}
+            onChange={changeStatus}
           />
           <Button
             theme={theme}
             compact
             icon="History"
-            label={t("ext.backupsButton", { count: stats?.backupCount ?? 0 })}
+            label={t("ext.backupsButton", { count: scopedStats.backupCount })}
             onPress={() => setBackupsOpen(true)}
           />
           {hasActiveFilters ? <Button theme={theme} compact variant="ghost" icon="X" label={t("filter.reset")} onPress={resetFilters} /> : null}
@@ -271,6 +474,7 @@ export function ExtensionsView({
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
+                gap: 8,
                 paddingHorizontal: compact ? 10 : 14,
                 paddingVertical: 7,
                 borderBottomWidth: 1,
@@ -279,16 +483,19 @@ export function ExtensionsView({
               }}
             >
               <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                {t("ext.showing", { shown: items.length, total: stats?.total ?? items.length })}
+                {t("ext.showing", { shown: pageItems.length, total: filteredItems.length })}
               </Text>
-              {projectPath ? (
-                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", maxWidth: "55%" }}>
-                  {projectPath}
-                </Text>
-              ) : null}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+                {projectPath ? (
+                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", maxWidth: compact ? 140 : 240 }}>
+                    {projectPath}
+                  </Text>
+                ) : null}
+                {pager}
+              </View>
             </View>
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
-              {items.length === 0 ? (
+            <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+              {pageItems.length === 0 ? (
                 <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 36, gap: 8 }}>
                   <Icon name="Blocks" size={24} color={c.foregroundMuted} />
                   <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
@@ -296,7 +503,7 @@ export function ExtensionsView({
                   </Text>
                 </View>
               ) : (
-                items.map((item) => (
+                pageItems.map((item) => (
                   <ExtensionRow
                     key={item.id}
                     theme={theme}
@@ -310,6 +517,26 @@ export function ExtensionsView({
                 ))
               )}
             </ScrollView>
+            {pages > 1 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  paddingHorizontal: compact ? 10 : 14,
+                  paddingVertical: 7,
+                  borderTopWidth: 1,
+                  borderTopColor: c.border,
+                  backgroundColor: c.surface1,
+                }}
+              >
+                <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {t("ext.showing", { shown: pageItems.length, total: filteredItems.length })}
+                </Text>
+                {pager}
+              </View>
+            ) : null}
           </View>
 
           {wide ? (

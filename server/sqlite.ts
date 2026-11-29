@@ -38,11 +38,36 @@ export interface SqliteQueryResult {
   failed: boolean;
 }
 
-function tryQuery(DatabaseSync: DatabaseSyncCtor, target: string, sql: string, options: { readOnly?: boolean; timeout?: number }): Record<string, unknown>[] {
+export interface SqliteBatchResult {
+  results: (Record<string, unknown>[] | null)[];
+  /** True only when the file exists, `node:sqlite` is available, and every primary read attempt failed. */
+  failed: boolean;
+}
+
+function tryQueryBatch(
+  DatabaseSync: DatabaseSyncCtor,
+  target: string,
+  sqls: readonly string[],
+  options: { readOnly?: boolean; timeout?: number },
+): (Record<string, unknown>[] | null)[] {
   let db: SqliteDatabase | null = null;
   try {
     db = new DatabaseSync(target, options);
-    return db.prepare(sql).all();
+    const out: (Record<string, unknown>[] | null)[] = [];
+    for (let i = 0; i < sqls.length; i += 1) {
+      if (i === 0) {
+        // Primary query must succeed on this open strategy; otherwise retry with next strategy.
+        out.push(db.prepare(sqls[i]).all());
+      } else {
+        try {
+          out.push(db.prepare(sqls[i]).all());
+        } catch {
+          // Optional secondary table (e.g. conversations_fts) may not exist on older schemas.
+          out.push(null);
+        }
+      }
+    }
+    return out;
   } finally {
     try {
       db?.close();
@@ -52,15 +77,16 @@ function tryQuery(DatabaseSync: DatabaseSyncCtor, target: string, sql: string, o
   }
 }
 
-export async function querySqliteReadOnlyResult(dbPath: string, sql: string): Promise<SqliteQueryResult> {
+export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly string[]): Promise<SqliteBatchResult> {
+  if (sqls.length === 0) return { results: [], failed: false };
   try {
     const info = await lstat(dbPath);
-    if (!info.isFile()) return { rows: null, failed: false };
+    if (!info.isFile()) return { results: sqls.map(() => null), failed: false };
   } catch {
-    return { rows: null, failed: false };
+    return { results: sqls.map(() => null), failed: false };
   }
   const DatabaseSync = await getDatabaseSync();
-  if (!DatabaseSync) return { rows: null, failed: false };
+  if (!DatabaseSync) return { results: sqls.map(() => null), failed: false };
 
   const immutableUri = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
   const attempts: Array<{ target: string; options: { readOnly?: boolean; timeout?: number } }> = [
@@ -71,13 +97,18 @@ export async function querySqliteReadOnlyResult(dbPath: string, sql: string): Pr
 
   for (const attempt of attempts) {
     try {
-      const rows = tryQuery(DatabaseSync, attempt.target, sql, attempt.options);
-      return { rows, failed: false };
+      const results = tryQueryBatch(DatabaseSync, attempt.target, sqls, attempt.options);
+      return { results, failed: false };
     } catch {
       // Try next strategy.
     }
   }
-  return { rows: null, failed: true };
+  return { results: sqls.map(() => null), failed: true };
+}
+
+export async function querySqliteReadOnlyResult(dbPath: string, sql: string): Promise<SqliteQueryResult> {
+  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [sql]);
+  return { rows: results[0] ?? null, failed };
 }
 
 export async function querySqliteReadOnly(dbPath: string, sql: string): Promise<Record<string, unknown>[] | null> {

@@ -1,8 +1,9 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import {
   deleteSessions,
+  listExtensions,
   listSessionKeys,
   listSessions,
   listTrash,
@@ -11,6 +12,7 @@ import {
   restoreTrash,
   sessionDetail,
 } from "../shared/contracts";
+import type { ExtensionListOutput } from "../shared/extensions-schema";
 import { hostKey } from "../shared/format";
 import type { ListInput, OperationResult, PreviewItem, PreviewOutput } from "../shared/schema";
 
@@ -48,15 +50,15 @@ function keysSignature(keys: readonly string[] | null): string | null {
   return `${keys.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
-export function useSessionList(hostId: string, input: ListInput) {
+export function useSessionList(hostId: string, input: ListInput, active = true) {
   const list = useRpc(listSessions);
   return useQuery({
     queryKey: hostKey(hostId, "list", input),
     queryFn: () => list(input),
     placeholderData: keepPreviousData,
     staleTime: 10_000,
-    // Poll quickly while the first scan runs, then refresh periodically and after reconnects.
-    refetchInterval: (query) => (query.state.data?.scanning ? 1500 : 30_000),
+    // Poll quickly while the first scan runs; pause periodic 30s polling when another tab is active.
+    refetchInterval: (query) => (query.state.data?.scanning ? 1500 : active ? 30_000 : false),
     retry: 2,
   });
 }
@@ -186,13 +188,39 @@ export function usePurge(hostId: string) {
 /** Unified fetch status and refresh dispatchers for Extensions and Trash tabs from the shared top bar. */
 export function useTabFetchState(hostId: string) {
   const client = useQueryClient();
-  const extFetching = useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
+  const extListRpc = useRpc(listExtensions);
+  const [extRefreshing, setExtRefreshing] = useState(false);
+  const extFetching = extRefreshing || useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
   const trashFetching = useIsFetching({ queryKey: hostKey(hostId, "trash") }) > 0;
 
   const refreshExtensions = useCallback(() => {
-    void client.refetchQueries({ queryKey: hostKey(hostId, "extensions"), type: "active" });
-    void client.refetchQueries({ queryKey: hostKey(hostId, "extension-backups"), type: "active" });
-  }, [client, hostId]);
+    setExtRefreshing(true);
+    void (async () => {
+      try {
+        const active = client.getQueriesData<ExtensionListOutput>({
+          queryKey: hostKey(hostId, "extensions"),
+          type: "active",
+        });
+        if (active.length === 0) {
+          await client.refetchQueries({ queryKey: hostKey(hostId, "extensions"), type: "active" });
+        } else {
+          await Promise.all(
+            active.map(async ([queryKey]) => {
+              const rawProject = (queryKey as readonly unknown[])[3];
+              const projectPath = typeof rawProject === "string" && rawProject ? rawProject : null;
+              const fresh = await extListRpc({ projectPath, refresh: true });
+              client.setQueryData(queryKey, fresh);
+            }),
+          );
+        }
+        await client.refetchQueries({ queryKey: hostKey(hostId, "extension-backups"), type: "active" });
+      } catch {
+        await client.refetchQueries({ queryKey: hostKey(hostId, "extensions"), type: "active" });
+      } finally {
+        setExtRefreshing(false);
+      }
+    })();
+  }, [client, extListRpc, hostId]);
 
   const refreshTrash = useCallback(() => {
     void client.refetchQueries({ queryKey: hostKey(hostId, "trash"), type: "active" });

@@ -58,6 +58,7 @@ interface Catalog extends ScanResult {
   live: Map<string, Set<string>>;
   agents: Map<string, PaseoAgent>;
   indexed: IndexedSession[];
+  indexedByKey: Map<string, IndexedSession>;
   byProvider: ProviderCounts;
   rootInfos: RootInfo[];
   totalProjects: number;
@@ -241,6 +242,7 @@ export class SessionManager {
           if (epoch === this.epoch || this.disposed) {
             const scannedAt = this.now();
             const indexed: IndexedSession[] = [];
+            const indexedByKey = new Map<string, IndexedSession>();
             const byProvider = emptyProviderCounts();
             const countByRoot = new Map<string, number>();
             const allProjectKeys = new Set<string>();
@@ -251,6 +253,7 @@ export class SessionManager {
             for (const session of result.sessions.values()) {
               const entry = this.buildSummary(session, live, agents, result.bySessionId, scannedAt);
               indexed.push(entry);
+              indexedByKey.set(session.key, entry);
               if (session.isShell) {
                 shellCount += 1;
                 shellBytes += entry.summary.bytes;
@@ -277,6 +280,7 @@ export class SessionManager {
               live,
               agents,
               indexed,
+              indexedByKey,
               byProvider,
               rootInfos,
               totalProjects: allProjectKeys.size,
@@ -493,7 +497,7 @@ export class SessionManager {
     if (!session) throw new OperationError("not_found");
     const plan = await planSession(session, catalog);
     const currentNow = this.now();
-    const entry = catalog.indexed.find((item) => item.session.key === key) ?? this.buildSummary(session, catalog.live, catalog.agents, catalog.bySessionId, currentNow);
+    const entry = catalog.indexedByKey.get(key) ?? this.buildSummary(session, catalog.live, catalog.agents, catalog.bySessionId, currentNow);
     const summary = this.effectiveSummary(entry, currentNow);
 
     const related: DetailOutput["related"] = [];
@@ -591,6 +595,7 @@ export class SessionManager {
 
   private rebuildCatalogFromRemaining(catalog: Catalog, deletedKeys: ReadonlySet<string>): Catalog {
     const indexed: IndexedSession[] = [];
+    const indexedByKey = new Map<string, IndexedSession>();
     const byProvider = emptyProviderCounts();
     const countByRoot = new Map<string, number>();
     const allProjectKeys = new Set<string>();
@@ -605,6 +610,7 @@ export class SessionManager {
       const nextDup = (catalog.bySessionId.get(lookup)?.length ?? 0) > 1;
       const updated = entry.summary.duplicateId === nextDup ? entry : { ...entry, summary: { ...entry.summary, duplicateId: nextDup } };
       indexed.push(updated);
+      indexedByKey.set(entry.session.key, updated);
       if (entry.session.isShell) {
         shellCount += 1;
         shellBytes += updated.summary.bytes;
@@ -631,6 +637,7 @@ export class SessionManager {
       ...catalog,
       scannedAt: this.now(),
       indexed,
+      indexedByKey,
       byProvider,
       rootInfos,
       totalProjects: allProjectKeys.size,
@@ -644,7 +651,6 @@ export class SessionManager {
   async previewDelete(keys: string[]): Promise<PreviewOutput> {
     const uniqueKeys = [...new Set(keys)];
     const catalog = await this.catalogForKeys(uniqueKeys);
-    const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
     const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
     const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
     const planCtx = createPlanContext();
@@ -656,14 +662,14 @@ export class SessionManager {
       }
       const plan = await planSession(session, catalog, planCtx);
       if (plan.files.length === 0) {
-        return { key, provider: session.provider, title: byKey.get(key)?.summary.title ?? "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" };
+        return { key, provider: session.provider, title: catalog.indexedByKey.get(key)?.summary.title ?? "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" };
       }
       const newest = Math.max(0, ...plan.files.map((file) => file.newestMs));
       const blocked = (await this.blockedNow(session, liveByRoot, agents)) ?? (this.recentlyWritten(newest) ? "recent" : null);
       return {
         key,
         provider: session.provider,
-        title: byKey.get(key)?.summary.title ?? "",
+        title: catalog.indexedByKey.get(key)?.summary.title ?? "",
         fingerprint: plan.fingerprint,
         files: plan.files.map((file) => ({ path: file.rel, kind: file.kind, bytes: file.bytes })),
         bytes: plan.files.reduce((sum, file) => sum + file.bytes, 0),
@@ -689,7 +695,6 @@ export class SessionManager {
         uniqueItems.push({ key: item.key, fingerprint: item.fingerprint, index: uniqueItems.length });
       }
       const catalog = await this.catalogForKeys(uniqueItems.map((item) => item.key));
-      const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
       const targetSessions = uniqueItems.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
       const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
       const planCtx = createPlanContext();
@@ -723,7 +728,7 @@ export class SessionManager {
               const blocked = await this.blockedNow(session, liveByRoot, agents);
               if (blocked) throw new OperationError(blocked);
               if (this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) throw new OperationError("recent");
-              const summary = byKey.get(key)?.summary;
+              const summary = catalog.indexedByKey.get(key)?.summary;
               const trashId = await this.trash.moveIn(
                 {
                   key,

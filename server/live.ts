@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { ProviderId } from "../shared/schema";
+import { mapConcurrent } from "./safety";
 import { querySqliteReadOnly } from "./sqlite";
 
 /**
@@ -44,33 +45,32 @@ export async function liveSessionIds(rootPath: string, provider: ProviderId = "c
   if (provider === "claude") {
     let names: string[];
     try {
-      names = await readdir(join(rootPath, "sessions"));
+      names = (await readdir(join(rootPath, "sessions"))).filter((name) => /^\d+\.json$/.test(name));
     } catch {
       return result;
     }
-    for (const name of names) {
-      if (!/^\d+\.json$/.test(name)) continue;
+    const ids = await mapConcurrent(names, 16, async (name) => {
       const record = object(await readJson(join(rootPath, "sessions", name)));
       const sessionId = record.sessionId;
       const pid = typeof record.pid === "number" ? record.pid : Number(name.slice(0, -5));
-      if (typeof sessionId === "string" && sessionId && alive(pid)) result.add(sessionId);
-    }
+      return typeof sessionId === "string" && sessionId && alive(pid) ? sessionId : null;
+    });
+    for (const id of ids) if (id) result.add(id);
     return result;
   }
 
   if (provider === "antigravity") {
-    try {
-      for (const name of await readdir(join(rootPath, "conversations"))) {
-        const match = /^(.+)\.db-(?:wal|shm)$/.exec(name);
-        if (match) result.add(match[1]);
-      }
-    } catch {
-      // No conversations directory.
+    const [convNames, rows] = await Promise.all([
+      readdir(join(rootPath, "conversations")).catch(() => [] as string[]),
+      querySqliteReadOnly(
+        join(rootPath, "conversation_summaries.db"),
+        "SELECT conversation_id, status, not_fully_idle FROM conversation_summaries WHERE not_fully_idle = 1 OR status LIKE '%RUNNING%' OR status LIKE '%WAITING%'",
+      ),
+    ]);
+    for (const name of convNames) {
+      const match = /^(.+)\.db-(?:wal|shm)$/.exec(name);
+      if (match) result.add(match[1]);
     }
-    const rows = await querySqliteReadOnly(
-      join(rootPath, "conversation_summaries.db"),
-      "SELECT conversation_id, status, not_fully_idle FROM conversation_summaries WHERE not_fully_idle = 1 OR status LIKE '%RUNNING%' OR status LIKE '%WAITING%'",
-    );
     if (rows) {
       for (const row of rows) {
         if (typeof row.conversation_id === "string" && row.conversation_id) result.add(row.conversation_id);
@@ -103,6 +103,9 @@ export interface PaseoAgent {
   createdAt: string;
 }
 
+const MAX_AGENT_FILE_CACHE = 4096;
+const paseoAgentFileCache = new Map<string, { mtimeMs: number; size: number; parsed: { nativeId: string; agent: PaseoAgent } | null }>();
+
 /**
  * Paseo agent records keyed by provider session ID. Only an allowlist of fields is read; the
  * `persistence.metadata` object may contain credentials and is never retained.
@@ -116,33 +119,76 @@ export async function paseoAgents(paseoHomePath: string): Promise<Map<string, Pa
   } catch {
     return result;
   }
-  for (const directory of directories) {
-    let files: string[];
-    try {
-      files = await readdir(join(base, directory));
-    } catch {
-      continue;
-    }
-    for (const file of files) {
-      if (!file.endsWith(".json")) continue;
-      const a = object(await readJson(join(base, directory, file)));
-      const p = object(a.persistence);
-      const nativeId = typeof p.sessionId === "string" && p.sessionId ? p.sessionId : typeof p.nativeHandle === "string" ? p.nativeHandle : "";
-      const agentId = typeof a.id === "string" ? a.id : "";
-      if (!nativeId || !agentId) continue;
-      const agent: PaseoAgent = {
-        agentId,
-        provider: typeof a.provider === "string" ? a.provider : typeof p.provider === "string" ? p.provider : "",
-        title: typeof a.title === "string" ? a.title.slice(0, 200) : "",
-        archived: Boolean(a.archivedAt),
-        status: typeof a.lastStatus === "string" ? a.lastStatus : "unknown",
-        createdAt: typeof a.createdAt === "string" ? a.createdAt : "",
-      };
-      const previous = result.get(nativeId);
-      // Several records can resume one provider session; prefer the live, then the newest one.
-      if (!previous || (previous.archived && !agent.archived) || (previous.archived === agent.archived && agent.createdAt > previous.createdAt)) {
-        result.set(nativeId, agent);
+  const filePaths: string[] = [];
+  const dirLists = await Promise.all(
+    directories.map(async (directory) => {
+      try {
+        const files = await readdir(join(base, directory));
+        return files.filter((file) => file.endsWith(".json")).map((file) => join(base, directory, file));
+      } catch {
+        return [] as string[];
       }
+    }),
+  );
+  for (const list of dirLists) filePaths.push(...list);
+
+  const seenPaths = new Set(filePaths);
+  const prefix = base.endsWith(sep) ? base : `${base}${sep}`;
+  for (const cachedPath of paseoAgentFileCache.keys()) {
+    if (cachedPath.startsWith(prefix) && !seenPaths.has(cachedPath)) {
+      paseoAgentFileCache.delete(cachedPath);
+    }
+  }
+
+  const parsedEntries = await mapConcurrent(filePaths, 24, async (fullPath): Promise<{ nativeId: string; agent: PaseoAgent } | null> => {
+    let mtimeMs = 0;
+    let size = 0;
+    try {
+      const info = await lstat(fullPath);
+      if (!info.isFile()) return null;
+      mtimeMs = info.mtimeMs;
+      size = info.size;
+    } catch {
+      paseoAgentFileCache.delete(fullPath);
+      return null;
+    }
+    const cached = paseoAgentFileCache.get(fullPath);
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+      return cached.parsed;
+    }
+    const a = object(await readJson(fullPath));
+    const p = object(a.persistence);
+    const nativeId = typeof p.sessionId === "string" && p.sessionId ? p.sessionId : typeof p.nativeHandle === "string" ? p.nativeHandle : "";
+    const agentId = typeof a.id === "string" ? a.id : "";
+    const parsed: { nativeId: string; agent: PaseoAgent } | null =
+      nativeId && agentId
+        ? {
+            nativeId,
+            agent: {
+              agentId,
+              provider: typeof a.provider === "string" ? a.provider : typeof p.provider === "string" ? p.provider : "",
+              title: typeof a.title === "string" ? a.title.slice(0, 200) : "",
+              archived: Boolean(a.archivedAt),
+              status: typeof a.lastStatus === "string" ? a.lastStatus : "unknown",
+              createdAt: typeof a.createdAt === "string" ? a.createdAt : "",
+            },
+          }
+        : null;
+    if (paseoAgentFileCache.size >= MAX_AGENT_FILE_CACHE) {
+      const oldest = paseoAgentFileCache.keys().next().value;
+      if (oldest !== undefined) paseoAgentFileCache.delete(oldest);
+    }
+    paseoAgentFileCache.set(fullPath, { mtimeMs, size, parsed });
+    return parsed;
+  });
+
+  for (const entry of parsedEntries) {
+    if (!entry) continue;
+    const { nativeId, agent } = entry;
+    const previous = result.get(nativeId);
+    // Several records can resume one provider session; prefer the live, then the newest one.
+    if (!previous || (previous.archived && !agent.archived) || (previous.archived === agent.archived && agent.createdAt > previous.createdAt)) {
+      result.set(nativeId, agent);
     }
   }
   return result;

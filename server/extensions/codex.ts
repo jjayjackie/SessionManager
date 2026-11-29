@@ -3,9 +3,9 @@ import { join } from "node:path";
 import type { ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
 import { clip } from "../../shared/format";
 import type { ConfigPaths } from "../roots";
-import { assertSafeConfigFile, SAFE_SEGMENT } from "../safety";
+import { assertSafeConfigFile, mapConcurrent, SAFE_SEGMENT } from "../safety";
 import { parseToml, TomlSyntaxError, upsertCodexSkillConfig, upsertTomlTableBoolean, type TomlTable } from "../toml";
-import { atomicWriteFile, ExtensionOpError, fileRevision, readJsonObjectSafe, type ExtensionStore } from "./backup";
+import { atomicWriteFile, bufferRevision, ExtensionOpError, fileRevision, readJsonObjectSafe, type ExtensionStore } from "./backup";
 import type { AdapterScanResult, ManagedExtension } from "./claude";
 import { formatCommandSummary, parseSkillFrontmatter, redactEndpoint } from "./frontmatter";
 
@@ -50,16 +50,17 @@ interface ParsedTomlFile {
 }
 
 async function readTomlSafe(path: string): Promise<ParsedTomlFile> {
-  const rev = await fileRevision(path);
-  let raw: string;
+  let buf: Buffer;
   try {
-    raw = await readFile(path, "utf8");
+    buf = await readFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { ok: true, existed: false, raw: "", data: {}, rev };
+      return { ok: true, existed: false, raw: "", data: {}, rev: "missing" };
     }
-    return { ok: false, existed: true, raw: "", data: {}, rev };
+    return { ok: false, existed: true, raw: "", data: {}, rev: "unreadable" };
   }
+  const rev = bufferRevision(buf);
+  const raw = buf.toString("utf8");
   try {
     return { ok: true, existed: true, raw, data: parseToml(raw), rev };
   } catch (error) {
@@ -108,33 +109,41 @@ async function scanSkillsFolder(rootDir: string): Promise<SkillDiskEntry[]> {
   } catch {
     return [];
   }
-  const out: SkillDiskEntry[] = [];
-  for (const entry of dirs) {
-    if (!entry.isDirectory() || entry.name.startsWith(".") || !SAFE_SEGMENT.test(entry.name)) continue;
+  const candidates = dirs.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && SAFE_SEGMENT.test(entry.name));
+  if (candidates.length === 0) return [];
+  let rootReal: string | null = null;
+  try {
+    rootReal = await realpath(rootDir);
+  } catch {
+    rootReal = null;
+  }
+  const loaded = await mapConcurrent(candidates, 16, async (entry): Promise<SkillDiskEntry | null> => {
     const skillMd = join(rootDir, entry.name, "SKILL.md");
     try {
       const info = await lstat(skillMd);
-      if (!info.isFile()) continue;
+      if (!info.isFile()) return null;
       const content = await readFile(skillMd, "utf8");
       const fm = parseSkillFrontmatter(content);
-      let skillMdReal = skillMd;
-      try {
-        skillMdReal = await realpath(skillMd);
-      } catch {
-        // Keep logical path if realpath fails.
+      let skillMdReal = rootReal ? join(rootReal, entry.name, "SKILL.md") : skillMd;
+      if (!rootReal) {
+        try {
+          skillMdReal = await realpath(skillMd);
+        } catch {
+          // Keep logical path if realpath fails.
+        }
       }
-      out.push({
+      return {
         dirName: entry.name,
         name: fm.name || entry.name,
         description: fm.description,
         skillMd,
         skillMdReal,
-      });
+      };
     } catch {
-      // Not a skill directory.
+      return null;
     }
-  }
-  return out;
+  });
+  return loaded.filter((item): item is SkillDiskEntry => item !== null);
 }
 
 function normalizePath(p: string): string {
@@ -172,64 +181,65 @@ async function discoverCodexCachedPlugins(codexDir: string): Promise<DiscoveredC
   const cacheRoot = join(codexDir, "plugins", "cache");
   let marketplaces;
   try {
-    marketplaces = await readdir(cacheRoot, { withFileTypes: true });
+    marketplaces = (await readdir(cacheRoot, { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith("."));
   } catch {
     return [];
   }
-  const results: DiscoveredCodexPlugin[] = [];
-  for (const mp of marketplaces) {
-    if (!mp.isDirectory() || mp.name.startsWith(".")) continue;
+  const pluginCandidates: Array<{ mpName: string; plName: string; plDir: string }> = [];
+  await mapConcurrent(marketplaces, 8, async (mp) => {
     const mpDir = join(cacheRoot, mp.name);
-    let plugins;
     try {
-      plugins = await readdir(mpDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const pl of plugins) {
-      if (!pl.isDirectory() || pl.name.startsWith(".")) continue;
-      const plDir = join(mpDir, pl.name);
-      let versions;
-      try {
-        versions = (await readdir(plDir, { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith("."));
-      } catch {
-        continue;
-      }
-      // Pick newest version directory (lexicographical / semver-like descending).
-      versions.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
-      let chosenDir = "";
-      let manifestData: Record<string, unknown> = {};
-      for (const ver of versions) {
-        const candidate = join(plDir, ver.name);
-        const manifest = await readJsonObjectSafe(join(candidate, ".codex-plugin", "plugin.json"));
-        if (manifest.ok && manifest.existed) {
-          chosenDir = candidate;
-          manifestData = manifest.data;
-          break;
+      const plugins = await readdir(mpDir, { withFileTypes: true });
+      for (const pl of plugins) {
+        if (pl.isDirectory() && !pl.name.startsWith(".")) {
+          pluginCandidates.push({ mpName: mp.name, plName: pl.name, plDir: join(mpDir, pl.name) });
         }
       }
-      if (!chosenDir && versions[0]) chosenDir = join(plDir, versions[0].name);
-      if (!chosenDir) continue;
-
-      const iface = asTable(manifestData.interface);
-      const auth = manifestData.author;
-      const author = typeof auth === "string" ? auth : asString(asTable(auth).name) || asString(iface.developerName);
-      const skillsRel = asString(manifestData.skills) || "./skills";
-      const bundledSkills = await scanSkillsFolder(join(chosenDir, skillsRel));
-
-      results.push({
-        id: `${pl.name}@${mp.name}`,
-        marketplace: mp.name,
-        pluginDir: chosenDir,
-        displayName: asString(iface.displayName) || asString(manifestData.name) || pl.name,
-        description: clip(asString(iface.shortDescription) || asString(manifestData.description), 400),
-        version: asString(manifestData.version) || versions[0]?.name || "",
-        author,
-        bundledSkills,
-      });
+    } catch {
+      // Ignore unreadable marketplace cache folder.
     }
-  }
-  return results;
+  });
+
+  const loaded = await mapConcurrent(pluginCandidates, 12, async ({ mpName, plName, plDir }): Promise<DiscoveredCodexPlugin | null> => {
+    let versions;
+    try {
+      versions = (await readdir(plDir, { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith("."));
+    } catch {
+      return null;
+    }
+    versions.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
+    let chosenDir = "";
+    let manifestData: Record<string, unknown> = {};
+    for (const ver of versions) {
+      const candidate = join(plDir, ver.name);
+      const manifest = await readJsonObjectSafe(join(candidate, ".codex-plugin", "plugin.json"));
+      if (manifest.ok && manifest.existed) {
+        chosenDir = candidate;
+        manifestData = manifest.data;
+        break;
+      }
+    }
+    if (!chosenDir && versions[0]) chosenDir = join(plDir, versions[0].name);
+    if (!chosenDir) return null;
+
+    const iface = asTable(manifestData.interface);
+    const auth = manifestData.author;
+    const author = typeof auth === "string" ? auth : asString(asTable(auth).name) || asString(iface.developerName);
+    const skillsRel = asString(manifestData.skills) || "./skills";
+    const bundledSkills = await scanSkillsFolder(join(chosenDir, skillsRel));
+
+    return {
+      id: `${plName}@${mpName}`,
+      marketplace: mpName,
+      pluginDir: chosenDir,
+      displayName: asString(iface.displayName) || asString(manifestData.name) || plName,
+      description: clip(asString(iface.shortDescription) || asString(manifestData.description), 400),
+      version: asString(manifestData.version) || versions[0]?.name || "",
+      author,
+      bundledSkills,
+    };
+  });
+  return loaded.filter((item): item is DiscoveredCodexPlugin => item !== null);
 }
 
 /**

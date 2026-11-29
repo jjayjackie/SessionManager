@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { ExtensionItem, ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
 import { clip } from "../../shared/format";
 import type { ConfigPaths } from "../roots";
-import { assertSafeConfigFile, assertSafeSkillDir, SAFE_SEGMENT } from "../safety";
+import { assertSafeConfigFile, assertSafeSkillDir, mapConcurrent, SAFE_SEGMENT } from "../safety";
 import {
   atomicWriteFile,
   ExtensionOpError,
@@ -92,15 +92,13 @@ async function listSubdirSkills(skillsRoot: string): Promise<Array<{ dirName: st
   } catch {
     return [];
   }
-  const result: Array<{ dirName: string; dir: string; name: string; description: string; skillMd: string }> = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".") || !SAFE_SEGMENT.test(entry.name)) continue;
+  const candidates = entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith(".") && SAFE_SEGMENT.test(entry.name));
+  const loaded = await mapConcurrent(candidates, 16, async (entry) => {
     const dir = join(skillsRoot, entry.name);
     const parsed = await readSkillDir(dir);
-    if (!parsed) continue;
-    result.push({ dirName: entry.name, dir, ...parsed });
-  }
-  return result;
+    return parsed ? { dirName: entry.name, dir, ...parsed } : null;
+  });
+  return loaded.filter((item): item is { dirName: string; dir: string; name: string; description: string; skillMd: string } => item !== null);
 }
 
 function skillDenyMatches(rule: string, skillName: string, dirName: string): boolean {
@@ -151,9 +149,10 @@ export async function scanClaudeExtensions(
   if (projLocalRes && !projLocalRes.ok) warnings.push({ code: "corrupt_config", provider: "claude", path: projectLocalSettingsPath! });
   if (projMcpRes && !projMcpRes.ok) warnings.push({ code: "corrupt_config", provider: "claude", path: projectMcpJsonPath! });
 
-  const userSettingsRev = await fileRevision(userSettingsPath);
-  const claudeJsonRev = await fileRevision(claudeJsonPath);
-  const projLocalRev = projectLocalSettingsPath ? await fileRevision(projectLocalSettingsPath) : "missing";
+  const userSettingsRev = userSettingsRes.rev;
+  const claudeJsonRev = claudeJsonRes.rev;
+  const projSettingsRev = projSettingsRes?.rev ?? "missing";
+  const projLocalRev = projLocalRes?.rev ?? "missing";
 
   // ---------------------------------------------------------------------------
   // 1. Claude Code Plugins (installed marketplace plugins + @builtin plugins)
@@ -172,7 +171,9 @@ export async function scanClaudeExtensions(
     ...Object.keys(pluginUsageMap).filter((id) => id.endsWith("@builtin")),
   ]);
 
-  for (const pluginId of [...pluginIds].sort()) {
+  const sortedPluginIds = [...pluginIds].sort();
+  const pluginEntryGroups = await mapConcurrent(sortedPluginIds, 12, async (pluginId): Promise<ManagedExtension[]> => {
+    const group: ManagedExtension[] = [];
     const records = Array.isArray(installedPluginsMap[pluginId]) ? (installedPluginsMap[pluginId] as Record<string, unknown>[]) : [];
     const matchingProjectRec = projectPath
       ? records.find((rec) => {
@@ -196,7 +197,7 @@ export async function scanClaudeExtensions(
           ? "local"
           : "global";
 
-    // Read plugin manifest & bundled components if installed locally.
+    // Read plugin manifest & bundled components in parallel if installed locally.
     let displayName = shortName || pluginId;
     let description = "";
     let version = asString(activeRec?.version);
@@ -205,7 +206,12 @@ export async function scanClaudeExtensions(
     const bundledMcpEntries: Array<{ name: string; entry: Record<string, unknown>; path: string }> = [];
 
     if (installPath) {
-      const manifestRes = await readJsonObjectSafe(join(installPath, ".claude-plugin", "plugin.json"));
+      const pluginMcpPath = join(installPath, ".mcp.json");
+      const [manifestRes, skillsList, pluginMcpRes] = await Promise.all([
+        readJsonObjectSafe(join(installPath, ".claude-plugin", "plugin.json")),
+        listSubdirSkills(join(installPath, "skills")),
+        readJsonObjectSafe(pluginMcpPath),
+      ]);
       if (manifestRes.ok && manifestRes.existed) {
         displayName = asString(manifestRes.data.name) || displayName;
         description = clip(asString(manifestRes.data.description), 400);
@@ -213,11 +219,7 @@ export async function scanClaudeExtensions(
         const auth = manifestRes.data.author;
         author = typeof auth === "string" ? auth : asString(asRecord(auth).name);
       }
-      for (const sk of await listSubdirSkills(join(installPath, "skills"))) {
-        bundledSkillEntries.push(sk);
-      }
-      const pluginMcpPath = join(installPath, ".mcp.json");
-      const pluginMcpRes = await readJsonObjectSafe(pluginMcpPath);
+      for (const sk of skillsList) bundledSkillEntries.push(sk);
       if (pluginMcpRes.ok && pluginMcpRes.existed) {
         const servers = asRecord(pluginMcpRes.data.mcpServers ?? pluginMcpRes.data);
         for (const [mName, mVal] of Object.entries(servers)) {
@@ -244,7 +246,7 @@ export async function scanClaudeExtensions(
       targetSettingsPath === projectLocalSettingsPath
         ? projLocalRev
         : targetSettingsPath === projectSettingsPath
-          ? await fileRevision(projectSettingsPath!)
+          ? projSettingsRev
           : userSettingsRev;
 
     // Resolve effective enabled state (local > project > user; default true for installed/builtin unless false).
@@ -282,7 +284,7 @@ export async function scanClaudeExtensions(
       },
     };
 
-    entries.push({
+    group.push({
       item: pluginItem,
       toggle: async (nextEnabled, expectedRevision) => {
         const safePath = await assertSafeConfigFile(targetSettingsPath, allowedParents);
@@ -306,7 +308,7 @@ export async function scanClaudeExtensions(
 
     // Emit plugin-bundled Skills and MCP servers as linked read-only items.
     for (const sk of bundledSkillEntries) {
-      entries.push({
+      group.push({
         item: {
           id: `claude:skill:plugin:${pluginId}:${sk.dirName}`,
           provider: "claude",
@@ -333,7 +335,7 @@ export async function scanClaudeExtensions(
       });
     }
     for (const mcp of bundledMcpEntries) {
-      entries.push({
+      group.push({
         item: {
           id: `claude:mcp:plugin:${pluginId}:${mcp.name}`,
           provider: "claude",
@@ -359,14 +361,22 @@ export async function scanClaudeExtensions(
         },
       });
     }
-  }
+    return group;
+  });
+  for (const group of pluginEntryGroups) entries.push(...group);
 
   // ---------------------------------------------------------------------------
-  // 2. Claude Code MCP Servers
+  // 2. Claude Code MCP Servers & Standalone Skills (loaded concurrently)
   // ---------------------------------------------------------------------------
+  const globalSkillsRoot = join(paths.claudeDir, "skills");
+  const [stashedMcps, stashRev, activeGlobalSkills, stashedGlobalSkills, projSkills] = await Promise.all([
+    store.readStashedClaudeMcps(),
+    fileRevision(store.stashedMcpFile),
+    listSubdirSkills(globalSkillsRoot),
+    store.listStashedSkills("claude", "global"),
+    projectPath && projectLocalSettingsPath ? listSubdirSkills(join(projectPath, ".claude", "skills")) : Promise.resolve([]),
+  ]);
   const topMcps = asRecord(claudeJsonRes.data.mcpServers);
-  const stashedMcps = await store.readStashedClaudeMcps();
-  const stashRev = await fileRevision(store.stashedMcpFile);
   const allProjectsMap = asRecord(claudeJsonRes.data.projects);
   const projKey = projectPath ? resolve(projectPath) : null;
   const projState = projKey ? asRecord(allProjectsMap[projKey] ?? allProjectsMap[projectPath!]) : {};
@@ -611,10 +621,6 @@ export async function scanClaudeExtensions(
   // ---------------------------------------------------------------------------
   // 3. Claude Code Standalone Skills
   // ---------------------------------------------------------------------------
-  const globalSkillsRoot = join(paths.claudeDir, "skills");
-  const activeGlobalSkills = await listSubdirSkills(globalSkillsRoot);
-  const stashedGlobalSkills = await store.listStashedSkills("claude", "global");
-
   for (const sk of activeGlobalSkills) {
     const rev = hashStrings(["enabled", sk.dir]);
     entries.push({
@@ -648,8 +654,11 @@ export async function scanClaudeExtensions(
     });
   }
 
-  for (const stashed of stashedGlobalSkills) {
-    const parsed = await readSkillDir(stashed.dir);
+  const stashedParsed = await mapConcurrent(stashedGlobalSkills, 16, async (stashed) => ({
+    stashed,
+    parsed: await readSkillDir(stashed.dir),
+  }));
+  for (const { stashed, parsed } of stashedParsed) {
     const dirName = stashed.meta.name;
     const targetDir = join(globalSkillsRoot, dirName);
     const rev = hashStrings(["disabled", targetDir]);
@@ -685,8 +694,6 @@ export async function scanClaudeExtensions(
 
   // Project skills (.claude/skills/<name>) toggled via .claude/settings.local.json permissions.deny
   if (projectPath && projectLocalSettingsPath) {
-    const projSkillsRoot = join(projectPath, ".claude", "skills");
-    const projSkills = await listSubdirSkills(projSkillsRoot);
     const denyRules = [
       ...asStringArray(asRecord(projSettingsRes?.data.permissions).deny),
       ...asStringArray(asRecord(projLocalRes?.data.permissions).deny),

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { clip } from "../shared/format";
 import { emptyTranscript, MAX_SEARCH_TEXT, type ParsedTranscript, type PreviewMessage } from "./parser";
 import { SAFE_SEGMENT } from "./safety";
-import { querySqliteReadOnly, querySqliteReadOnlyResult } from "./sqlite";
+import { querySqliteReadOnly, querySqliteReadOnlyBatch } from "./sqlite";
 
 /**
  * Reads Antigravity conversation metadata from `conversation_summaries.db` (including
@@ -113,6 +113,19 @@ function isPureNavCommand(text: string): boolean {
   return NAV_COMMANDS.has(firstToken);
 }
 
+const MAX_CACHE_ENTRIES = 8;
+const historyCache = new Map<string, { mtimeMs: number; size: number; value: Map<string, AntigravityHistoryEntry> }>();
+const metadataJsonCache = new Map<string, { mtimeMs: number; size: number; conversations: Record<string, unknown> }>();
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
 /**
  * Streams `<rootReal>/history.jsonl` and aggregates per-conversation user inputs. This recovers
  * real conversations where the user sent a prompt (e.g. "hi") that failed before step 1 completed
@@ -121,11 +134,21 @@ function isPureNavCommand(text: string): boolean {
 export async function readAntigravityHistory(rootReal: string): Promise<Map<string, AntigravityHistoryEntry>> {
   const result = new Map<string, AntigravityHistoryEntry>();
   const path = join(rootReal, "history.jsonl");
+  let mtimeMs = 0;
+  let size = 0;
   try {
     const info = await lstat(path);
     if (!info.isFile()) return result;
+    mtimeMs = info.mtimeMs;
+    size = info.size;
   } catch {
+    historyCache.delete(path);
     return result;
+  }
+
+  const cached = historyCache.get(path);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.value;
   }
 
   const stream = createReadStream(path, { encoding: "utf8" });
@@ -177,16 +200,45 @@ export async function readAntigravityHistory(rootReal: string): Promise<Map<stri
     lines.close();
     stream.destroy();
   }
+  setBounded(historyCache, path, { mtimeMs, size, value: result });
   return result;
+}
+
+async function readMetadataJsonCached(rootReal: string): Promise<Record<string, unknown> | null> {
+  const path = join(rootReal, "cache", "conversation_metadata.json");
+  let mtimeMs = 0;
+  let size = 0;
+  try {
+    const info = await lstat(path);
+    if (!info.isFile()) return null;
+    mtimeMs = info.mtimeMs;
+    size = info.size;
+  } catch {
+    metadataJsonCache.delete(path);
+    return null;
+  }
+  const cached = metadataJsonCache.get(path);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.conversations;
+  }
+  try {
+    const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+    const conversations = object(object(raw).conversations);
+    setBounded(metadataJsonCache, path, { mtimeMs, size, conversations });
+    return conversations;
+  } catch {
+    return null;
+  }
 }
 
 async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataResult> {
   const result = new Map<string, AntigravityMeta>();
   const dbPath = join(rootReal, "conversation_summaries.db");
-  const { rows, failed } = await querySqliteReadOnlyResult(
-    dbPath,
+  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [
     "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle, project_id, agent_name FROM conversation_summaries",
-  );
+    "SELECT conversation_id, user_body FROM conversations_fts WHERE user_body IS NOT NULL AND user_body != ''",
+  ]);
+  const [rows, ftsRows] = results;
   if (rows) {
     for (const row of rows) {
       const id = str(row.conversation_id);
@@ -207,10 +259,6 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
   }
 
   // Pull FTS user prompt text when present so short sessions without transcript.jsonl keep real prompts.
-  const ftsRows = await querySqliteReadOnly(
-    dbPath,
-    "SELECT conversation_id, user_body FROM conversations_fts WHERE user_body IS NOT NULL AND user_body != ''",
-  );
   if (ftsRows) {
     for (const row of ftsRows) {
       const id = str(row.conversation_id);
@@ -240,14 +288,11 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
 }
 
 export async function readAntigravityMetadataDetailed(rootReal: string): Promise<AntigravityMetadataResult> {
-  const { map: result, summariesDbFailed } = await readSummariesDb(rootReal);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await readFile(join(rootReal, "cache", "conversation_metadata.json"), "utf8"));
-  } catch {
-    return { map: result, summariesDbFailed };
-  }
-  const conversations = object(object(raw).conversations);
+  const [{ map: result, summariesDbFailed }, conversations] = await Promise.all([
+    readSummariesDb(rootReal),
+    readMetadataJsonCached(rootReal),
+  ]);
+  if (!conversations) return { map: result, summariesDbFailed };
   for (const [id, entry] of Object.entries(conversations)) {
     const summary = object(object(entry).summary);
     const uris = Array.isArray(summary.WorkspaceURIs) ? summary.WorkspaceURIs.filter((u): u is string => typeof u === "string") : [];

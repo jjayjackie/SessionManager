@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { ExtensionListInputSchema } from "../shared/extensions-schema";
+import { compareExtensionItems, ExtensionListInputSchema } from "../shared/extensions-schema";
 import { ExtensionManager } from "./extensions/service";
 import type { ConfigPaths } from "./roots";
 
@@ -401,6 +401,113 @@ describe("ExtensionManager (Claude Code, Codex, Antigravity)", () => {
       const conflict = await mgr.toggle({ id: item2.id, enabled: false, revision: "stale-rev", projectPath: null });
       assert.equal(conflict.ok, false);
       assert.equal(conflict.reason, "conflict");
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  it("scopes stats to selected provider, sorts by unified actionability tiers, links parent plugins, and validates stat cache", async () => {
+    const sb = await makeSandbox();
+    try {
+      // Seed Claude: 1 plugin with 1 bundled skill + 1 global skill + 1 global MCP = 4 items
+      const claudePluginDir = join(sb.paths.claudeDir, "plugins", "cache", "demo", "pack-a", "1.0.0");
+      await writeDeep(join(claudePluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "Pack A", version: "1.0.0" }));
+      await writeDeep(join(claudePluginDir, "skills", "aaa-bundled", "SKILL.md"), "---\nname: aaa-bundled\ndescription: Bundled skill\n---\n");
+      await writeDeep(
+        join(sb.paths.claudeDir, "plugins", "installed_plugins.json"),
+        JSON.stringify({ version: 2, plugins: { "pack-a@demo": [{ scope: "user", installPath: claudePluginDir, version: "1.0.0" }] } }),
+      );
+      await writeDeep(join(sb.paths.claudeDir, "settings.json"), JSON.stringify({ enabledPlugins: { "pack-a@demo": true } }));
+      await writeDeep(sb.paths.claudeJson, JSON.stringify({ mcpServers: { cMcp: { command: "mcp-a" } } }));
+      await writeDeep(join(sb.paths.claudeDir, "skills", "z-global-enabled", "SKILL.md"), "---\nname: z-global-enabled\n---\n");
+
+      // Seed Codex: 1 enabled plugin with 2 bundled skills + 1 enabled global skill + 1 disabled global skill + 1 enabled builtin skill + 1 disabled builtin skill
+      const codexPluginDir = join(sb.paths.codexDir, "plugins", "cache", "curated", "templates", "0.1.0");
+      await writeDeep(
+        join(codexPluginDir, ".codex-plugin", "plugin.json"),
+        JSON.stringify({ name: "templates", interface: { displayName: "Default templates" } }),
+      );
+      await writeDeep(join(codexPluginDir, "skills", "artifact-a", "SKILL.md"), "---\nname: artifact-a\n---\n");
+      await writeDeep(join(codexPluginDir, "skills", "artifact-b", "SKILL.md"), "---\nname: artifact-b\n---\n");
+      await writeDeep(join(sb.paths.codexDir, "skills", "user-on", "SKILL.md"), "---\nname: user-on\n---\n");
+      await writeDeep(join(sb.paths.codexDir, "skills", "user-off", "SKILL.md"), "---\nname: user-off\n---\n");
+      await writeDeep(join(sb.paths.codexDir, "skills", ".system", "sys-on", "SKILL.md"), "---\nname: sys-on\n---\n");
+      await writeDeep(join(sb.paths.codexDir, "skills", ".system", "sys-off", "SKILL.md"), "---\nname: sys-off\n---\n");
+      await writeDeep(
+        join(sb.paths.codexDir, "config.toml"),
+        [
+          "[[skills.config]]",
+          'name = "user-off"',
+          "enabled = false",
+          "",
+          "[[skills.config]]",
+          'name = "sys-off"',
+          "enabled = false",
+          "",
+        ].join("\n"),
+      );
+
+      // Seed Antigravity: 1 enabled global skill + 1 builtin readonly skill + 1 plugin with 1 bundled skill
+      await writeDeep(join(sb.paths.antigravityConfigDir, "skills", "agy-user", "SKILL.md"), "---\nname: agy-user\n---\n");
+      await writeDeep(join(sb.paths.antigravityCliDir, "builtin", "skills", "agy-builtin", "SKILL.md"), "---\nname: agy-builtin\n---\n");
+      const agyPluginDir = join(sb.paths.antigravityConfigDir, "plugins", "agy-pack");
+      await writeDeep(join(agyPluginDir, "plugin.json"), JSON.stringify({ name: "agy-pack", displayName: "AGY Pack" }));
+      await writeDeep(join(agyPluginDir, "skills", "agy-bundled", "SKILL.md"), "---\nname: agy-bundled\n---\n");
+
+      const mgr = new ExtensionManager({ paths: sb.paths });
+
+      // 1. Agent-scoped stats: global byProvider stays intact while total/byKind/enabled reflect selected agent.
+      const allList = await mgr.list(ExtensionListInputSchema.parse({}));
+      assert.deepEqual(allList.stats.byProvider, { claude: 4, codex: 7, antigravity: 4 });
+      assert.equal(allList.stats.total, 15);
+
+      const claudeList = await mgr.list(ExtensionListInputSchema.parse({ provider: "claude" }));
+      assert.deepEqual(claudeList.stats.byProvider, { claude: 4, codex: 7, antigravity: 4 });
+      assert.equal(claudeList.stats.total, 4);
+      assert.deepEqual(claudeList.stats.byKind, { skill: 2, mcp: 1, plugin: 1 });
+
+      const codexSkills = await mgr.list(ExtensionListInputSchema.parse({ provider: "codex", kind: "skill" }));
+      assert.equal(codexSkills.stats.total, 7);
+      assert.deepEqual(codexSkills.stats.byKind, { skill: 6, mcp: 0, plugin: 1 });
+
+      // 2. Unified tiered sorting for Codex skills:
+      // Enabled global -> Enabled builtin -> Disabled global -> Disabled builtin -> Plugin-bundled (readonly)
+      assert.deepEqual(
+        codexSkills.items.map((item) => item.name),
+        ["user-on", "sys-on", "user-off", "sys-off", "artifact-a", "artifact-b"],
+      );
+
+      // Verify Antigravity skills order: Enabled global -> Enabled builtin (read-only) -> Plugin-bundled
+      const agySkills = await mgr.list(ExtensionListInputSchema.parse({ provider: "antigravity", kind: "skill" }));
+      assert.deepEqual(
+        agySkills.items.map((item) => item.displayName),
+        ["agy-user", "agy-builtin", "agy-bundled"],
+      );
+
+      // Verify shared comparator matches server ordering verbatim.
+      const reSorted = [...allList.items].sort(compareExtensionItems);
+      assert.deepEqual(
+        reSorted.map((i) => i.id),
+        allList.items.map((i) => i.id),
+      );
+
+      // 3. Every plugin-bundled skill/MCP has managedByPluginId matching an actual plugin item ID.
+      const allIds = new Set(allList.items.map((item) => item.id));
+      const bundledItems = allList.items.filter((item) => item.scope === "plugin");
+      assert.equal(bundledItems.length, 4);
+      for (const bundled of bundledItems) {
+        assert.ok(bundled.meta.managedByPluginId, `expected managedByPluginId on ${bundled.id}`);
+        assert.ok(allIds.has(bundled.meta.managedByPluginId!), `parent plugin ${bundled.meta.managedByPluginId} missing`);
+      }
+
+      // 4. Single-provider toggle updates cache cleanly without dropping other providers.
+      const codexPlugin = allList.items.find((item) => item.provider === "codex" && item.kind === "plugin")!;
+      const toggled = await mgr.toggle({ id: codexPlugin.id, enabled: false, revision: codexPlugin.revision, projectPath: null });
+      assert.equal(toggled.ok, true);
+      const afterToggle = await mgr.list(ExtensionListInputSchema.parse({}));
+      assert.deepEqual(afterToggle.stats.byProvider, { claude: 4, codex: 7, antigravity: 4 });
+      assert.equal(afterToggle.items.find((i) => i.id === codexPlugin.id)?.enabled, false);
+      assert.equal(afterToggle.items.find((i) => i.name === "artifact-a")?.enabled, false);
     } finally {
       await sb.cleanup();
     }

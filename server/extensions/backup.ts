@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } f
 import { dirname, join, resolve } from "node:path";
 import { BACKUP_ID, type ConfigBackupEntry, type ExtensionKind, type ExtensionReasonCode } from "../../shared/extensions-schema";
 import type { ProviderId } from "../../shared/schema";
-import { assertSafeConfigFile, SAFE_SEGMENT, UnsafePathError } from "../safety";
+import { assertSafeConfigFile, mapConcurrent, SAFE_SEGMENT, UnsafePathError } from "../safety";
 
 /**
  * Manages per-host configuration backups, atomic file writes, per-path serialization locks,
@@ -40,6 +40,7 @@ export interface JsonReadResult {
   existed: boolean;
   empty: boolean;
   raw: string;
+  rev: string;
   error?: string;
 }
 
@@ -52,35 +53,40 @@ export interface StashedSkillMeta {
   disabledAt: string;
 }
 
+export function bufferRevision(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex").slice(0, 24);
+}
+
 export async function readJsonObjectSafe(filePath: string): Promise<JsonReadResult> {
-  let raw: string;
+  let buf: Buffer;
   try {
-    raw = await readFile(filePath, "utf8");
+    buf = await readFile(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { ok: true, data: {}, existed: false, empty: true, raw: "" };
+      return { ok: true, data: {}, existed: false, empty: true, raw: "", rev: "missing" };
     }
-    return { ok: false, data: {}, existed: true, empty: false, raw: "", error: String(error) };
+    return { ok: false, data: {}, existed: true, empty: false, raw: "", rev: "unreadable", error: String(error) };
   }
+  const rev = bufferRevision(buf);
+  const raw = buf.toString("utf8");
   if (!raw.trim()) {
     // Gracefully treat 0-byte or whitespace-only config files (such as empty mcp_config.json) as {}.
-    return { ok: true, data: {}, existed: true, empty: true, raw };
+    return { ok: true, data: {}, existed: true, empty: true, raw, rev };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, data: {}, existed: true, empty: false, raw, error: "JSON root is not an object" };
+      return { ok: false, data: {}, existed: true, empty: false, raw, rev, error: "JSON root is not an object" };
     }
-    return { ok: true, data: parsed as Record<string, unknown>, existed: true, empty: false, raw };
+    return { ok: true, data: parsed as Record<string, unknown>, existed: true, empty: false, raw, rev };
   } catch (error) {
-    return { ok: false, data: {}, existed: true, empty: false, raw, error: String(error) };
+    return { ok: false, data: {}, existed: true, empty: false, raw, rev, error: String(error) };
   }
 }
 
 export async function fileRevision(filePath: string): Promise<string> {
   try {
-    const buf = await readFile(filePath);
-    return createHash("sha256").update(buf).digest("hex").slice(0, 24);
+    return bufferRevision(await readFile(filePath));
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
     return "unreadable";
@@ -206,12 +212,11 @@ export class ExtensionStore {
     } catch {
       return [];
     }
-    const result: ConfigBackupEntry[] = [];
-    for (const id of dirs) {
+    const loaded = await mapConcurrent(dirs, 16, async (id): Promise<ConfigBackupEntry | null> => {
       try {
         const raw = JSON.parse(await readFile(join(this.backupsDir, id, "manifest.json"), "utf8")) as StoredBackupManifest;
-        if (!raw || typeof raw.targetPath !== "string") continue;
-        result.push({
+        if (!raw || typeof raw.targetPath !== "string") return null;
+        return {
           backupId: raw.backupId || id,
           createdAt: raw.createdAt,
           provider: raw.provider,
@@ -220,12 +225,12 @@ export class ExtensionStore {
           action: raw.action,
           targetPath: raw.targetPath,
           bytes: raw.bytes,
-        });
+        };
       } catch {
-        // Ignore corrupt backup manifests.
+        return null;
       }
-    }
-    return result;
+    });
+    return loaded.filter((entry): entry is ConfigBackupEntry => entry !== null);
   }
 
   async rollbackBackup(backupId: string, allowedParents: readonly string[]): Promise<string> {
@@ -288,24 +293,25 @@ export class ExtensionStore {
     const root = join(this.disabledSkillsDir, provider, bucket);
     let entries: string[];
     try {
-      entries = await readdir(root);
+      entries = (await readdir(root)).filter((name) => SAFE_SEGMENT.test(name));
     } catch {
       return [];
     }
-    const result: Array<{ dir: string; meta: StashedSkillMeta }> = [];
-    for (const name of entries) {
-      if (!SAFE_SEGMENT.test(name)) continue;
+    const loaded = await mapConcurrent(entries, 16, async (name): Promise<{ dir: string; meta: StashedSkillMeta } | null> => {
       const container = join(root, name);
       try {
-        const raw = JSON.parse(await readFile(join(container, "meta.json"), "utf8")) as StashedSkillMeta;
-        const skillDir = join(container, "skill");
-        const info = await stat(skillDir);
-        if (info.isDirectory() && raw.name) result.push({ dir: skillDir, meta: raw });
+        const [rawText, info] = await Promise.all([
+          readFile(join(container, "meta.json"), "utf8"),
+          stat(join(container, "skill")),
+        ]);
+        const raw = JSON.parse(rawText) as StashedSkillMeta;
+        if (info.isDirectory() && raw.name) return { dir: join(container, "skill"), meta: raw };
+        return null;
       } catch {
-        // Skip incomplete stash entries.
+        return null;
       }
-    }
-    return result;
+    });
+    return loaded.filter((item): item is { dir: string; meta: StashedSkillMeta } => item !== null);
   }
 
   async stashSkill(provider: ProviderId, bucket: string, name: string, sourceDir: string, skillsRoot: string): Promise<void> {
