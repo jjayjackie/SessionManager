@@ -14,6 +14,7 @@ import {
   DetailOutputSchema,
   ListInputSchema,
   ListOutputSchema,
+  MatchingKeysOutputSchema,
   OperationOutputSchema,
   PreviewInputSchema,
   PreviewOutputSchema,
@@ -27,6 +28,8 @@ import {
  * so every scan, read, delete, restore, and extension toggle runs on that host.
  */
 export const listSessions = defineRpc({ name: "sm.sessions.list", input: ListInputSchema, output: ListOutputSchema });
+
+export const listSessionKeys = defineRpc({ name: "sm.sessions.keys", input: ListInputSchema, output: MatchingKeysOutputSchema });
 
 export const sessionDetail = defineRpc({
   name: "sm.sessions.detail",

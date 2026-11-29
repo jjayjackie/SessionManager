@@ -126,7 +126,7 @@ export type HealthFilter = z.infer<typeof HealthFilterSchema>;
 export type OriginFilter = z.infer<typeof OriginFilterSchema>;
 
 export const PAGE_SIZES = [25, 50, 100] as const;
-export const MAX_BATCH = 500;
+export const MAX_BATCH = 2000;
 
 export const ListInputSchema = z.object({
   provider: ProviderFilterSchema.default("all"),
@@ -158,6 +158,13 @@ export const ListOutputSchema = z.object({
   warnings: z.array(WarningSchema),
 });
 export type ListOutput = z.infer<typeof ListOutputSchema>;
+
+export const MatchingKeysOutputSchema = z.object({
+  keys: z.array(z.string()),
+  total: z.number(),
+  truncated: z.boolean(),
+});
+export type MatchingKeysOutput = z.infer<typeof MatchingKeysOutputSchema>;
 
 export const FileKindSchema = z.enum([
   "transcript",

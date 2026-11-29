@@ -69,6 +69,7 @@
   },
   "list": {
     "selectPage": "全选本页",
+    "selectAllMatching": "选中全部 {{count}} 项",
     "showing": "当前显示 {{shown}} / 共 {{total}}",
     "selected_other": "已选 {{count}} 项",
     "clear": "取消",
@@ -144,6 +145,9 @@
   "trash": {
     "entries": "条目",
     "storage": "可回收占用",
+    "searchPlaceholder": "搜索回收站标题、路径或 ID",
+    "emptyFiltered": "没有符合当前筛选条件的回收站条目。",
+    "copyPath": "复制路径",
     "empty": "回收站为空。",
     "location": "主机回收站：{{path}}",
     "restore": "恢复",
@@ -236,6 +240,7 @@
     "toggleFailed": "更新扩展状态失败。",
     "loadError": "无法加载扩展列表：{{message}}",
     "backupsButton": "配置快照 ({{count}})",
+    "snapshotsCount": "快照",
     "backupsTitle": "配置变更快照",
     "backupsLocation": "快照目录：{{path}}",
     "backupsEmpty": "暂无配置变更快照。",

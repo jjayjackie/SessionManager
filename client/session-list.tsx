@@ -1,8 +1,8 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useMemo } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { memo, useEffect, useMemo, useRef } from "react";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { formatBytes } from "../shared/format";
 import type { SessionSummary } from "../shared/schema";
 import { formatAge } from "./format";
@@ -144,6 +144,8 @@ interface ListProps {
   emptyHost: boolean;
   onToggle(key: string): void;
   onTogglePage(): void;
+  onSelectAllMatching(): void;
+  selectingAll?: boolean;
   onClearSelection(): void;
   onDeleteSelected(): void;
   onOpen(key: string): void;
@@ -154,16 +156,35 @@ export const SessionList = memo(function SessionList(props: ListProps) {
   const { theme, compact, items, total, page, pageSize, selected, activeKey, showProject } = props;
   const { t } = useTranslation(messages);
   const c = theme.colors;
+  const scrollRef = useRef<NativeScrollView | null>(null);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const onPage = items.filter((item) => selected.has(item.key)).length;
   const allOnPage = items.length > 0 && onPage === items.length;
+  const canSelectAllMatching = total > items.length && selected.size < total;
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [page]);
+
+  const pager =
+    pages > 1 ? (
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Button theme={theme} compact iconOnly icon="ChevronLeft" label={t("list.previous")} disabled={page <= 0} onPress={() => props.onPage(page - 1)} />
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          {t("list.page", { page: page + 1, pages })}
+        </Text>
+        <Button theme={theme} compact iconOnly icon="ChevronRight" label={t("list.next")} disabled={page >= pages - 1} onPress={() => props.onPage(page + 1)} />
+      </View>
+    ) : null;
+
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
+      {/* Sticky Top Action & Inline Pagination Bar (never scrolls away) */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 10,
+          gap: 8,
           paddingHorizontal: compact ? 10 : 14,
           paddingVertical: 7,
           borderBottomWidth: 1,
@@ -173,43 +194,81 @@ export const SessionList = memo(function SessionList(props: ListProps) {
         }}
       >
         <Checkbox theme={theme} checked={allOnPage} mixed={onPage > 0 && !allOnPage} label={t("list.selectPage")} onToggle={props.onTogglePage} disabled={!items.length} />
-        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", flex: 1, fontVariant: ["tabular-nums"] }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
           {selected.size ? t("list.selected", { count: selected.size }) : t("list.showing", { shown: items.length, total })}
         </Text>
+        {canSelectAllMatching ? (
+          <Button
+            theme={theme}
+            compact
+            variant="secondary"
+            label={t("list.selectAllMatching", { count: total })}
+            busy={props.selectingAll}
+            onPress={props.onSelectAllMatching}
+          />
+        ) : null}
+        <View style={{ flex: 1 }} />
         {selected.size ? (
           <>
             <Button theme={theme} compact label={t("list.clear")} variant="ghost" onPress={props.onClearSelection} />
             <Button theme={theme} compact label={t("list.deleteSelected")} icon="Trash2" variant="danger" onPress={props.onDeleteSelected} />
           </>
         ) : null}
+        {pager}
       </View>
-      {items.length ? (
-        items.map((session) => (
-          <SessionRow
-            key={session.key}
-            theme={theme}
-            session={session}
-            selected={selected.has(session.key)}
-            active={session.key === activeKey}
-            compact={compact}
-            showProject={showProject}
-            onToggle={props.onToggle}
-            onOpen={props.onOpen}
-          />
-        ))
-      ) : (
-        <View style={{ alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
-          <Icon name="Inbox" size={26} color={c.foregroundMuted} />
-          <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>{props.emptyHost ? t("list.emptyHost") : t("list.empty")}</Text>
-        </View>
-      )}
-      {pages > 1 ? (
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 12, padding: 12, borderTopWidth: 1, borderTopColor: c.border }}>
-          <Button theme={theme} compact iconOnly icon="ChevronLeft" label={t("list.previous")} disabled={page <= 0} onPress={() => props.onPage(page - 1)} />
-          <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-            {t("list.page", { page: page + 1, pages })}
-          </Text>
-          <Button theme={theme} compact iconOnly icon="ChevronRight" label={t("list.next")} disabled={page >= pages - 1} onPress={() => props.onPage(page + 1)} />
+
+      {/* Scrollable Rows Only */}
+      <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+        {items.length ? (
+          items.map((session) => (
+            <SessionRow
+              key={session.key}
+              theme={theme}
+              session={session}
+              selected={selected.has(session.key)}
+              active={session.key === activeKey}
+              compact={compact}
+              showProject={showProject}
+              onToggle={props.onToggle}
+              onOpen={props.onOpen}
+            />
+          ))
+        ) : (
+          <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
+            <Icon name="Inbox" size={26} color={c.foregroundMuted} />
+            <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>{props.emptyHost ? t("list.emptyHost") : t("list.empty")}</Text>
+          </View>
+        )}
+      </ScrollView>
+
+      {/* Sticky Bottom Pagination & Quick Action Footer */}
+      {pages > 1 || selected.size > 0 ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            paddingHorizontal: compact ? 10 : 14,
+            paddingVertical: 7,
+            borderTopWidth: 1,
+            borderTopColor: c.border,
+            backgroundColor: c.surface1,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              {selected.size ? t("list.selected", { count: selected.size }) : t("list.showing", { shown: items.length, total })}
+            </Text>
+            {selected.size ? (
+              <>
+                <Button theme={theme} compact label={t("list.clear")} variant="ghost" onPress={props.onClearSelection} />
+                <Button theme={theme} compact label={t("list.deleteSelected")} icon="Trash2" variant="danger" onPress={props.onDeleteSelected} />
+              </>
+            ) : null}
+          </View>
+          {pager}
         </View>
       ) : null}
     </View>

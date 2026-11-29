@@ -4,6 +4,7 @@ import {
   type DetailOutput,
   type ListOutput,
   type ListQuery,
+  type MatchingKeysOutput,
   type OperationOutput,
   type OperationResult,
   type PreviewItem,
@@ -322,41 +323,7 @@ export class SessionManager {
     return entry.summary;
   }
 
-  async list(query: ListQuery): Promise<ListOutput> {
-    if (query.refresh || !this.catalog || this.now() - this.catalog.scannedAt > STALE_MS) void this.ensureScan().catch(() => undefined);
-    if (this.scanPromise && !this.catalog) {
-      await Promise.race([this.scanPromise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, FIRST_WAIT_MS).unref?.())]);
-    }
-    const catalog = this.catalog;
-    const scanning = this.scanPromise ? { ...this.progress } : null;
-    const trash = await this.trashSummary(query.refresh);
-    if (!catalog) {
-      return {
-        roots: [],
-        projects: [],
-        items: [],
-        total: 0,
-        page: 0,
-        pageSize: query.pageSize,
-        scannedAt: null,
-        scanning,
-        stats: {
-          sessions: 0,
-          projects: 0,
-          bytes: 0,
-          active: 0,
-          damaged: 0,
-          trashEntries: trash.count,
-          trashBytes: trash.bytes,
-          byProvider: emptyProviderCounts(),
-          shells: 0,
-          shellBytes: 0,
-        },
-        warnings: this.scanFailed ? [{ code: "scan_failed", path: "" }] : [],
-      };
-    }
-
-    const currentNow = this.now();
+  private selectMatching(catalog: Catalog, query: ListQuery, currentNow: number) {
     const terms = searchTerms(query.search);
     const includeShells = Boolean(query.includeShells);
     const inProvider: { entry: IndexedSession; summary: SessionSummary }[] = [];
@@ -409,6 +376,47 @@ export class SessionManager {
       const y = sortValue(b.summary, query.sort);
       return (x < y ? -1 : x > y ? 1 : a.summary.key.localeCompare(b.summary.key)) * direction;
     });
+
+    return { terms, includeShells, inProvider, visibleByProvider, visibleSessions, visibleBytes, activeCount, matchingByProject, inProject };
+  }
+
+  async list(query: ListQuery): Promise<ListOutput> {
+    if (query.refresh || !this.catalog || this.now() - this.catalog.scannedAt > STALE_MS) void this.ensureScan().catch(() => undefined);
+    if (this.scanPromise && !this.catalog) {
+      await Promise.race([this.scanPromise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, FIRST_WAIT_MS).unref?.())]);
+    }
+    const catalog = this.catalog;
+    const scanning = this.scanPromise ? { ...this.progress } : null;
+    const trash = await this.trashSummary(query.refresh);
+    if (!catalog) {
+      return {
+        roots: [],
+        projects: [],
+        items: [],
+        total: 0,
+        page: 0,
+        pageSize: query.pageSize,
+        scannedAt: null,
+        scanning,
+        stats: {
+          sessions: 0,
+          projects: 0,
+          bytes: 0,
+          active: 0,
+          damaged: 0,
+          trashEntries: trash.count,
+          trashBytes: trash.bytes,
+          byProvider: emptyProviderCounts(),
+          shells: 0,
+          shellBytes: 0,
+        },
+        warnings: this.scanFailed ? [{ code: "scan_failed", path: "" }] : [],
+      };
+    }
+
+    const currentNow = this.now();
+    const { terms, includeShells, inProvider, visibleByProvider, visibleSessions, visibleBytes, activeCount, matchingByProject, inProject } =
+      this.selectMatching(catalog, query, currentNow);
 
     const pages = Math.max(1, Math.ceil(inProject.length / query.pageSize));
     const page = Math.min(query.page, pages - 1);
@@ -464,6 +472,18 @@ export class SessionManager {
       scannedAt: new Date(catalog.scannedAt).toISOString(),
       scanning,
       warnings: this.scanFailed ? [{ code: "scan_failed", path: "" }, ...catalog.warnings] : catalog.warnings,
+    };
+  }
+
+  /** Returns all session keys matching the current filters (capped at 10,000) for one-click bulk selection. */
+  async listMatchingKeys(query: ListQuery): Promise<MatchingKeysOutput> {
+    const catalog = query.refresh || !this.catalog ? await this.fresh() : this.catalog;
+    const { inProject } = this.selectMatching(catalog, query, this.now());
+    const limit = 10_000;
+    return {
+      keys: inProject.slice(0, limit).map(({ summary }) => summary.key),
+      total: inProject.length,
+      truncated: inProject.length > limit,
     };
   }
 
@@ -528,10 +548,29 @@ export class SessionManager {
     };
   }
 
-  /** Re-reads liveness for one session right before it is touched. */
-  private async blockedNow(session: CatalogSession): Promise<ReasonCode | null> {
-    if ((await liveSessionIds(session.root.real, session.provider, this.alive)).has(session.sessionId)) return "running";
-    if (paseoAgentRunning((await paseoAgents(this.home)).get(session.sessionId))) return "paseo_running";
+  /** Reads live session sets once per unique root and Paseo agents once per batch (avoids O(N) rescans). */
+  private async loadLiveBatch(sessions: CatalogSession[]): Promise<{ liveByRoot: Map<string, Set<string>>; agents: Map<string, PaseoAgent> }> {
+    const uniqueRoots = new Map<string, AgentRoot>();
+    for (const session of sessions) {
+      if (!uniqueRoots.has(session.root.id)) uniqueRoots.set(session.root.id, session.root);
+    }
+    const [liveEntries, agents] = await Promise.all([
+      Promise.all([...uniqueRoots.values()].map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
+      paseoAgents(this.home),
+    ]);
+    return { liveByRoot: new Map(liveEntries), agents };
+  }
+
+  /** Checks liveness for one session using batch-cached root/agent sets plus per-session Codex lock freshness. */
+  private async blockedNow(
+    session: CatalogSession,
+    liveByRoot?: Map<string, Set<string>>,
+    agents?: Map<string, PaseoAgent>,
+  ): Promise<ReasonCode | null> {
+    const live = liveByRoot?.get(session.root.id) ?? (await liveSessionIds(session.root.real, session.provider, this.alive));
+    if (live.has(session.sessionId)) return "running";
+    const agentMap = agents ?? (await paseoAgents(this.home));
+    if (paseoAgentRunning(agentMap.get(session.sessionId))) return "paseo_running";
     if (session.provider === "codex") {
       const lockMs = await codexLockMtime(session.root.real, session.sessionId);
       if (lockMs > 0 && this.recentlyWritten(lockMs)) return "recent";
@@ -547,7 +586,11 @@ export class SessionManager {
     const catalog = await this.fresh();
     const items: PreviewItem[] = [];
     const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
-    for (const key of [...new Set(keys)]) {
+    const uniqueKeys = [...new Set(keys)];
+    const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
+    const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+
+    for (const key of uniqueKeys) {
       const session = catalog.sessions.get(key);
       if (!session) {
         items.push({ key, provider: "claude", title: "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" });
@@ -555,7 +598,7 @@ export class SessionManager {
       }
       const plan = await planSession(session, catalog);
       const newest = Math.max(0, ...plan.files.map((file) => file.newestMs));
-      const blocked = (await this.blockedNow(session)) ?? (this.recentlyWritten(newest) ? "recent" : null);
+      const blocked = (await this.blockedNow(session, liveByRoot, agents)) ?? (this.recentlyWritten(newest) ? "recent" : null);
       items.push({
         key,
         provider: session.provider,
@@ -582,6 +625,9 @@ export class SessionManager {
       // A fresh catalog: another client may have deleted some of these already.
       const catalog = await this.fresh();
       const byKey = new Map(catalog.indexed.map((item) => [item.session.key, item]));
+      const targetSessions = items.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
+      const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+
       for (const { key, fingerprint } of items) {
         if (seen.has(key)) continue;
         seen.add(key);
@@ -593,7 +639,7 @@ export class SessionManager {
         try {
           const plan = await planSession(session, catalog);
           if (plan.fingerprint !== fingerprint) throw new OperationError("changed");
-          const blocked = await this.blockedNow(session);
+          const blocked = await this.blockedNow(session, liveByRoot, agents);
           if (blocked) throw new OperationError(blocked);
           if (this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) throw new OperationError("recent");
           const summary = byKey.get(key)?.summary;

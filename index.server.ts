@@ -3,6 +3,7 @@ import {
   deleteSessions,
   listExtensionBackups,
   listExtensions,
+  listSessionKeys,
   listSessions,
   listTrash,
   previewDelete,
@@ -24,6 +25,7 @@ export default function contribute(server: PluginServerContext) {
   const extensions = new ExtensionManager({ projectPaths: () => manager.knownProjectPaths() });
 
   server.handle(listSessions, (input) => manager.list(input));
+  server.handle(listSessionKeys, (input) => manager.listMatchingKeys(input));
   server.handle(sessionDetail, ({ key }) => manager.detail(key));
   server.handle(previewDelete, ({ keys }) => manager.previewDelete(keys));
   server.handle(deleteSessions, ({ items }) => manager.deleteSessions(items));
