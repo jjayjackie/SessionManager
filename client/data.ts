@@ -190,7 +190,8 @@ export function useTabFetchState(hostId: string) {
   const client = useQueryClient();
   const extListRpc = useRpc(listExtensions);
   const [extRefreshing, setExtRefreshing] = useState(false);
-  const extFetching = extRefreshing || useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
+  const extQueryFetching = useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
+  const extFetching = extRefreshing || extQueryFetching;
   const trashFetching = useIsFetching({ queryKey: hostKey(hostId, "trash") }) > 0;
 
   const refreshExtensions = useCallback(() => {
