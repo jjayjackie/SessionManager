@@ -106,6 +106,50 @@ export interface RootOptions {
   paseoHome?: string;
 }
 
+export interface ConfigPaths {
+  home: string;
+  paseoHome: string;
+  claudeDir: string;
+  claudeJson: string;
+  codexDir: string;
+  antigravityConfigDir: string;
+  antigravityCliDir: string;
+  antigravityLegacySkillsDir: string;
+}
+
+/**
+ * Resolves the active configuration directories for Claude Code, Codex, and Antigravity.
+ * Never returns Paseo's own plugin directory (`~/.paseo/plugins`).
+ */
+export function resolveConfigPaths(options: RootOptions = {}): ConfigPaths {
+  const env = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const paseoDir = options.paseoHome ?? paseoHome(env);
+
+  const claudeEnv = env.CLAUDE_CONFIG_DIR?.trim();
+  const claudeDir = claudeEnv ? expandHome(claudeEnv, home) : join(home, ".claude");
+  const claudeJson = claudeEnv ? join(claudeDir, ".claude.json") : join(home, ".claude.json");
+
+  const codexEnv = env.CODEX_HOME?.trim();
+  const codexDir = codexEnv ? expandHome(codexEnv, home) : join(home, ".codex");
+
+  const agyEnv = env.ANTIGRAVITY_CLI_DIR?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim();
+  const antigravityCliDir = agyEnv ? expandHome(agyEnv, home) : join(home, ".gemini", "antigravity-cli");
+  const antigravityConfigDir = join(home, ".gemini", "config");
+  const antigravityLegacySkillsDir = join(home, ".gemini", "skills");
+
+  return {
+    home,
+    paseoHome: paseoDir,
+    claudeDir,
+    claudeJson,
+    codexDir,
+    antigravityConfigDir,
+    antigravityCliDir,
+    antigravityLegacySkillsDir,
+  };
+}
+
 /** Every Claude Code, Codex, and Antigravity data directory on this host, deduplicated per provider. */
 export async function discoverRoots(options: RootOptions = {}): Promise<AgentRoot[]> {
   const env = options.env ?? process.env;

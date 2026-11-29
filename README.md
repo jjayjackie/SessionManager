@@ -4,7 +4,7 @@
 
 # SessionManager
 
-**Browse, search, delete, and restore native Claude Code, Codex, and Antigravity sessions from [Paseo](https://paseo.sh).**
+**Manage native Claude Code, Codex, and Antigravity sessions, Skills, MCP servers, and agent plugins from [Paseo](https://paseo.sh).**
 
 English · [简体中文](./README.zh-CN.md)
 
@@ -24,9 +24,10 @@ English · [简体中文](./README.zh-CN.md)
 
 ## Features
 
-- 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including sessions started outside Paseo.
+- 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including sessions started outside Paseo and aborted zero-step Antigravity turns recovered from `history.jsonl`.
+- 🎛️ **Skills, MCP & Agent Plugin Manager**: toggle native **Skills**, **MCP servers**, and **agent Plugins** across Claude Code, Codex, and Antigravity (Paseo's own plugins remain Paseo-managed and are never touched), with automatic `0600` pre-write snapshots, one-click rollback, comment-preserving TOML editing, and strict server-side secret redaction.
 - 🗂️ **Unified project grouping**: merges sessions from all three agents that share the same working directory, with per-provider indicators and instant provider tabs (`All` · `Claude Code` · `Codex` · `Antigravity`).
-- 🔎 **Fast search & filtering**: full-text search across titles, prompts, replies, paths, branches, and session IDs; filter by status, health, and origin; sort and paginate.
+- 🔎 **Fast search & filtering**: full-text search across titles, prompts, replies, paths, branches, and session IDs; filter by status, health, origin, and optional unstarted Antigravity shells; sort and paginate.
 - 🏭 **Clean industrial UI**: built strictly with Paseo theme tokens (`surface0`/`1`/`2`, `border`, `accent`, status tones) in light and dark modes, with a telemetry bar, structured 2×2 metric cards, monospace spec sheet, and responsive desktop/mobile layouts.
 - 📋 **One-tap resume**: copies the exact native CLI resume command (`claude --resume`, `codex resume`, or `agy --conversation`) with safe shell quoting and custom config directory env vars when needed.
 - 🗑️ **Safe recoverable delete**: two-step preview with SHA-256 file fingerprint verification, per-host trash with byte-identical restore, permanent purge, and automatic resume-index synchronization.
@@ -35,11 +36,11 @@ English · [简体中文](./README.zh-CN.md)
 
 ## Supported agents
 
-| Agent | Discovered directories | Resume command | Moved to trash | Never touched |
-| --- | --- | --- | --- | --- |
-| **Claude Code** | `$CLAUDE_CONFIG_DIR`, `~/.claude`, Paseo provider profiles | `claude --resume <id>` | `projects/<dir>/<id>.jsonl`, `<id>/`, legacy `agent-*.jsonl`, per-ID `todos/`, `file-history/`, `session-env/`, `debug/`, `tasks/`¹ | `settings.json`, credentials, `history.jsonl`, `CLAUDE.md`, `skills/`, `plugins/`, MCP config, `memory/`, source code |
-| **Codex** | `$CODEX_HOME`, `~/.codex`, Paseo provider profiles | `codex resume <id>` | `sessions/.../rollout-...-<id>.jsonl`, `archived_sessions/rollout-...`, per-ID `tui-thread-reference-capabilities/`, `shell_snapshots/`¹ | `auth.json`, `config.toml`, `history.jsonl`, `skills/`, `plugins/`, `state_5.sqlite`, `models_cache.json`, source code |
-| **Antigravity** | `$ANTIGRAVITY_DATA_DIR`, `$ANTIGRAVITY_CLI_DIR`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, Paseo provider profiles | `agy --conversation <id>` | `conversations/<id>.db`, `brain/<id>/`, `annotations/<id>.pbtxt`, `presence/<id>.lock` | `settings.json`, `builtin/`, `bin/`, `history.jsonl`, `conversation_summaries.db`, auth cache, source code |
+| Agent | Discovered directories | Resume command | Moved to trash (Sessions) | Managed configs (Extensions) | Never touched |
+| --- | --- | --- | --- | --- | --- |
+| **Claude Code** | `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude.json`, Paseo provider profiles | `claude --resume <id>` | `projects/<dir>/<id>.jsonl`, `<id>/`, legacy `agent-*.jsonl`, per-ID `todos/`, `file-history/`, `session-env/`, `debug/`, `tasks/`¹ | `settings.json` / `.claude/settings*.json` (`enabledPlugins`, `disabledMcpjsonServers`, `permissions.deny`), `~/.claude.json` (`projects[cwd].disabledMcpServers`, reversible `0600` top-level MCP stash), reversible global skill stash | Credentials (`.credentials.json`), `history.jsonl`, `CLAUDE.md`, `memory/`, source code, Paseo plugins |
+| **Codex** | `$CODEX_HOME`, `~/.codex`, Paseo provider profiles | `codex resume <id>` | `sessions/.../rollout-...-<id>.jsonl`, `archived_sessions/rollout-...`, per-ID `tui-thread-reference-capabilities/`, `shell_snapshots/`¹ | Comment-preserving `config.toml` (`[[skills.config]]`, `[mcp_servers.<name>].enabled`, `[plugins."<id>"].enabled`) | `auth.json`, `history.jsonl`, `state_*.sqlite`, `models_cache.json`, source code, Paseo plugins |
+| **Antigravity** | `$ANTIGRAVITY_DATA_DIR`, `$ANTIGRAVITY_CLI_DIR`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, `~/.gemini/config`, Paseo provider profiles | `agy --conversation <id>` | `conversations/<id>.db` (+ `-wal`/`-shm`), `brain/<id>/`, `annotations/<id>.pbtxt`, `presence/<id>.lock` | `~/.gemini/config/config.json` (`plugins.<dir>.enabled`), `mcp_config.json` (`disabled`), `skills.json` (`exclude`), reversible global skill stash | `settings.json`, `builtin/skills/`, `bin/`, `history.jsonl`, `conversation_summaries.db`, auth cache, source code, Paseo plugins |
 
 ¹ Retained automatically while another session record in the same root still references the same session ID.
 
@@ -59,9 +60,9 @@ Then open **SessionManager** in the sidebar, or press <kbd>⌘K</kbd> / <kbd>Ctr
 
 ```bash
 curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.2.2/session-manager-0.2.2.tar.gz
+curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.3.0/session-manager-0.3.0.tar.gz
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.2.2.tar.gz -C ~/paseo-plugins
+mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.3.0.tar.gz -C ~/paseo-plugins
 paseo plugin install ~/paseo-plugins/session-manager
 paseo plugin ls   # should report "running"
 ```

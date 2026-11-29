@@ -35,6 +35,16 @@ export default function contribute(client: PluginClientContext) {
         openScreen({ screenId: SCREEN });
       },
     }),
+    client.addCommandCenterItem({
+      id: "open-extensions-manager",
+      title: messages.message("app.openExtensions"),
+      icon: "Blocks",
+      context: "global",
+      keywords: ["skill", "skills", "mcp", "plugin", "plugins", "extensions", "claude", "codex", "antigravity", "agy", "扩展", "技能", "插件"],
+      onSelect({ openScreen }) {
+        openScreen({ screenId: SCREEN, params: { tab: "extensions" } });
+      },
+    }),
   ];
   return async () => {
     for (const remove of removers) await remove();

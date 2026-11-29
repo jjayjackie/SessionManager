@@ -1,5 +1,5 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProviderId } from "../shared/schema";
 
 /**
@@ -95,6 +95,87 @@ export function resolveRelative(root: string, rel: string): string {
 
 export function toRelative(root: string, absolute: string): string {
   return relative(root, absolute).split(sep).join("/");
+}
+
+const FORBIDDEN_CONFIG_NAMES = new Set([
+  "auth.json",
+  ".credentials.json",
+  "credentials.json",
+  "acp-auth-state.json",
+]);
+
+/**
+ * Asserts a configuration file path stays inside one of `allowedParents`, never targets a
+ * credential file, and is not a symbolic link. Allows creating a missing file inside an
+ * allowed parent whose existing ancestors stay contained.
+ */
+export async function assertSafeConfigFile(targetPath: string, allowedParents: readonly string[]): Promise<string> {
+  const resolved = resolve(targetPath);
+  const name = basename(resolved);
+  if (!name || name === "." || name === ".." || resolved.includes("\0")) {
+    throw new UnsafePathError(`Invalid configuration path: ${targetPath}`);
+  }
+  if (FORBIDDEN_CONFIG_NAMES.has(name.toLowerCase())) {
+    throw new UnsafePathError(`Credential file refused: ${targetPath}`);
+  }
+
+  const resolvedParents: string[] = [];
+  for (const parent of allowedParents) {
+    if (!parent) continue;
+    try {
+      resolvedParents.push(await realpath(parent));
+    } catch {
+      resolvedParents.push(resolve(parent));
+    }
+  }
+
+  let parentReal: string | null = null;
+  let cursor = dirname(resolved);
+  for (;;) {
+    try {
+      parentReal = await realpath(cursor);
+      break;
+    } catch {
+      const next = dirname(cursor);
+      if (next === cursor) break;
+      cursor = next;
+    }
+  }
+  if (!parentReal) throw new UnsafePathError(`Unresolvable parent directory: ${targetPath}`);
+  const tail = relative(cursor, resolved);
+  const physicalTarget = tail ? join(parentReal, tail) : parentReal;
+
+  const contained = resolvedParents.some((base) => within(base, physicalTarget) && within(base, parentReal as string));
+  if (!contained) {
+    throw new UnsafePathError(`Configuration file outside allowlist: ${targetPath}`);
+  }
+
+  try {
+    const info = await lstat(resolved);
+    if (info.isSymbolicLink()) throw new UnsafePathError(`Symbolic link refused: ${targetPath}`);
+    if (!info.isFile()) throw new UnsafePathError(`Not a regular file: ${targetPath}`);
+  } catch (error) {
+    if (error instanceof UnsafePathError) throw error;
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw new UnsafePathError(`Cannot inspect configuration file: ${targetPath}`);
+    }
+  }
+  return resolved;
+}
+
+/** Asserts a standalone skill folder sits directly inside `allowedSkillsRoot` and is a plain directory. */
+export async function assertSafeSkillDir(dirPath: string, allowedSkillsRoot: string): Promise<string> {
+  const resolved = resolve(dirPath);
+  const name = basename(resolved);
+  if (!SAFE_SEGMENT.test(name)) throw new UnsafePathError(`Unsafe skill folder name: ${name}`);
+  const rootReal = await realpath(allowedSkillsRoot);
+  const parentReal = await realpath(dirname(resolved));
+  if (parentReal !== rootReal) throw new UnsafePathError(`Skill folder escapes skills directory: ${dirPath}`);
+  const info = await lstat(resolved);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new UnsafePathError(`Skill target is not a plain directory: ${dirPath}`);
+  }
+  return resolved;
 }
 
 /** Total size of a file or directory tree, never following symbolic links. */

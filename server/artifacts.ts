@@ -138,6 +138,10 @@ export async function planSession(session: CatalogSession, scan: ScanResult): Pr
   if (SAFE_SEGMENT.test(session.sessionId)) {
     const db = await entry(root, join(root, "conversations", `${session.sessionId}.db`), "conversation-db");
     if (db) files.push(db);
+    const dbWal = await entry(root, join(root, "conversations", `${session.sessionId}.db-wal`), "conversation-db");
+    if (dbWal) files.push(dbWal);
+    const dbShm = await entry(root, join(root, "conversations", `${session.sessionId}.db-shm`), "conversation-db");
+    if (dbShm) files.push(dbShm);
     const brain = await entry(root, join(root, "brain", session.sessionId), "brain-dir");
     if (brain) files.push(brain);
     const annotation = await entry(root, join(root, "annotations", `${session.sessionId}.pbtxt`), "annotation");

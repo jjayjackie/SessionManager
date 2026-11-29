@@ -1,6 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
+  ExtensionListInputSchema,
+  ExtensionListOutputSchema,
+  ListBackupsOutputSchema,
+  RollbackBackupInputSchema,
+  RollbackBackupOutputSchema,
+  ToggleExtensionInputSchema,
+  ToggleExtensionOutputSchema,
+} from "./extensions-schema";
+import {
   DeleteInputSchema,
   DetailOutputSchema,
   ListInputSchema,
@@ -15,7 +24,7 @@ import {
 
 /**
  * Plugin RPCs. Paseo routes each call to the daemon of the host selected in the screen header,
- * so every scan, read, delete, and restore runs on that host. Plugin RPC has no cross-host form.
+ * so every scan, read, delete, restore, and extension toggle runs on that host.
  */
 export const listSessions = defineRpc({ name: "sm.sessions.list", input: ListInputSchema, output: ListOutputSchema });
 
@@ -34,3 +43,27 @@ export const listTrash = defineRpc({ name: "sm.trash.list", input: z.object({}),
 export const restoreTrash = defineRpc({ name: "sm.trash.restore", input: RestoreInputSchema, output: OperationOutputSchema });
 
 export const purgeTrash = defineRpc({ name: "sm.trash.purge", input: PurgeInputSchema, output: OperationOutputSchema });
+
+export const listExtensions = defineRpc({
+  name: "sm.extensions.list",
+  input: ExtensionListInputSchema,
+  output: ExtensionListOutputSchema,
+});
+
+export const toggleExtension = defineRpc({
+  name: "sm.extensions.toggle",
+  input: ToggleExtensionInputSchema,
+  output: ToggleExtensionOutputSchema,
+});
+
+export const listExtensionBackups = defineRpc({
+  name: "sm.extensions.backups",
+  input: z.object({}),
+  output: ListBackupsOutputSchema,
+});
+
+export const rollbackExtensionBackup = defineRpc({
+  name: "sm.extensions.rollback",
+  input: RollbackBackupInputSchema,
+  output: RollbackBackupOutputSchema,
+});

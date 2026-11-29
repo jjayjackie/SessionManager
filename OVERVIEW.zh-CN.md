@@ -1,12 +1,19 @@
-统一管理每台 Paseo 主机上保存的 Claude Code、Codex 与 Antigravity 原生历史会话，包括在 Paseo 之外通过终端启动的会话。支持跨引擎按工作目录统一分组，在全部、Claude Code、Codex 和 Antigravity 视图之间切换，全文搜索标题、提问、回复、路径与会话 ID，检视元数据与磁盘文件清单，一键复制各引擎的原生恢复命令，并将不需要的会话安全移入主机回收站以供恢复或永久删除。
+统一管理每台 Paseo 主机上的 Claude Code、Codex 与 Antigravity 原生历史会话，以及三大 Agent 各自的 Skills、MCP 服务与插件开关。支持跨引擎按工作目录分组、全文检索、检视元数据与磁盘文件、一键复制原生恢复命令，并将不需要的会话安全移入主机回收站以供恢复或永久删除。
 
-插件会自动扫描目标主机上已配置的各引擎数据目录：
-- Claude Code：`CLAUDE_CONFIG_DIR`、`~/.claude` 以及 Paseo Provider 配置目录。
+插件会自动扫描目标主机上已配置的各引擎目录：
+- Claude Code：`CLAUDE_CONFIG_DIR`、`~/.claude`、`~/.claude.json` 以及 Paseo Provider 配置目录。
 - Codex：`CODEX_HOME`、`~/.codex` 以及 Paseo Provider 配置目录。
-- Antigravity：`ANTIGRAVITY_DATA_DIR`、`ANTIGRAVITY_CLI_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity` 以及 Paseo Provider 配置目录。
+- Antigravity：`ANTIGRAVITY_DATA_DIR`、`ANTIGRAVITY_CLI_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity`、`~/.gemini/config` 以及 Paseo Provider 配置目录。
 
-每台主机独立扫描并维护各自的回收站（位于 `$PASEO_HOME/plugin-data/session-manager/trash/`），可通过 Paseo 主机选择器切换主机。所有数据仅保留在对应主机与已连接的 Paseo 客户端之间。
+每台主机独立维护各自的回收站、配置快照与停用暂存区（位于 `$PASEO_HOME/plugin-data/session-manager/`），可通过 Paseo 主机选择器切换主机。所有数据仅保留在对应主机与已连接的 Paseo 客户端之间。
 
-删除操作仅移动白名单内的会话专属文件：Claude 会话记录、子目录、旧版子 Agent 与按 ID 存放的文件；Codex Rollout 记录、能力标记与 Shell 快照；Antigravity 对话数据库、Brain 目录、批注与锁文件。设置、登录凭据、提问历史、Skills、插件、MCP 配置、共享数据库、项目记忆和项目源码绝不会被改动。正被活跃 Claude Code 进程、打开中的 Antigravity WAL 数据库或运行中的 Paseo Agent 使用，或最近 90 秒内有写入的会话无法删除。
+删除会话仅移动白名单内的会话专属文件：Claude 会话记录、子目录、旧版子 Agent 与按 ID 存放的文件；Codex Rollout 记录、能力标记与 Shell 快照；Antigravity 对话数据库（含伴生 WAL 文件）、Brain 目录、批注与锁文件。正被活跃 Claude Code 进程、打开中的 Antigravity WAL 数据库或运行中的 Paseo Agent 使用，或最近 90 秒内有写入的会话无法删除。记录在 `history.jsonl` 中的异常中断 Antigravity 会话会自动召回显示，未启动的预分配空壳支持按需展开清理。
 
-需要 Paseo 0.13.0 或更高版本。界面支持英文和简体中文，跟随客户端语言设置。安装与开发说明请参阅仓库 README。
+扩展开关仅管理 Claude Code、Codex 与 Antigravity 各自原生的 Skills、MCP 服务与 Agent 插件（绝不读取或修改 Paseo 自身插件）：
+- Claude Code：在 `settings.json` / `.claude/settings*.json` 切换 `enabledPlugins`；在 `.claude/settings.local.json` 通过 `disabledMcpjsonServers` 开关项目 `.mcp.json`、通过 `permissions.deny` 禁用项目 Skill；在 `~/.claude.json` 按项目读写 `disabledMcpServers`，全局顶层 MCP 与全局独立 Skill 采用受保护的可逆暂存区。
+- Codex：保注释、保排版局部更新 `config.toml` 中的 `[[skills.config]]`、`[mcp_servers.<name>].enabled` 与 `[plugins."<id>"].enabled`。
+- Antigravity：读写 `~/.gemini/config/config.json` 的 `plugins.<dir>.enabled`、`mcp_config.json` 的 `disabled`、`skills.json` 的 `exclude`，并对全局独立 Skill 提供可逆暂存开关。
+
+每次修改配置文件前均会执行路径白名单与符号链接校验、拒绝写入损坏的 JSON/TOML、加文件串行锁，并自动保存 `0600` 权限快照支持一键回滚。所有敏感字段（环境变量值、HTTP 请求头值、OAuth 信息与 URL 查询令牌）均在服务端脱敏剥离，绝不下发客户端。登录凭据（`auth.json`、`.credentials.json`、系统钥匙串）、共享数据库、项目记忆和项目源码绝不会被改动。
+
+需要 Paseo 0.13.0 或更高版本。界面支持英文和简体中文，跟随客户端语言设置。配置与开发说明请参阅仓库 README。

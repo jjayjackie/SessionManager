@@ -1,8 +1,8 @@
 {
   "name": "session-manager",
   "private": true,
-  "version": "0.2.2",
-  "description": "Paseo plugin that browses, searches, deletes, and restores native Claude Code, Codex, and Antigravity session history on each host.",
+  "version": "0.3.0",
+  "description": "Paseo plugin that manages native Claude Code, Codex, and Antigravity sessions plus Skills, MCP servers, and agent plugins on each host.",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json",
     "lint": "eslint .",

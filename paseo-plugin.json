@@ -1,7 +1,7 @@
 {
   "id": "session-manager",
   "name": "SessionManager",
-  "description": "Browse, search, delete, and restore native Claude Code, Codex, and Antigravity sessions on each Paseo host.",
+  "description": "Manage native Claude Code, Codex, and Antigravity sessions, Skills, MCP servers, and agent plugins on each Paseo host.",
   "icon": "assets/icon.png",
   "media": [
     "assets/screenshots/sessions-en-light.png",
@@ -11,7 +11,7 @@
   "translations": {
     "zh-CN": {
       "name": "SessionManager",
-      "description": "在每台 Paseo 主机上浏览、搜索、删除和恢复 Claude Code、Codex 与 Antigravity 原生历史会话。"
+      "description": "在每台 Paseo 主机上统一管理 Claude Code、Codex 与 Antigravity 的原生会话、Skills、MCP 服务与各引擎插件开关。"
     }
   },
   "requirements": { "paseo": ">=0.13.0" }
