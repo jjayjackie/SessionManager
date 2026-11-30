@@ -59,6 +59,7 @@ export interface AntigravityMeta {
   agentName: string;
   internal: boolean;
   running: boolean;
+  inSummariesDb?: boolean;
   nativeStatus?: { updatedAt: string | null; state: "running" | "idle" | "unknown" };
   ftsUserBody: string;
 }
@@ -263,6 +264,7 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
         agentName: str(row.agent_name),
         internal: false,
         running,
+        inSummariesDb: true,
         nativeStatus: {
           updatedAt: parseTimestamp(row.last_modified_time),
           state: running ? "running" : /(?:^|_)IDLE$/i.test(status) ? "idle" : "unknown",
@@ -292,6 +294,7 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
           agentName: "",
           internal: false,
           running: false,
+          inSummariesDb: true,
           ftsUserBody: clip(body, MAX_PROMPT),
         });
       }
@@ -322,6 +325,7 @@ export async function readAntigravityMetadataDetailed(rootReal: string): Promise
       agentName: str(summary.AgentName) || existing?.agentName || "",
       internal: Boolean(summary.Internal),
       running: existing?.running ?? false,
+      inSummariesDb: existing?.inSummariesDb ?? false,
       nativeStatus: existing?.nativeStatus,
       ftsUserBody: existing?.ftsUserBody ?? "",
     });

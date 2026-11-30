@@ -1,5 +1,35 @@
-import { lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "utf8");
+
+async function inspectSqliteFile(dbPath: string): Promise<{ valid: boolean; walHeader: boolean } | null> {
+  let size = 0;
+  try {
+    const info = await lstat(dbPath);
+    if (!info.isFile()) return null;
+    size = info.size;
+  } catch {
+    return null;
+  }
+  if (size < 100) return { valid: false, walHeader: false };
+  try {
+    const handle = await open(dbPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const header = Buffer.alloc(20);
+      const { bytesRead } = await handle.read(header, 0, 20, 0);
+      if (bytesRead < 20 || !header.subarray(0, 16).equals(SQLITE_MAGIC)) {
+        return { valid: false, walHeader: false };
+      }
+      return { valid: true, walHeader: header[18] === 2 || header[19] === 2 };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return { valid: false, walHeader: false };
+  }
+}
 
 /**
  * Optional read-only SQLite query helper backed by Node's built-in `node:sqlite` (Node 22.5+).
@@ -79,21 +109,32 @@ function tryQueryBatch(
 
 export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly string[]): Promise<SqliteBatchResult> {
   if (sqls.length === 0) return { results: [], failed: false };
-  try {
-    const info = await lstat(dbPath);
-    if (!info.isFile()) return { results: sqls.map(() => null), failed: false };
-  } catch {
-    return { results: sqls.map(() => null), failed: false };
-  }
+  const inspected = await inspectSqliteFile(dbPath);
+  if (!inspected) return { results: sqls.map(() => null), failed: false };
+  if (!inspected.valid) return { results: sqls.map(() => null), failed: true };
   const DatabaseSync = await getDatabaseSync();
   if (!DatabaseSync) return { results: sqls.map(() => null), failed: false };
 
+  const [hasWal, hasShm] = await Promise.all([
+    lstat(`${dbPath}-wal`).then(
+      (s) => s.isFile(),
+      () => false,
+    ),
+    lstat(`${dbPath}-shm`).then(
+      (s) => s.isFile(),
+      () => false,
+    ),
+  ]);
   const immutableUri = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
-  const attempts: Array<{ target: string; options: { readOnly?: boolean; timeout?: number } }> = [
-    { target: dbPath, options: { readOnly: true, timeout: 1000 } },
-    { target: dbPath, options: { readOnly: true } },
-    { target: immutableUri, options: { readOnly: true } },
-  ];
+  // Never let a read-only open create `-wal` or `-shm` companion files on disk.
+  const attempts: Array<{ target: string; options: { readOnly?: boolean; timeout?: number } }> =
+    !hasShm && (inspected.walHeader || hasWal)
+      ? [{ target: immutableUri, options: { readOnly: true } }]
+      : [
+          { target: dbPath, options: { readOnly: true, timeout: 1000 } },
+          { target: dbPath, options: { readOnly: true } },
+          { target: immutableUri, options: { readOnly: true } },
+        ];
 
   for (const attempt of attempts) {
     try {

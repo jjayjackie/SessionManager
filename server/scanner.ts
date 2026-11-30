@@ -385,7 +385,8 @@ export class Scanner {
       for (const entry of presenceEntries) {
         if (entry.isFile()) presenceFiles.add(entry.name);
       }
-      const allIds = [...new Set([...dbFiles.keys(), ...brainDirs.keys(), ...metadata.keys()])].filter((id) => SAFE_SEGMENT.test(id));
+      const summaryIds = [...metadata.entries()].filter(([, m]) => m.inSummariesDb).map(([id]) => id);
+      const allIds = [...new Set([...dbFiles.keys(), ...brainDirs.keys(), ...summaryIds])].filter((id) => SAFE_SEGMENT.test(id));
       await mapLimit(allIds, 24, async (sessionId) => {
         const meta = metadata.get(sessionId);
         if (meta?.internal) return;
@@ -407,7 +408,7 @@ export class Scanner {
             history ||
             (meta && (meta.numSteps > 0 || meta.title || meta.preview || meta.ftsUserBody)),
         );
-        if (!dbFile && !brainDir && !hasActivity) return;
+        if (!dbFile && !brainDir && !(meta?.inSummariesDb && hasActivity)) return;
         if (!hasActivity && dbFile && dbFile.size > 400_000 && (!meta || summariesDbFailed)) {
           if ((await probeAntigravityDbSteps(dbFile.path)) > 0) hasActivity = true;
         }
