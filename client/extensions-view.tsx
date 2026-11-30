@@ -30,6 +30,7 @@ import {
   TelemetryDivider,
   TelemetryItem,
   TelemetryStrip,
+  activeAccentColor,
   providerBrandColor,
   type SelectOption,
 } from "./ui";
@@ -139,6 +140,7 @@ export function ExtensionsView({
   const wide = mode === "wide";
   const compact = mode === "compact";
   const px = compact ? 12 : 16;
+  const accentColor = activeAccentColor(theme, provider);
 
   // Global per-provider counts for Row 1 ProviderBar ("All" always equals sum across all agents).
   const { byProvider, allTotal } = useMemo(() => {
@@ -406,6 +408,7 @@ export function ExtensionsView({
           <SearchBox
             theme={theme}
             compact={compact}
+            accentColor={accentColor}
             placeholder={t("ext.searchPlaceholder")}
             clearLabel={t("toolbar.clearSearch")}
             resetToken={searchResetToken}
@@ -418,6 +421,7 @@ export function ExtensionsView({
             theme={theme}
             value={kind}
             stats={scopedStats}
+            accentColor={accentColor}
             onChange={changeKind}
             labels={{
               all: t("ext.kindAll"),
@@ -433,6 +437,7 @@ export function ExtensionsView({
             value={projectPath ?? ""}
             options={scopeOptions}
             highlighted={Boolean(projectPath)}
+            accentColor={accentColor}
             onChange={(val) => changeProjectPath(val || null)}
           />
           <Select<ExtensionStatusFilter>
@@ -442,6 +447,7 @@ export function ExtensionsView({
             value={status}
             options={statusOptions}
             highlighted={status !== "all"}
+            accentColor={accentColor}
             onChange={changeStatus}
           />
           <Button
@@ -578,16 +584,19 @@ const KindBar = memo(function KindBar({
   theme,
   value,
   stats,
+  accentColor,
   onChange,
   labels,
 }: {
   theme: PluginTheme;
   value: ExtensionKindFilter;
   stats?: { total: number; byKind: { skill: number; mcp: number; plugin: number } };
+  accentColor?: string;
   onChange(next: ExtensionKindFilter): void;
   labels: Record<ExtensionKindFilter, string>;
 }) {
   const c = theme.colors;
+  const accent = accentColor ?? c.accent;
   const options: Array<{ key: ExtensionKindFilter; count: number; icon: string }> = [
     { key: "all", count: stats?.total ?? 0, icon: "LayoutGrid" },
     ...EXTENSION_KINDS.map((k) => ({
@@ -630,7 +639,7 @@ const KindBar = memo(function KindBar({
               borderColor: active ? c.border : "transparent",
             })}
           >
-            <Icon name={opt.icon} size={12} color={active ? c.accent : c.foregroundMuted} />
+            <Icon name={opt.icon} size={12} color={active ? accent : c.foregroundMuted} />
             <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: active ? "700" : "500" }}>
               {labels[opt.key]}
             </Text>

@@ -39,6 +39,7 @@ import {
   TelemetryDivider,
   TelemetryItem,
   TelemetryStrip,
+  activeAccentColor,
   type SelectOption,
 } from "./ui";
 
@@ -340,6 +341,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const stats = data?.stats;
   const scanning = data?.scanning;
   const offline = hostStatus !== undefined && hostStatus !== "online";
+  const accentColor = activeAccentColor(theme, filters.provider);
 
   const stateOptions = useMemo<SelectOption<StateFilter>[]>(
     () => [
@@ -515,6 +517,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
               clearLabel={t("toolbar.clearSearch")}
               resetToken={searchResetToken}
               onCommit={commitSearch}
+              accentColor={accentColor}
             />
           </View>
 
@@ -527,13 +530,14 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
                 value={projectKey ?? ""}
                 options={projectOptions}
                 highlighted={Boolean(projectKey)}
+                accentColor={accentColor}
                 onChange={(value) => changeProject(value || null)}
               />
             ) : null}
-            <Select theme={theme} compact label={t("filter.state")} value={filters.state} options={stateOptions} highlighted={filters.state !== "all"} onChange={(state) => changeFilters({ state })} />
-            <Select theme={theme} compact label={t("filter.health")} value={filters.health} options={healthOptions} highlighted={filters.health !== "all"} onChange={(health) => changeFilters({ health })} />
-            <Select theme={theme} compact label={t("filter.origin")} value={filters.origin} options={originOptions} highlighted={filters.origin !== "all"} onChange={(origin) => changeFilters({ origin })} />
-            <Select theme={theme} compact label={t("filter.sort")} value={filters.sort} options={sortOptions} onChange={(sort) => changeFilters({ sort })} />
+            <Select theme={theme} compact label={t("filter.state")} value={filters.state} options={stateOptions} highlighted={filters.state !== "all"} accentColor={accentColor} onChange={(state) => changeFilters({ state })} />
+            <Select theme={theme} compact label={t("filter.health")} value={filters.health} options={healthOptions} highlighted={filters.health !== "all"} accentColor={accentColor} onChange={(health) => changeFilters({ health })} />
+            <Select theme={theme} compact label={t("filter.origin")} value={filters.origin} options={originOptions} highlighted={filters.origin !== "all"} accentColor={accentColor} onChange={(origin) => changeFilters({ origin })} />
+            <Select theme={theme} compact label={t("filter.sort")} value={filters.sort} options={sortOptions} accentColor={accentColor} onChange={(sort) => changeFilters({ sort })} />
             <Button
               theme={theme}
               compact
@@ -542,7 +546,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
               label={filters.direction === "desc" ? t("filter.descending") : t("filter.ascending")}
               onPress={() => changeFilters({ direction: filters.direction === "desc" ? "asc" : "desc" })}
             />
-            <Select theme={theme} compact label={t("filter.perPage")} value={String(filters.pageSize)} options={pageSizeOptions} onChange={(value) => changeFilters({ pageSize: Number(value) })} />
+            <Select theme={theme} compact label={t("filter.perPage")} value={String(filters.pageSize)} options={pageSizeOptions} accentColor={accentColor} onChange={(value) => changeFilters({ pageSize: Number(value) })} />
             {(stats?.shells ?? 0) > 0 || filters.includeShells ? (
               <Button
                 theme={theme}

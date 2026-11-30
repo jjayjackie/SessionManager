@@ -100,6 +100,7 @@ function DetailBody({
   const badges = useMemo(() => buildSessionBadges(detail.session, (key) => t(key as never)), [detail.session, t]);
   const c = theme.colors;
   const s = detail.session;
+  const brandAccent = providerBrandColor(s.provider);
   const agent = s.paseo;
   const providerName = t(`provider.${s.provider}`);
   const command = resumeCommand({
@@ -218,7 +219,7 @@ function DetailBody({
                 borderColor: active ? c.border : "transparent",
               })}
             >
-              <Icon name={tab.icon} size={12} color={active ? c.accent : c.foregroundMuted} />
+              <Icon name={tab.icon} size={12} color={active ? brandAccent : c.foregroundMuted} />
               <Text numberOfLines={1} style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11.5, fontWeight: active ? "700" : "500" }}>
                 {tab.label}
               </Text>

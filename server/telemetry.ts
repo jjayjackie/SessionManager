@@ -3,18 +3,43 @@ import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { ProviderId, SessionState } from "../shared/schema";
-import type {
-  CompactionEvent, ContextRoleSnapshot, QuotaGroupSnapshot, QuotaWindow, SessionContextStatus,
-  SessionTelemetrySummary, SpeedPoint, StatusEvent, TokenBreakdown, UsageRequestLog,
+import {
+  CONTEXT_CATEGORY_KEYS,
+  type CompactionEvent,
+  type ContextCategoryItem,
+  type ContextCategoryKey,
+  type ContextRoleKind,
+  type ContextRoleSnapshot,
+  type QuotaGroupSnapshot,
+  type QuotaWindow,
+  type SessionContextStatus,
+  type SessionTelemetrySummary,
+  type SpeedPoint,
+  type StatusEvent,
+  type TokenBreakdown,
+  type UsageRequestLog,
 } from "../shared/usage-schema";
-import { readAntigravityGenerations, type AntigravityGeneration } from "./antigravity-protobuf";
+import {
+  allocateLargestRemainder,
+  readAntigravityContextBreakdown,
+  readAntigravityDbTelemetry,
+  type AntigravityContextBreakdown,
+  type AntigravityGeneration,
+} from "./antigravity-protobuf";
 import { estimateCostUsd, normalizeModelId, referenceContextWindow } from "./pricing";
 import { assertContained, mapConcurrent } from "./safety";
 import type { CatalogSession, FileInfo } from "./scanner";
 import { summarizeUsage } from "./usage";
 
 type RecordValue = Record<string, unknown>;
-type Request = Omit<UsageRequestLog, "provider" | "sessionKey" | "sessionTitle" | "projectPath"> & { role: string; rawModel: string | null };
+type Request = Omit<UsageRequestLog, "provider" | "sessionKey" | "sessionTitle" | "projectPath"> & {
+  role: string;
+  rawModel: string | null;
+  displayLabel?: string | null;
+  roleKind?: ContextRoleKind;
+  contextWindow?: number | null;
+  contextUsedOverride?: number | null;
+};
 interface Timing {
   timestamp: string | null;
   model: string | null;
@@ -33,6 +58,7 @@ export interface ParsedTelemetry {
   steps: number | null;
   toolTimeMs: number | null;
   context: { request: Request | null; model: string | null; window: number | null; postTokens: number | null };
+  contextCategories: { weights: Partial<Record<ContextCategoryKey, number>>; exact: boolean; nativeTokens?: boolean } | null;
 }
 
 const object = (value: unknown): RecordValue =>
@@ -52,7 +78,67 @@ function empty(): ParsedTelemetry {
   return {
     requests: [], timeline: [], compactions: [], quotas: [], timings: [], turns: null, steps: null,
     toolTimeMs: null, context: { request: null, model: null, window: null, postTokens: null },
+    contextCategories: null,
   };
+}
+
+function addWeight(weights: Partial<Record<ContextCategoryKey, number>>, key: ContextCategoryKey, amount: number): void {
+  if (amount > 0 && Number.isFinite(amount)) {
+    weights[key] = (weights[key] ?? 0) + amount;
+  }
+}
+
+function textLen(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (Array.isArray(value)) {
+    let sum = 0;
+    for (const item of value) sum += textLen(item);
+    return sum;
+  }
+  if (value && typeof value === "object") {
+    const o = value as RecordValue;
+    if (typeof o.text === "string") return o.text.length;
+    if (typeof o.thinking === "string") return o.thinking.length;
+    if (typeof o.content === "string") return o.content.length;
+    try {
+      return JSON.stringify(value).length;
+    } catch {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+function parseCodexDurationMs(raw: unknown): number | null {
+  const valid = (v: number): number | null => (Number.isFinite(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER ? v : null);
+  if (typeof raw === "number") return valid(raw);
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().toLowerCase();
+    const msMatch = /^(\d+(?:\.\d+)?)\s*ms$/.exec(trimmed);
+    if (msMatch) return valid(Number(msMatch[1]));
+    const sMatch = /^(\d+(?:\.\d+)?)\s*s(?:ec(?:s)?)?$/.exec(trimmed);
+    if (sMatch) return valid(Number(sMatch[1]) * 1_000);
+    return null;
+  }
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as RecordValue;
+    const secs = number(obj.secs ?? obj.seconds);
+    const nanos = number(obj.nanos ?? obj.nanoseconds);
+    if (secs !== null || nanos !== null) {
+      return valid((secs ?? 0) * 1_000 + (nanos ?? 0) / 1e6);
+    }
+    const ms = number(obj.ms ?? obj.millis ?? obj.milliseconds);
+    if (ms !== null) return valid(ms);
+  }
+  return null;
+}
+
+function computeSpeed(outputTokens: number | null, durationMs: number | null): number | null {
+  if (outputTokens === null || durationMs === null || !Number.isFinite(durationMs) || durationMs < 25) return null;
+  const speed = (outputTokens * 1_000) / durationMs;
+  if (!Number.isFinite(speed) || speed < 0) return null;
+  if (speed > 2_000 && durationMs < 1_000) return null;
+  return speed;
 }
 
 function tokensFor(provider: ProviderId, usage: RecordValue): TokenBreakdown {
@@ -84,19 +170,42 @@ function totalInput(tokens: TokenBreakdown): number | null {
 
 function request(
   provider: ProviderId, id: string, at: string | null, model: string | null, tokens: TokenBreakdown,
-  options: { vendor?: string; isSubagent?: boolean; statusCode?: number | null; isError?: boolean; role?: string; rawModel?: string | null; generation?: AntigravityGeneration } = {},
+  options: {
+    vendor?: string;
+    isSubagent?: boolean;
+    statusCode?: number | null;
+    isError?: boolean;
+    role?: string;
+    rawModel?: string | null;
+    displayLabel?: string | null;
+    roleKind?: ContextRoleKind;
+    contextWindow?: number | null;
+    contextUsedOverride?: number | null;
+    generation?: AntigravityGeneration;
+    durationMs?: number | null;
+    ttftMs?: number | null;
+  } = {},
 ): Request {
   const vendor = options.vendor || "session_log";
   const normalizedModel = model ? normalizeModelId(model) : null;
-  const durationMs = options.generation?.durationMs ?? null;
-  const ttftMs = options.generation?.ttftMs ?? null;
+  const durationMs = options.durationMs ?? options.generation?.durationMs ?? null;
+  const ttftMs = options.ttftMs ?? options.generation?.ttftMs ?? null;
   const statusCode = options.statusCode ?? null;
+  const isError = options.isError ?? (statusCode !== null && statusCode >= 400);
+  const speedTokPerSec = isError ? null : computeSpeed(tokens.output, durationMs);
   return {
     id, timestamp: at, vendor, model, normalizedModel, tokens, costUsd: estimateCostUsd(provider, vendor, normalizedModel, tokens),
-    isSubagent: options.isSubagent ?? false, statusCode, isError: options.isError ?? (statusCode !== null && statusCode >= 400),
-    speedTokPerSec: durationMs && tokens.output !== null ? tokens.output * 1_000 / durationMs : null,
-    speedGranularity: durationMs !== null || ttftMs !== null ? "generation" : null, durationMs, ttftMs,
-    role: options.role ?? "main", rawModel: options.rawModel ?? model,
+    isSubagent: options.isSubagent ?? false, statusCode, isError,
+    speedTokPerSec,
+    speedGranularity: !isError && (durationMs !== null || ttftMs !== null) ? "generation" : null,
+    durationMs: isError ? null : durationMs,
+    ttftMs: isError ? null : ttftMs,
+    role: options.role ?? "main",
+    rawModel: options.rawModel ?? model,
+    displayLabel: options.displayLabel ?? options.generation?.tier ?? null,
+    roleKind: options.roleKind,
+    contextWindow: options.contextWindow ?? null,
+    contextUsedOverride: options.contextUsedOverride ?? null,
   };
 }
 
@@ -119,6 +228,13 @@ function timeOrder<T extends { timestamp: string | null }>(a: T, b: T): number {
 
 type ReadRecords = (record: (value: RecordValue, line: number) => void) => Promise<void>;
 
+interface ClaudeTimingTracker {
+  startMs: number | null;
+  firstFrameMs: number | null;
+  firstStreamMs: number;
+  lastFrameMs: number | null;
+}
+
 async function parseClaude(read: ReadRecords, sessionId: string, subagent: boolean, source: string): Promise<ParsedTelemetry> {
   const data = empty();
   const requests = new Map<string, Request>();
@@ -126,31 +242,130 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
   const tools = new Map<string, number>();
   const turnRequests = new Set<string>();
   const boundaryIds = new Set<string>();
+  const apiRequests = new Map<string, number>();
+  const apiRequestSnapshots = new Map<string, Partial<Record<ContextCategoryKey, number>>>();
+  const reqTimings = new Map<string, ClaudeTimingTracker>();
+  const turnTimings: Timing[] = [];
+  let lastMainPromptMs: number | null = null;
+  let lastSidePromptMs: number | null = null;
+
+  // Context window category weights (system/tools from latest api-request-shape + post-compaction messages).
+  let shapeWeights: Partial<Record<ContextCategoryKey, number>> = {};
+  let msgWeights: Partial<Record<ContextCategoryKey, number>> = {};
+  const assistantMsgWeights = new Map<string, { agent: number; tool: number; seen: Set<string> }>();
+  let assistantAgentTotal = 0;
+  let assistantToolTotal = 0;
+  const promptSnapshots = new Map<string, Partial<Record<ContextCategoryKey, number>>>();
+  let frozenContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
+  // O(1) snapshot using rolling assistant totals minus the selected request's own contribution.
+  const snapshotClaudeConversationWeights = (excludeReqId: string | null): Partial<Record<ContextCategoryKey, number>> => {
+    const conv: Partial<Record<ContextCategoryKey, number>> = {};
+    for (const [k, v] of Object.entries(msgWeights) as Array<[ContextCategoryKey, number]>) addWeight(conv, k, v);
+    const excluded = excludeReqId ? assistantMsgWeights.get(excludeReqId) : undefined;
+    addWeight(conv, "agent_responses", Math.max(0, assistantAgentTotal - (excluded?.agent ?? 0)));
+    addWeight(conv, "tool_calls", Math.max(0, assistantToolTotal - (excluded?.tool ?? 0)));
+    return conv;
+  };
+  const mergeClaudeShapeAndConv = (conv: Partial<Record<ContextCategoryKey, number>>): Partial<Record<ContextCategoryKey, number>> => {
+    const combined: Partial<Record<ContextCategoryKey, number>> = { ...shapeWeights };
+    for (const [k, v] of Object.entries(conv) as Array<[ContextCategoryKey, number]>) addWeight(combined, k, v);
+    return combined;
+  };
+  const snapshotClaudePromptWeights = (excludeReqId: string | null): Partial<Record<ContextCategoryKey, number>> =>
+    mergeClaudeShapeAndConv(snapshotClaudeConversationWeights(excludeReqId));
+
   await read((o, line) => {
     const at = timestamp(o.timestamp);
+    const atMs = at ? Date.parse(at) : null;
+    if (o.type === "api-request") {
+      const apiId = str(o.id);
+      if (apiId) {
+        if (atMs !== null) apiRequests.set(apiId, atMs);
+        // Freeze conversation weights at dispatch time; merge api-request-shape when the assistant frame arrives.
+        apiRequestSnapshots.set(apiId, snapshotClaudeConversationWeights(null));
+      }
+      return;
+    }
+    if (o.type === "api-request-shape") {
+      const shape = object(o.shape);
+      const nextShape: Partial<Record<ContextCategoryKey, number>> = {};
+      if (Array.isArray(shape.system)) {
+        for (const item of shape.system) {
+          const text = typeof item === "string" ? item : str(object(item).text);
+          if (!text) continue;
+          const lower = text.toLowerCase();
+          if (lower.includes("claude.md") || lower.includes("agents.md") || lower.includes("# claudemd") || lower.includes("<user_rules>")) {
+            addWeight(nextShape, "rules", text.length);
+          } else if (lower.includes("available skills") || lower.includes("skill.md") || lower.includes("<skills>")) {
+            addWeight(nextShape, "skills", text.length);
+          } else if (lower.includes("subagents") || lower.includes("available subagents")) {
+            addWeight(nextShape, "subagents", text.length);
+          } else {
+            addWeight(nextShape, "system_prompt", text.length);
+          }
+        }
+      }
+      if (Array.isArray(shape.tools)) {
+        for (const tool of shape.tools) {
+          const tObj = object(tool);
+          const tName = str(tObj.name).toLowerCase();
+          const len = textLen(tool);
+          if (tName.startsWith("mcp__") || tName.startsWith("mcp_")) addWeight(nextShape, "mcp_tools", len);
+          else addWeight(nextShape, "system_tools", len);
+        }
+      }
+      if (Object.keys(nextShape).length > 0) shapeWeights = nextShape;
+      return;
+    }
     const message = object(o.message);
     const rawModel = str(message.model);
     const model = rawModel === "<synthetic>" ? null : rawModel || null;
     const sidechain = subagent || o.isSidechain === true;
     const uuid = str(o.uuid);
+
+    if (o.type === "user" && atMs !== null) {
+      if (sidechain) lastSidePromptMs = atMs;
+      else lastMainPromptMs = atMs;
+    }
+
     if (Array.isArray(message.content)) {
       for (const item of message.content) {
         const block = object(item);
-        if (!at) continue;
-        const ms = Date.parse(at);
-        if (o.type === "assistant" && block.type === "tool_use" && str(block.id) && !tools.has(str(block.id))) {
-          tools.set(str(block.id), ms);
+        if (atMs !== null) {
+          if (o.type === "assistant" && block.type === "tool_use" && str(block.id) && !tools.has(str(block.id))) {
+            tools.set(str(block.id), atMs);
+          }
+          if (o.type === "user" && block.type === "tool_result") {
+            const id = str(block.tool_use_id);
+            const start = tools.get(id);
+            if (start !== undefined && atMs >= start) {
+              data.toolTimeMs = (data.toolTimeMs ?? 0) + atMs - start;
+              tools.delete(id);
+            }
+          }
         }
-        if (o.type === "user" && block.type === "tool_result") {
-          const id = str(block.tool_use_id);
-          const start = tools.get(id);
-          if (start !== undefined && ms >= start) {
-            data.toolTimeMs = (data.toolTimeMs ?? 0) + ms - start;
-            tools.delete(id);
+        if (!sidechain && o.type === "user") {
+          if (block.type === "tool_result") {
+            addWeight(msgWeights, "tool_calls", textLen(block.content ?? block));
+          } else if (block.type === "text") {
+            const txt = str(block.text);
+            if (txt.includes("<system-reminder>") || txt.includes("<command-message>")) {
+              addWeight(msgWeights, "system_messages", txt.length);
+            } else {
+              addWeight(msgWeights, "user_messages", txt.length);
+            }
           }
         }
       }
+    } else if (!sidechain && o.type === "user" && typeof message.content === "string") {
+      const txt = message.content;
+      if (txt.includes("<system-reminder>") || txt.includes("<command-message>")) {
+        addWeight(msgWeights, "system_messages", txt.length);
+      } else {
+        addWeight(msgWeights, "user_messages", txt.length);
+      }
     }
+
     if (o.type === "assistant") {
       const statusCode = count(o.apiErrorStatus);
       if (rawModel === "<synthetic>" && (statusCode === null || statusCode < 400)) return;
@@ -164,16 +379,98 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       const currentId = requestId ? id : priorId ?? id;
       const next = request("claude", currentId, prior?.timestamp ?? at, model ?? prior?.model ?? null,
         tokens.total === null && prior?.tokens.total != null ? prior.tokens : tokens, {
-          isSubagent: sidechain, statusCode: statusCode ?? prior?.statusCode, role: sidechain ? "subagent" : "main",
+          isSubagent: sidechain,
+          statusCode: statusCode ?? prior?.statusCode,
+          role: sidechain ? "subagent" : "main",
+          roleKind: sidechain ? "subagent" : "main",
         });
       if (prior && prior.id !== currentId) {
         requests.delete(prior.id);
         if (turnRequests.delete(prior.id)) turnRequests.add(currentId);
+        const oldTiming = reqTimings.get(prior.id);
+        if (oldTiming) {
+          reqTimings.delete(prior.id);
+          reqTimings.set(currentId, oldTiming);
+        }
+        const oldW = assistantMsgWeights.get(prior.id);
+        if (oldW) {
+          assistantMsgWeights.delete(prior.id);
+          assistantMsgWeights.set(currentId, oldW);
+        }
+        const oldSnap = promptSnapshots.get(prior.id);
+        if (oldSnap) {
+          promptSnapshots.delete(prior.id);
+          promptSnapshots.set(currentId, oldSnap);
+        }
       }
       if (messageId) byMessage.set(messageId, currentId);
       requests.set(currentId, next);
+
+      // Track per-request timing from api-request / requestRef + thinkingDurationMs / toolInputStreamMs.
+      const refRaw = o.requestRef;
+      const refId = typeof refRaw === "string" ? refRaw.trim() : str(object(refRaw).id);
+      const apiStart = refId ? apiRequests.get(refId) ?? null : null;
+      const existingTiming = reqTimings.get(currentId);
+      const streamHint = number(o.thinkingDurationMs) ?? number(o.toolInputStreamMs) ?? 0;
+      if (!existingTiming) {
+        const promptMs = sidechain ? lastSidePromptMs : lastMainPromptMs;
+        const fallbackStart =
+          atMs !== null && promptMs !== null && atMs > promptMs && atMs - promptMs <= 600_000 ? promptMs : null;
+        // Consume the preceding prompt as soon as the next assistant request starts, even when api-request supplied startMs.
+        if (sidechain) lastSidePromptMs = null;
+        else lastMainPromptMs = null;
+        reqTimings.set(currentId, {
+          startMs: apiStart ?? fallbackStart,
+          firstFrameMs: atMs,
+          firstStreamMs: streamHint,
+          lastFrameMs: atMs,
+        });
+      } else {
+        if (existingTiming.startMs === null && apiStart !== null) existingTiming.startMs = apiStart;
+        if (atMs !== null && (existingTiming.lastFrameMs === null || atMs >= existingTiming.lastFrameMs)) {
+          existingTiming.lastFrameMs = atMs;
+        }
+      }
+
+      if (!sidechain && !promptSnapshots.has(currentId)) {
+        // Merge dispatch-time conversation weights with current api-request-shape when linked by requestRef.
+        const dispatchConv = refId ? apiRequestSnapshots.get(refId) : undefined;
+        promptSnapshots.set(currentId, dispatchConv ? mergeClaudeShapeAndConv(dispatchConv) : snapshotClaudePromptWeights(currentId));
+      }
+
+      if (!sidechain && Array.isArray(message.content)) {
+        let entry = assistantMsgWeights.get(currentId);
+        if (!entry) {
+          entry = { agent: 0, tool: 0, seen: new Set<string>() };
+          assistantMsgWeights.set(currentId, entry);
+        }
+        for (const item of message.content) {
+          const block = object(item);
+          const isTool = block.type === "tool_use";
+          const blockLen = isTool ? textLen(block) : textLen(block.text ?? block.thinking ?? block);
+          if (blockLen <= 0) continue;
+          const preview =
+            typeof block.text === "string"
+              ? block.text
+              : typeof block.thinking === "string"
+                ? block.thinking
+                : "";
+          const sig = JSON.stringify([str(block.type), str(block.id), str(block.name), blockLen, preview.slice(0, 64), preview.slice(-32)]);
+          if (entry.seen.has(sig)) continue;
+          entry.seen.add(sig);
+          if (isTool) {
+            entry.tool += blockLen;
+            assistantToolTotal += blockLen;
+          } else {
+            entry.agent += blockLen;
+            assistantAgentTotal += blockLen;
+          }
+        }
+      }
+
       if (!sidechain && totalInput(next.tokens) !== null) {
         data.context = { request: next, model: next.model, window: null, postTokens: null };
+        frozenContextWeights = promptSnapshots.get(currentId) ?? snapshotClaudePromptWeights(currentId);
         turnRequests.add(currentId);
       }
       return;
@@ -183,6 +480,13 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       if (uuid) boundaryIds.add(uuid);
       const metadata = object(o.compactMetadata);
       compact(data, at, data.context.model, count(metadata.preTokens ?? o.preTokens), count(metadata.postTokens ?? o.postTokens));
+      msgWeights = {};
+      assistantMsgWeights.clear();
+      assistantAgentTotal = 0;
+      assistantToolTotal = 0;
+      promptSnapshots.clear();
+      apiRequestSnapshots.clear();
+      frozenContextWeights = null;
     } else if (o.subtype === "turn_duration") {
       if (uuid) boundaryIds.add(uuid);
       const duration = number(o.durationMs);
@@ -192,12 +496,52 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       const models = new Set(rows.map((row) => row?.model ?? null));
       const turnModel = models.size === 1 ? rows[0]?.model ?? null : null;
       data.turns = (data.turns ?? 0) + 1;
-      data.timings.push({ timestamp: at, model: turnModel, output, durationMs: duration, ttftMs: null, granularity: "turn" });
+      turnTimings.push({ timestamp: at, model: turnModel, output, durationMs: duration, ttftMs: null, granularity: "turn" });
       data.timeline.push(event("turn_complete", at, turnModel, null, duration));
       turnRequests.clear();
     }
   });
+
+  // Finalize per-request TTFT and generation speed on Claude requests.
+  const genTimings: Timing[] = [];
+  for (const row of requests.values()) {
+    const tr = reqTimings.get(row.id);
+    if (!tr || row.isError) continue;
+    let ttftMs: number | null = null;
+    if (tr.startMs !== null && tr.firstFrameMs !== null && tr.firstFrameMs >= tr.startMs) {
+      ttftMs = Math.max(0, tr.firstFrameMs - tr.firstStreamMs - tr.startMs);
+    }
+    let durationMs: number | null = null;
+    if (tr.startMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.startMs) {
+      durationMs = tr.lastFrameMs - tr.startMs;
+    } else if (tr.firstFrameMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.firstFrameMs) {
+      durationMs = tr.lastFrameMs - tr.firstFrameMs + tr.firstStreamMs;
+    }
+    if (durationMs !== null && durationMs >= 25) {
+      row.durationMs = durationMs;
+      row.ttftMs = ttftMs;
+      row.speedTokPerSec = computeSpeed(row.tokens.output, durationMs);
+      row.speedGranularity = "generation";
+      if (!row.isSubagent) {
+        genTimings.push({
+          timestamp: row.timestamp,
+          model: row.model,
+          output: row.tokens.output,
+          durationMs,
+          ttftMs,
+          granularity: "generation",
+        });
+      }
+    } else if (ttftMs !== null) {
+      row.ttftMs = ttftMs;
+    }
+  }
+  data.timings = genTimings.length > 0 ? genTimings : turnTimings;
   data.requests = [...requests.values()];
+
+  if (!subagent && frozenContextWeights && Object.keys(frozenContextWeights).length > 0) {
+    data.contextCategories = { weights: frozenContextWeights, exact: false };
+  }
   return data;
 }
 
@@ -258,6 +602,10 @@ interface CodexCandidate {
   window: number | null;
   epoch: number;
   line: number;
+  durationMs: number | null;
+  ttftMs: number | null;
+  stepStartMs: number | null;
+  contextWeights: Partial<Record<ContextCategoryKey, number>> | null;
 }
 
 async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor: string): Promise<ParsedTelemetry> {
@@ -267,8 +615,12 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   const pendingPrimary = new Map<string, CodexCandidate[]>();
   const fallbacks: CodexCandidate[] = [];
   const quotas = new Map<string, QuotaGroupSnapshot>();
-  const turnEvents = new Map<string, { turn: string; rootTurn: string; event: StatusEvent }>();
+  const turnEvents = new Map<string, { turn: string; rootTurn: string; event: StatusEvent; isMainThread: boolean }>();
+  const turnStartMsByTurn = new Map<string, number>();
   const compactions = new Set<string>();
+  const compactionsByExplicitKey = new Map<string, { event: CompactionEvent; retainedLen: number }>();
+  let latestCompactionRetainedLen = 0;
+  let seenUsageSinceCompaction = false;
   let vendor = configuredVendor;
   let model: string | null = null;
   let turn = "";
@@ -282,44 +634,202 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   let currentModelPending = false;
   let baselineAfterCompaction = false;
   let compactedCopySignature: string | null = null;
-  let previousCompaction: { line: number; type: string } | null = null;
+  let previousCompaction: { line: number; type: string; explicitKey: string } | null = null;
+
+  // Per-step wall-clock timing tracker for Codex main-thread requests (only populated when timestamps strictly advance).
+  let stepStartMs: number | null = null;
+  let firstOutputMs: number | null = null;
+  // Context window category weights (system/developer/tools + post-compaction conversation items).
+  const staticWeights: Partial<Record<ContextCategoryKey, number>> = {};
+  let msgWeights: Partial<Record<ContextCategoryKey, number>> = {};
+  let pendingStepReplyWeights: Partial<Record<ContextCategoryKey, number>> = {};
+  let frozenContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
+  let awaitingPostCompactionPrompt = false;
+
+  const foldPendingReply = () => {
+    for (const [k, v] of Object.entries(pendingStepReplyWeights) as Array<[ContextCategoryKey, number]>) {
+      addWeight(msgWeights, k, v);
+    }
+    pendingStepReplyWeights = {};
+  };
+
+  const snapshotCodexPromptWeights = (): Partial<Record<ContextCategoryKey, number>> => {
+    const combined: Partial<Record<ContextCategoryKey, number>> = { ...staticWeights };
+    for (const [k, v] of Object.entries(msgWeights) as Array<[ContextCategoryKey, number]>) addWeight(combined, k, v);
+    return combined;
+  };
+
+  const consumeStepTiming = (atMs: number | null): { durationMs: number | null; ttftMs: number | null; originMs: number | null } => {
+    const originMs = stepStartMs;
+    if (originMs === null || atMs === null || atMs <= originMs || atMs - originMs > 1_800_000) {
+      if (atMs !== null) stepStartMs = atMs;
+      firstOutputMs = null;
+      return { durationMs: null, ttftMs: null, originMs: null };
+    }
+    const durationMs = atMs - originMs;
+    const ttftMs = firstOutputMs !== null && firstOutputMs >= originMs && firstOutputMs <= atMs ? firstOutputMs - originMs : null;
+    stepStartMs = atMs;
+    firstOutputMs = null;
+    return { durationMs, ttftMs, originMs };
+  };
+
   await read((o, line) => {
     const payload = object(o.payload);
     const at = timestamp(o.timestamp ?? payload.timestamp ?? payload.completed_at ?? payload.started_at);
+    const atMs = at ? Date.parse(at) : null;
     const type = o.type === "event_msg" ? payload.type : o.type;
     const turnId = str(payload.turn_id) || turn;
     const rootTurn = str(payload.root_turn_id) || turnId;
     const turnEpoch = JSON.stringify([turnId, windowEpoch]);
+    const eventThread = str(payload.thread_id) || str(payload.session_id);
+    const isMainThread = !eventThread || eventThread === sessionId;
     if (type === "session_meta") {
       vendor = str(payload.model_provider) || vendor;
       model = str(payload.model) || model;
       window = positive(payload.model_context_window ?? payload.context_window) ?? window;
+      addWeight(staticWeights, "system_prompt", textLen(payload.base_instructions));
     } else if (type === "turn_context") {
       const nextModel = str(payload.model) || null;
-      if (turnId !== turn) latestLegacySignature = null;
       if (turnId && nextModel) models.set(turnId, nextModel);
-      if (nextModel && model && nextModel !== model) {
-        if (!currentModelPending) window = null;
-        windowEpoch += 1;
-        data.context = { request: null, model: nextModel, window, postTokens: null };
+      if (isMainThread) {
+        if (turnId !== turn) {
+          latestLegacySignature = null;
+          if (atMs !== null && stepStartMs === null) {
+            stepStartMs = atMs;
+            firstOutputMs = null;
+          }
+        }
+        if (nextModel && model && nextModel !== model) {
+          if (!currentModelPending) window = null;
+          windowEpoch += 1;
+          data.context = { request: null, model: nextModel, window, postTokens: null };
+        }
+        turn = turnId;
+        model = nextModel ?? model;
+        window = positive(payload.model_context_window) ?? window;
+        currentModelPending = false;
       }
-      turn = turnId;
-      model = nextModel ?? model;
-      window = positive(payload.model_context_window) ?? window;
-      currentModelPending = false;
+    } else if (o.type === "response_item") {
+      const pType = str(payload.type);
+      const pRole = str(payload.role);
+      if (pType === "additional_tools") {
+        const toolsArr = Array.isArray(payload.tools) ? payload.tools : null;
+        if (toolsArr) {
+          for (const tool of toolsArr) {
+            const tName = str(object(tool).name).toLowerCase();
+            if (tName.startsWith("mcp__") || tName.startsWith("mcp_")) addWeight(staticWeights, "mcp_tools", textLen(tool));
+            else addWeight(staticWeights, "system_tools", textLen(tool));
+          }
+        } else {
+          addWeight(staticWeights, "system_tools", textLen(payload));
+        }
+      } else if (pType === "message" && pRole === "developer") {
+        const txt = JSON.stringify(payload.content ?? "");
+        const lower = txt.toLowerCase();
+        if (lower.includes("skills_instructions") || lower.includes("skill.md")) addWeight(staticWeights, "skills", txt.length);
+        else if (lower.includes("agents.md") || lower.includes("user_instructions")) addWeight(staticWeights, "rules", txt.length);
+        else addWeight(staticWeights, "system_prompt", txt.length);
+      } else if (pType === "message" && pRole === "user") {
+        if (isMainThread) {
+          foldPendingReply();
+          addWeight(msgWeights, "user_messages", textLen(payload.content ?? payload));
+          awaitingPostCompactionPrompt = false;
+          if (atMs !== null) {
+            stepStartMs = atMs;
+            firstOutputMs = null;
+          }
+        }
+      } else if (pType === "function_call_output" || pType === "custom_tool_call_output" || pType === "mcp_tool_call_output") {
+        if (isMainThread) {
+          foldPendingReply();
+          addWeight(msgWeights, "tool_calls", textLen(payload.output ?? payload));
+          awaitingPostCompactionPrompt = false;
+          if (atMs !== null) {
+            stepStartMs = atMs;
+            firstOutputMs = null;
+          }
+        }
+      } else if (pType === "function_call" || pType === "custom_tool_call" || pType === "mcp_tool_call") {
+        if (isMainThread) {
+          // Hold current step's output in pendingStepReplyWeights so it is excluded from its own input snapshot.
+          addWeight(pendingStepReplyWeights, "tool_calls", textLen(payload));
+          awaitingPostCompactionPrompt = false;
+        }
+      } else if (pType === "reasoning" || (pType === "message" && pRole === "assistant")) {
+        if (isMainThread) {
+          addWeight(pendingStepReplyWeights, "agent_responses", textLen(payload.content ?? payload.summary ?? payload));
+          awaitingPostCompactionPrompt = false;
+        }
+      }
+    } else if (type === "item_started" || type === "item_completed") {
+      const item = object(payload.item);
+      const itemType = str(item.type);
+      const startedMs = number(payload.started_at_ms);
+      const completedMs = number(payload.completed_at_ms);
+      if (itemType === "UserMessage") {
+        if (isMainThread) {
+          const refMs = completedMs ?? startedMs ?? atMs;
+          if (refMs !== null) {
+            stepStartMs = refMs;
+            firstOutputMs = null;
+          }
+        }
+      } else if (itemType === "CommandExecution" && type === "item_completed") {
+        const cmdMs =
+          startedMs !== null && completedMs !== null && completedMs >= startedMs
+            ? completedMs - startedMs
+            : parseCodexDurationMs(item.duration_ms ?? payload.duration_ms ?? item.duration ?? payload.duration);
+        if (cmdMs !== null) {
+          const nextToolMs = (data.toolTimeMs ?? 0) + cmdMs;
+          if (Number.isFinite(nextToolMs) && nextToolMs <= Number.MAX_SAFE_INTEGER) {
+            data.toolTimeMs = nextToolMs;
+          }
+        }
+      } else if (isMainThread && (itemType === "Reasoning" || itemType === "AgentMessage")) {
+        // Use persisted item_completed.started_at_ms when available (since rollout drops item_started),
+        // or item_started's timestamp; keep the earliest valid start even if completions arrive out of order.
+        const outMs = type === "item_started" ? (startedMs ?? atMs) : startedMs;
+        if (stepStartMs !== null && outMs !== null && outMs >= stepStartMs && (firstOutputMs === null || outMs < firstOutputMs)) {
+          firstOutputMs = outMs;
+        }
+      }
     } else if (type === "token_usage_record") {
       const response = str(payload.response_id);
       if (!response) return;
       const thread = str(payload.thread_id) || str(payload.session_id) || sessionId;
       const id = JSON.stringify([thread, response]);
       if (primary.has(id)) return;
-      latestResponse = { thread, turn: turnId, rootTurn, id, at, usage: object(payload.usage),
-        model: models.get(turnId) ?? model, window, epoch: windowEpoch, line };
-      primary.set(id, latestResponse);
-      const pending = pendingPrimary.get(turnEpoch) ?? [];
-      pending.push(latestResponse);
-      pendingPrimary.set(turnEpoch, pending);
-      latestLegacySignature = JSON.stringify([turnId, windowEpoch, usageSignature(latestResponse.usage)]);
+      const isSub = thread !== sessionId;
+      // Only main-thread responses share the session's step timing tracker, pending snapshot queue, and fallback response.
+      const timing = isSub ? { durationMs: null, ttftMs: null, originMs: null } : consumeStepTiming(atMs);
+      const candidateWeights = !isSub ? snapshotCodexPromptWeights() : null;
+      const candidate: CodexCandidate = {
+        thread,
+        turn: turnId,
+        rootTurn,
+        id,
+        at,
+        usage: object(payload.usage),
+        model: models.get(turnId) ?? model,
+        window: isSub ? null : window,
+        epoch: windowEpoch,
+        line,
+        durationMs: timing.durationMs,
+        ttftMs: timing.ttftMs,
+        stepStartMs: timing.originMs,
+        contextWeights: candidateWeights,
+      };
+      primary.set(id, candidate);
+      if (!isSub) {
+        seenUsageSinceCompaction = true;
+        awaitingPostCompactionPrompt = false;
+        foldPendingReply();
+        latestResponse = candidate;
+        const pending = pendingPrimary.get(turnEpoch) ?? [];
+        pending.push(candidate);
+        pendingPrimary.set(turnEpoch, pending);
+        latestLegacySignature = JSON.stringify([turnId, windowEpoch, usageSignature(candidate.usage)]);
+      }
     } else if (type === "token_count") {
       const observed = object(payload.rate_limits);
       const label = str(observed.limit_name) || str(observed.limit_id) || "codex";
@@ -327,6 +837,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       const fiveHour = limits.find((value) => value.windowMinutes === 300) ?? null;
       const weekly = limits.find((value) => value.windowMinutes === 10080) ?? null;
       if (fiveHour || weekly) quotas.set(label, { label, fiveHour, weekly, observedAt: at, current: true });
+      if (!isMainThread) return;
 
       const info = object(payload.info);
       const nextWindow = positive(info.model_context_window);
@@ -394,31 +905,95 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       if (!hasTotals && legacyKey === latestLegacySignature) return;
       lastCount = usage;
       latestLegacySignature = legacyKey;
+      const timing = isMainThread ? consumeStepTiming(atMs) : { durationMs: null, ttftMs: null, originMs: null };
+      const candidateWeights = isMainThread ? snapshotCodexPromptWeights() : null;
+      if (isMainThread) {
+        seenUsageSinceCompaction = true;
+        awaitingPostCompactionPrompt = false;
+        foldPendingReply();
+      }
       const id = JSON.stringify([sessionId, "legacy", turnId, windowEpoch, at, sequence, hasTotals ? usageSignature(totals) : signature]);
       fallbacks.push({ thread: sessionId, turn: turnId, rootTurn, id, at, usage,
-        model: models.get(turnId) ?? model, window, epoch: windowEpoch, line });
+        model: models.get(turnId) ?? model, window, epoch: windowEpoch, line,
+        durationMs: timing.durationMs, ttftMs: timing.ttftMs, stepStartMs: timing.originMs,
+        contextWeights: candidateWeights });
     } else if (type === "compacted" || type === "context_compacted") {
-      const key = str(payload.window_id) || str(payload.compaction_response_id) || at || String(line);
-      if (compactions.has(key)) return;
-      compactions.add(key);
+      if (!isMainThread) return;
+      const explicitKey = str(payload.window_id) || str(payload.compaction_response_id);
+      const key = explicitKey || at || String(line);
       const retained = object(payload.retained_context);
+      const retainedLen = textLen(retained.summary ?? retained.messages ?? retained.items ?? retained.content);
       const copied = object(object(payload.latest_token_usage_record).usage);
-      const pre = count(payload.pre_tokens ?? copied.input_tokens ?? latestResponse?.usage.input_tokens ?? lastCount?.input_tokens);
+      const explicitPre = count(payload.pre_tokens ?? copied.input_tokens);
+      const inferredPre = explicitPre ?? count(latestResponse?.usage.input_tokens ?? lastCount?.input_tokens);
       const post = count(payload.post_tokens ?? retained.token_count ?? retained.total_tokens);
-      const sameBoundary = previousCompaction !== null && previousCompaction.type !== type && previousCompaction.line === line - 1;
-      if (sameBoundary) {
-        const last = data.compactions.at(-1);
-        if (last) {
-          last.preTokens = pre ?? last.preTokens;
-          last.postTokens = post ?? last.postTokens;
+      const idsConflict = Boolean(explicitKey && previousCompaction?.explicitKey && explicitKey !== previousCompaction.explicitKey);
+      const sameBoundary =
+        previousCompaction !== null &&
+        previousCompaction.type !== type &&
+        previousCompaction.line === line - 1 &&
+        !idsConflict;
+      const matchedExplicit = explicitKey ? compactionsByExplicitKey.get(explicitKey) ?? null : null;
+      if (!sameBoundary && !matchedExplicit && compactions.has(key)) return;
+      compactions.add(key);
+      if (sameBoundary || matchedExplicit) {
+        const target = matchedExplicit?.event ?? data.compactions.at(-1);
+        if (target) {
+          // Only merge counts explicitly carried by the paired record; never overwrite with a later request's usage.
+          target.preTokens = explicitPre ?? target.preTokens;
+          target.postTokens = post ?? target.postTokens;
+        }
+        const isLatestCompaction = !target || target === data.compactions.at(-1);
+        if (!isLatestCompaction) {
+          // Delayed merge into an older historical compaction must leave active deduplication and context state intact.
+          return;
         }
         data.context.postTokens = post ?? data.context.postTokens;
+        const priorRetained = matchedExplicit ? matchedExplicit.retainedLen : latestCompactionRetainedLen;
+        if (retainedLen > priorRetained) {
+          addWeight(msgWeights, "system_messages", retainedLen - priorRetained);
+          if (matchedExplicit) matchedExplicit.retainedLen = retainedLen;
+          latestCompactionRetainedLen = retainedLen;
+          awaitingPostCompactionPrompt = false;
+          if (!data.context.request) frozenContextWeights = snapshotCodexPromptWeights();
+        }
+        // Register alias after merging retainedLen so a replay of the paired record sees the updated retained length.
+        if (sameBoundary && explicitKey && target && !compactionsByExplicitKey.has(explicitKey)) {
+          compactionsByExplicitKey.set(explicitKey, { event: target, retainedLen: latestCompactionRetainedLen });
+        }
+        if (!sameBoundary) {
+          // Allow the still-active compaction boundary to register its copied-usage signature before any post-compaction usage arrives.
+          if (!seenUsageSinceCompaction && type === "compacted") {
+            baselineAfterCompaction = true;
+            compactedCopySignature = Object.keys(copied).length ? usageSignature(copied) : null;
+          }
+          return;
+        }
       } else {
-        compact(data, at, model, pre, post);
+        compact(data, at, model, inferredPre, post);
+        const createdCompaction = data.compactions.at(-1);
+        if (explicitKey && createdCompaction) {
+          compactionsByExplicitKey.set(explicitKey, { event: createdCompaction, retainedLen });
+        }
+        latestCompactionRetainedLen = retainedLen;
+        seenUsageSinceCompaction = false;
+        // Clear any previous compaction boundary's copy guard before arming this boundary's own guard.
+        baselineAfterCompaction = false;
+        compactedCopySignature = null;
         window = null;
         windowEpoch += 1;
+        msgWeights = {};
+        pendingStepReplyWeights = {};
+        if (retainedLen > 0) {
+          addWeight(msgWeights, "system_messages", retainedLen);
+          awaitingPostCompactionPrompt = false;
+          frozenContextWeights = snapshotCodexPromptWeights();
+        } else {
+          awaitingPostCompactionPrompt = true;
+          frozenContextWeights = null;
+        }
       }
-      previousCompaction = { line, type };
+      previousCompaction = { line, type, explicitKey: explicitKey || (sameBoundary ? previousCompaction?.explicitKey ?? "" : "") };
       if (type === "compacted") {
         baselineAfterCompaction = true;
         compactedCopySignature = Object.keys(copied).length ? usageSignature(copied) : null;
@@ -427,10 +1002,20 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
     } else if (type === "task_started" || type === "task_complete" || type === "turn_aborted") {
       const kind = type === "task_started" ? "started" : type === "task_complete" ? "turn_complete" : "turn_aborted";
       const item = event(kind, at, null, null, number(payload.duration_ms), number(payload.time_to_first_token_ms));
-      turnEvents.set(JSON.stringify([kind, turnId || line]), { turn: turnId, rootTurn, event: item });
-      if (kind === "started") {
+      turnEvents.set(JSON.stringify([kind, isMainThread ? "main" : eventThread, turnId || line]), {
+        turn: turnId,
+        rootTurn,
+        event: item,
+        isMainThread,
+      });
+      if (kind === "started" && isMainThread) {
         latestLegacySignature = null;
         turn = turnId;
+        if (atMs !== null) {
+          stepStartMs = atMs;
+          firstOutputMs = null;
+          if (turnId) turnStartMsByTurn.set(turnId, atMs);
+        }
         const nextWindow = positive(payload.model_context_window);
         if (nextWindow !== null) {
           if (window !== null && window !== nextWindow) {
@@ -447,40 +1032,131 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   });
   const candidates = [...primary.values(), ...fallbacks].sort((a, b) => a.line - b.line);
   const outputByTurn = new Map<string, { tokens: number; complete: boolean; models: Set<string | null> }>();
+  const turnFirstRow = new Map<string, { row: Request; stepStartMs: number | null }>();
+  const rowTurnInfo = new Map<Request, { turn: string; rootTurn: string }>();
+  let selectedContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
   for (const item of candidates) {
     const tokens = tokensFor("codex", item.usage);
     if (tokens.total === null && tokens.output === null) continue;
     const responseModel = item.model ?? models.get(item.turn) ?? null;
-    const row = request("codex", item.id, item.at, responseModel, tokens, { vendor, isSubagent: item.thread !== sessionId });
+    const isSub = item.thread !== sessionId;
+    const row = request("codex", item.id, item.at, responseModel, tokens, {
+      vendor,
+      isSubagent: isSub,
+      role: isSub ? "subagent" : "main",
+      roleKind: isSub ? "subagent" : "main",
+      contextWindow: item.window,
+      durationMs: item.durationMs,
+      ttftMs: item.ttftMs,
+    });
     data.requests.push(row);
-    const turnKey = item.rootTurn;
-    const output = outputByTurn.get(turnKey) ?? { tokens: 0, complete: true, models: new Set<string | null>() };
-    output.tokens += tokens.output ?? 0;
-    output.complete &&= tokens.output !== null;
-    output.models.add(responseModel);
-    outputByTurn.set(turnKey, output);
+    if (!isSub) {
+      rowTurnInfo.set(row, { turn: item.turn, rootTurn: item.rootTurn });
+      if (item.turn && !turnFirstRow.has(item.turn)) {
+        turnFirstRow.set(item.turn, { row, stepStartMs: item.stepStartMs });
+      }
+    }
+    if (!isSub) {
+      const turnKey = item.rootTurn;
+      const output = outputByTurn.get(turnKey) ?? { tokens: 0, complete: true, models: new Set<string | null>() };
+      output.tokens += tokens.output ?? 0;
+      output.complete &&= tokens.output !== null;
+      output.models.add(responseModel);
+      outputByTurn.set(turnKey, output);
+    }
     if (!row.isSubagent && item.epoch === windowEpoch && totalInput(tokens) !== null) {
       data.context = { request: row, model: responseModel, window: item.window ?? window, postTokens: null };
+      selectedContextWeights = item.contextWeights;
     }
   }
   if (!data.context.request) data.context = { ...data.context, model: model ?? data.context.model, window };
   const turns = new Set<string>();
   const timedTurns = new Set<string>();
+  const turnTimings: Timing[] = [];
   for (const item of turnEvents.values()) {
     item.event.model = models.get(item.turn) ?? null;
+    // Keep session timeline and lastOutcome scoped to main-thread lifecycle events so child completions cannot override an aborted parent.
+    if (!item.isMainThread) continue;
     data.timeline.push(item.event);
     if (item.rootTurn) turns.add(item.rootTurn);
     if (item.event.kind !== "turn_complete" || timedTurns.has(item.rootTurn)) continue;
     timedTurns.add(item.rootTurn);
+    // Align native task_complete TTFT to the first request's timing origin before attaching it.
+    const firstEntry = item.turn ? turnFirstRow.get(item.turn) : undefined;
+    if (firstEntry && firstEntry.row.durationMs !== null && item.event.ttftMs !== null) {
+      const turnStartMs = item.turn ? turnStartMsByTurn.get(item.turn) ?? null : null;
+      const shiftedTtft =
+        turnStartMs !== null && firstEntry.stepStartMs !== null
+          ? item.event.ttftMs - (firstEntry.stepStartMs - turnStartMs)
+          : item.event.ttftMs;
+      if (shiftedTtft >= 0 && shiftedTtft <= firstEntry.row.durationMs) {
+        firstEntry.row.ttftMs = shiftedTtft;
+      }
+    }
     const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
     const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
-    data.timings.push({ timestamp: item.event.timestamp, model: timingModel, output: output?.complete ? output.tokens : null,
+    turnTimings.push({ timestamp: item.event.timestamp, model: timingModel, output: output?.complete ? output.tokens : null,
       durationMs: item.event.durationMs, ttftMs: item.event.ttftMs, granularity: "turn" });
   }
+  const turnToRoot = new Map<string, string>();
+  for (const item of turnEvents.values()) {
+    if (item.isMainThread && item.turn && item.rootTurn) {
+      turnToRoot.set(item.turn, item.rootTurn);
+    }
+  }
+  const rootTurnsWithGenTtft = new Set<string>();
+  const genTimings: Timing[] = [];
+  for (const row of data.requests) {
+    if (!row.isSubagent && row.durationMs !== null) {
+      genTimings.push({
+        timestamp: row.timestamp,
+        model: row.model,
+        output: row.tokens.output,
+        durationMs: row.durationMs,
+        ttftMs: row.ttftMs,
+        granularity: "generation",
+      });
+      if (row.ttftMs !== null) {
+        const info = rowTurnInfo.get(row);
+        if (info) {
+          const resolvedRoot = (info.turn ? turnToRoot.get(info.turn) : undefined) || info.rootTurn || info.turn;
+          if (resolvedRoot) rootTurnsWithGenTtft.add(resolvedRoot);
+          if (info.turn) rootTurnsWithGenTtft.add(info.turn);
+        }
+      }
+    }
+  }
+  if (genTimings.length > 0) {
+    // Fall back to native task_complete TTFT once per resolved root turn when that root turn has no generation-level TTFT.
+    const seenFallbackRoots = new Set<string>();
+    for (const item of turnEvents.values()) {
+      if (!item.isMainThread || item.event.kind !== "turn_complete" || item.event.ttftMs === null) continue;
+      const rk = (item.turn ? turnToRoot.get(item.turn) : undefined) || item.rootTurn || item.turn;
+      if (rk && (rootTurnsWithGenTtft.has(rk) || seenFallbackRoots.has(rk))) continue;
+      if (item.turn && rootTurnsWithGenTtft.has(item.turn)) continue;
+      if (rk) seenFallbackRoots.add(rk);
+      const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
+      const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
+      genTimings.push({
+        timestamp: item.event.timestamp,
+        model: timingModel,
+        output: null,
+        durationMs: null,
+        ttftMs: item.event.ttftMs,
+        granularity: "turn",
+      });
+    }
+  }
+  data.timings = genTimings.length > 0 ? genTimings : turnTimings;
   data.turns = turns.size || null;
   data.quotas = [...quotas.values()];
   const latestQuota = data.quotas.slice().sort((a, b) => (a.observedAt ?? "").localeCompare(b.observedAt ?? "")).at(-1);
   for (const value of data.quotas) value.current = value === latestQuota;
+
+  const publishedWeights = data.context.request ? selectedContextWeights : (!awaitingPostCompactionPrompt ? frozenContextWeights : null);
+  if (publishedWeights && Object.keys(publishedWeights).length > 0) {
+    data.contextCategories = { weights: publishedWeights, exact: false };
+  }
   return data;
 }
 
@@ -616,15 +1292,61 @@ export class TelemetryReader {
       newestMs = Math.max(db?.mtimeMs ?? 0, wal?.mtimeMs ?? 0);
       data = await read(transcript, ["antigravity", db, wal], async (records) => {
         let generations = new Map<number, AntigravityGeneration>();
+        let latestGenRef: number | null = null;
         if (db) {
           try {
-            generations = await readAntigravityGenerations(db.path);
+            const dbData = await readAntigravityDbTelemetry(db.path);
+            generations = dbData.generations;
+            latestGenRef = dbData.latestGenRef;
           } catch {
             // The transcript is usable without database enrichment.
           }
         }
-        return parseAntigravity(records, id, generations);
+        return parseAntigravity(records, id, generations, db?.path ?? null, latestGenRef);
       });
+      if (!data && db) {
+        // Database-only Antigravity session (no transcript.jsonl): load latest native context snapshot independently.
+        seen?.add(db.path);
+        const cachedDb = this.files.get(db.path);
+        const dbSig = JSON.stringify([db.size, db.mtimeMs, wal?.size ?? 0, wal?.mtimeMs ?? 0, id, "antigravity-db-only"]);
+        if (cachedDb?.signature === dbSig) {
+          data = cachedDb.data;
+        } else {
+          try {
+            const dbData = await readAntigravityDbTelemetry(db.path);
+            const targetRef = dbData.latestGenRef;
+            let latestGen: AntigravityGeneration | null = null;
+            if (targetRef !== null) {
+              for (const gen of dbData.generations.values()) {
+                if (gen.genRef === targetRef) {
+                  latestGen = gen;
+                  break;
+                }
+              }
+            }
+            const breakdown = targetRef !== null ? await readAntigravityContextBreakdown(db.path, targetRef) : null;
+            // Use only measured field-4 prompt counts for the headline total; attach categories independently.
+            const measuredPromptTokens = latestGen?.nativePromptTokens ?? breakdown?.totalUsedTokens ?? null;
+            const hasBreakdown = Boolean(breakdown && Object.keys(breakdown.tokensByCategory).length > 0);
+            if (measuredPromptTokens !== null || (latestGen?.model ?? null) !== null || hasBreakdown) {
+              const dbOnly = empty();
+              dbOnly.context = {
+                request: null,
+                model: latestGen?.model ?? null,
+                window: null,
+                postTokens: measuredPromptTokens,
+              };
+              if (hasBreakdown && breakdown) {
+                dbOnly.contextCategories = { weights: breakdown.tokensByCategory, exact: breakdown.exact, nativeTokens: true };
+              }
+              data = dbOnly;
+              if (this.files.get(db.path) === cachedDb) this.files.set(db.path, { signature: dbSig, data: dbOnly });
+            }
+          } catch {
+            // Unreadable generation DB falls back to summary metadata if available.
+          }
+        }
+      }
       const meta = !session.isShell || transcript ? session.antigravityStatus : undefined;
       if (meta) {
         data = {
@@ -634,33 +1356,131 @@ export class TelemetryReader {
         };
       }
     }
-    if (data && (data.requests.length || data.timeline.length || data.quotas.length || data.context.window || data.context.model || data.toolTimeMs !== null)) {
+    if (
+      data &&
+      (data.requests.length ||
+        data.timeline.length ||
+        data.quotas.length ||
+        data.context.window ||
+        data.context.model ||
+        data.context.postTokens !== null ||
+        data.contextCategories !== null ||
+        data.toolTimeMs !== null)
+    ) {
       return { data, newestMs, antigravityTranscriptPath };
     }
     return { data: null, newestMs, antigravityTranscriptPath };
   }
 }
 
-function contextRole(role: string, model: string | null, row: Request | null, window: number | null, active: boolean, postTokens: number | null): ContextRoleSnapshot {
+function inferRoleKind(role: string, model: string | null, provider: ProviderId): ContextRoleKind {
+  const lowerRole = role.toLowerCase();
+  const lowerModel = (model ?? "").toLowerCase();
+  if (lowerRole === "subagent") return "subagent";
+  if (lowerRole === "advisor") return "advisor";
+  if (lowerRole.includes("plan") || lowerModel.includes("carbon")) return "planner";
+  if (lowerRole.includes("exec") || lowerModel.includes("neon") || lowerModel.includes("hydrogen")) return "executor";
+  return provider === "antigravity" ? "planner" : "main";
+}
+
+function contextRole(
+  role: string,
+  model: string | null,
+  row: Request | null,
+  window: number | null,
+  active: boolean,
+  postTokens: number | null,
+  provider: ProviderId,
+): ContextRoleSnapshot {
   const windowTokens = window ?? referenceContextWindow(model);
-  const usedTokens = row ? totalInput(row.tokens) : postTokens;
+  const usedTokens = postTokens ?? row?.contextUsedOverride ?? (row ? totalInput(row.tokens) : null);
   return {
-    role, model, active, windowTokens, usedTokens, windowEstimated: window === null && windowTokens !== null,
-    usedPercent: windowTokens && usedTokens !== null ? usedTokens / windowTokens * 100 : null,
-    cacheReadTokens: row?.tokens.cacheRead ?? null, newInputTokens: row?.tokens.input ?? null, updatedAt: row?.timestamp ?? null,
+    role,
+    roleKind: row?.roleKind ?? inferRoleKind(role, model, provider),
+    displayLabel: row?.displayLabel ?? null,
+    model,
+    active,
+    windowTokens,
+    usedTokens,
+    windowEstimated: window === null && windowTokens !== null,
+    usedPercent: windowTokens && usedTokens !== null ? (usedTokens / windowTokens) * 100 : null,
+    cacheReadTokens: row?.tokens.cacheRead ?? null,
+    newInputTokens: row?.tokens.input ?? null,
+    updatedAt: row?.timestamp ?? null,
   };
+}
+
+function buildContextCategories(
+  raw: ParsedTelemetry["contextCategories"],
+  usedTokens: number | null,
+  windowTokens: number | null,
+): ContextCategoryItem[] {
+  if (!raw) return [];
+  const positiveEntries = CONTEXT_CATEGORY_KEYS.map((key) => [key, raw.weights[key] ?? 0] as const).filter(
+    ([, val]) => Number.isFinite(val) && val > 0,
+  );
+  if (!positiveEntries.length) return [];
+  const sum = positiveEntries.reduce((acc, [, val]) => acc + val, 0);
+  if (sum <= 0) return [];
+  // Expose decoded native token counts even when the measured headline prompt total (f4) is absent.
+  if (usedTokens === null || usedTokens <= 0) {
+    if (!raw.nativeTokens) return [];
+    const out: ContextCategoryItem[] = [];
+    for (const [key, weight] of positiveEntries) {
+      const tokens = Math.round(weight);
+      if (tokens <= 0) continue;
+      out.push({
+        key,
+        tokens,
+        percentOfWindow: windowTokens && windowTokens > 0 ? (tokens / windowTokens) * 100 : null,
+        exact: false,
+      });
+    }
+    return out;
+  }
+  const unscaled = raw.exact && sum === usedTokens;
+  const allocated = unscaled ? null : allocateLargestRemainder(usedTokens, positiveEntries);
+  const out: ContextCategoryItem[] = [];
+  for (const [key, weight] of positiveEntries) {
+    const tokens = unscaled ? Math.round(weight) : (allocated?.get(key) ?? 0);
+    if (tokens <= 0) continue;
+    out.push({
+      key,
+      tokens,
+      percentOfWindow: windowTokens && windowTokens > 0 ? (tokens / windowTokens) * 100 : null,
+      exact: unscaled,
+    });
+  }
+  return out;
 }
 
 export function buildTelemetry(data: ParsedTelemetry, provider: ProviderId, state: SessionState, scannedAt: number): SessionContextStatus {
   const context = data.context;
-  const main = contextRole("main", context.model, context.request, context.window, true, context.postTokens);
+  const main = contextRole("main", context.model, context.request, context.window, true, context.postTokens, provider);
   const roles = new Map<string, Request>();
-  for (const row of data.requests) {
-    if (row.isError || row.role === "main" || row.role === "subagent" || totalInput(row.tokens) === null) continue;
-    const id = JSON.stringify([row.role, row.model]);
-    const prior = roles.get(id);
-    if (!prior || timeOrder(row, prior) >= 0) roles.set(id, row);
+  if (provider === "antigravity") {
+    for (const row of data.requests) {
+      if (row.isError || row.role === "main" || row.role === "subagent" || (row.contextUsedOverride ?? totalInput(row.tokens)) === null) continue;
+      const id = JSON.stringify([row.role, row.model]);
+      const prior = roles.get(id);
+      if (!prior || timeOrder(row, prior) >= 0) roles.set(id, row);
+    }
+  } else {
+    const distinct = new Map<string, Request>();
+    for (const row of data.requests) {
+      if (row.isError || !row.model || totalInput(row.tokens) === null) continue;
+      const rKey = row.isSubagent ? "subagent" : "main";
+      const id = JSON.stringify([rKey, row.model]);
+      const prior = distinct.get(id);
+      if (!prior || timeOrder(row, prior) >= 0) distinct.set(id, row);
+    }
+    if (distinct.size >= 2) {
+      for (const [id, row] of distinct) roles.set(id, row);
+    }
   }
+  const categories = buildContextCategories(data.contextCategories, main.usedTokens, main.windowTokens);
+  // Only report an auto-compact threshold when native telemetry or config provides it; never fabricate a percentage.
+  const autoCompactTokens: number | null = null;
   const timeline = [...data.timeline].sort(timeOrder);
   const timings = [...data.timings].sort(timeOrder);
   const usage = summarizeUsage(data.requests);
@@ -673,9 +1493,8 @@ export function buildTelemetry(data: ParsedTelemetry, provider: ProviderId, stat
     const { output, durationMs, granularity, ...rest } = timing;
     if (rest.ttftMs !== null) ttfts.push(rest.ttftMs);
     if (granularity === "generation" && durationMs !== null) modelTimeMs = (modelTimeMs ?? 0) + durationMs;
-    if (output === null || !durationMs) continue;
-    const tokensPerSec = output * 1_000 / durationMs;
-    if (!Number.isFinite(tokensPerSec)) continue;
+    const tokensPerSec = computeSpeed(output, durationMs);
+    if (tokensPerSec === null || !durationMs || output === null) continue;
     speedSum += tokensPerSec;
     peakSpeed = Math.max(peakSpeed ?? 0, tokensPerSec);
     speedSeries.push({ ...rest, index: speedSeries.length + 1, outputTokens: output, durationMs, granularity, tokensPerSec });
@@ -697,8 +1516,14 @@ export function buildTelemetry(data: ParsedTelemetry, provider: ProviderId, stat
       cacheReadTokens: main.cacheReadTokens, cacheWriteTokens: context.request?.tokens.cacheWrite ?? null, newInputTokens: main.newInputTokens,
       cacheReusePercent: main.cacheReadTokens !== null && main.usedTokens ? main.cacheReadTokens / main.usedTokens * 100 : null,
       compactionCount: data.compactions.length, compactions: data.compactions.slice(-100),
-      roles: [...roles.values()].map((row) => contextRole(row.role, row.model, row, null, row === context.request, null)),
-      latestModel: main.model, categoryBreakdownSupported: false,
+      roles: [...roles.values()].map((row) =>
+        contextRole(row.role, row.model, row, row === context.request ? context.window : (row.contextWindow ?? null), row === context.request, null, provider),
+      ),
+      latestModel: main.model,
+      categoryBreakdownSupported: categories.length > 0,
+      categories,
+      autoCompactTokens,
+      checkpointBufferTokens: null,
     },
     stats: {
       turns: data.turns, steps: data.steps, requests: usage.requests, tokens: usage.tokens, estimatedCostUsd: usage.costUsd,
@@ -723,11 +1548,18 @@ export function summarizeTelemetry(telemetry: SessionContextStatus): SessionTele
   };
 }
 
-async function parseAntigravity(read: ReadRecords, sessionId: string, generations: Map<number, AntigravityGeneration>): Promise<ParsedTelemetry> {
+async function parseAntigravity(
+  read: ReadRecords,
+  sessionId: string,
+  generations: Map<number, AntigravityGeneration>,
+  dbPath: string | null = null,
+  latestGenRef: number | null = null,
+): Promise<ParsedTelemetry> {
   const data = empty();
   const rows = new Map<string, { request: Request; step: number | null }>();
   const steps = new Set<number>();
   const turns = new Set<number | string>();
+  const fallbackWeights: Partial<Record<ContextCategoryKey, number>> = {};
   await read((o, line) => {
     const step = count(o.step_index);
     const at = timestamp(o.created_at ?? o.timestamp);
@@ -735,10 +1567,17 @@ async function parseAntigravity(read: ReadRecords, sessionId: string, generation
     if (o.type === "USER_INPUT") {
       turns.add(step ?? at ?? line);
       data.timeline.push(event("started", at, null));
+      addWeight(fallbackWeights, "user_messages", textLen(o.content));
+    } else if (o.type === "TOOL_RESULT" || o.source === "TOOL") {
+      addWeight(fallbackWeights, "tool_calls", textLen(o.content ?? o.result ?? o));
     }
     if (o.type !== "PLANNER_RESPONSE" || o.source !== "MODEL") {
       if (o.status === "ERROR") data.timeline.push(event("error", at, null, null, null, null, count(o.status_code)));
       return;
+    }
+    if (o.status === "DONE") {
+      addWeight(fallbackWeights, "agent_responses", textLen(o.content) + textLen(o.thinking));
+      if (Array.isArray(o.tool_calls) && o.tool_calls.length > 0) addWeight(fallbackWeights, "tool_calls", textLen(o.tool_calls));
     }
     const rawModel = str(o.model) || null;
     const isError = o.status === "ERROR";
@@ -753,6 +1592,7 @@ async function parseAntigravity(read: ReadRecords, sessionId: string, generation
   });
   const stepCounts = new Map<number, number>();
   for (const { step } of rows.values()) if (step !== null) stepCounts.set(step, (stepCounts.get(step) ?? 0) + 1);
+  let selectedGeneration: AntigravityGeneration | undefined;
   for (const { request: row, step } of rows.values()) {
     if (row.isError) {
       data.requests.push(row);
@@ -762,18 +1602,64 @@ async function parseAntigravity(read: ReadRecords, sessionId: string, generation
     // One steps row cannot establish which response to enrich when a step number was reused.
     const native = step !== null && stepCounts.get(step) === 1 ? generations.get(step) : undefined;
     const model = native?.model && !native.model.startsWith("native_model_") ? native.model : row.model ?? native?.model ?? null;
+    const transcriptInput = totalInput(row.tokens);
+    // When transcript omits either input_tokens or cache_read_tokens (incomplete cache split), prefer matched native prompt total for context.
+    const nativeFallback = !row.tokens.cacheSplitKnown && native?.nativePromptTokens != null ? native.nativePromptTokens : null;
     const enriched = request("antigravity", row.id, row.timestamp, model, row.tokens, {
-      role: row.role, rawModel: row.rawModel, generation: native, statusCode: row.statusCode, isError: false,
+      role: row.role,
+      rawModel: row.rawModel,
+      generation: native,
+      displayLabel: native?.tier ?? null,
+      contextUsedOverride: nativeFallback,
+      statusCode: row.statusCode,
+      isError: false,
     });
     data.requests.push(enriched);
     data.timeline.push(event("turn_complete", row.timestamp, model, "generation", native?.durationMs, native?.ttftMs));
     if (native) data.timings.push({ timestamp: row.timestamp, model, output: row.tokens.output,
       durationMs: native.durationMs, ttftMs: native.ttftMs, granularity: "generation" });
-    if (totalInput(row.tokens) !== null && (!data.context.request || timeOrder(enriched, data.context.request) >= 0)) {
-      data.context = { request: enriched, model, window: null, postTokens: null };
+    if ((transcriptInput !== null || nativeFallback !== null) && (!data.context.request || timeOrder(enriched, data.context.request) >= 0)) {
+      data.context = { request: enriched, model, window: null, postTokens: nativeFallback };
+      selectedGeneration = native;
     }
   }
   data.turns = turns.size || null;
   data.steps = steps.size || null;
+  const targetGenRef =
+    selectedGeneration?.genRef ??
+    (data.context.request === null ? latestGenRef : null);
+  let matchedBreakdown: AntigravityContextBreakdown | null = null;
+  if (dbPath && targetGenRef !== null) {
+    try {
+      matchedBreakdown = await readAntigravityContextBreakdown(dbPath, targetGenRef);
+    } catch {
+      matchedBreakdown = null;
+    }
+  }
+  let latestGen: AntigravityGeneration | null = null;
+  if (targetGenRef !== null) {
+    for (const gen of generations.values()) {
+      if (gen.genRef === targetGenRef) {
+        latestGen = gen;
+        break;
+      }
+    }
+  }
+  if (data.context.request === null) {
+    const measuredPromptTokens = latestGen?.nativePromptTokens ?? matchedBreakdown?.totalUsedTokens ?? null;
+    if (measuredPromptTokens !== null || (latestGen?.model ?? null) !== null) {
+      data.context = {
+        request: null,
+        model: latestGen?.model ?? data.context.model,
+        window: null,
+        postTokens: measuredPromptTokens,
+      };
+    }
+  }
+  if (matchedBreakdown && Object.keys(matchedBreakdown.tokensByCategory).length > 0) {
+    data.contextCategories = { weights: matchedBreakdown.tokensByCategory, exact: matchedBreakdown.exact, nativeTokens: true };
+  } else if (Object.keys(fallbackWeights).length > 0) {
+    data.contextCategories = { weights: fallbackWeights, exact: false };
+  }
   return data;
 }

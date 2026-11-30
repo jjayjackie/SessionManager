@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ActivityIndicator, Modal as NativeModal, Pressable, Text, View, useWindowDimensions, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
 import { PROVIDER_BRAND } from "./icons/brands";
 
@@ -29,6 +29,11 @@ export function toneColor(theme: PluginTheme, tone: Tone): string {
 
 export function providerBrandColor(provider: ProviderId): string {
   return PROVIDER_BRAND[provider].color;
+}
+
+/** Returns the active provider's brand color when scoped to one agent, or the host theme accent for "all". */
+export function activeAccentColor(theme: PluginTheme, provider: ProviderFilter): string {
+  return provider === "all" ? theme.colors.accent : providerBrandColor(provider);
 }
 
 /** Renders the official SVG brand logo for Claude Code, Codex, or Antigravity. */
@@ -237,33 +242,95 @@ export interface SelectOption<V extends string> {
   hint?: string;
 }
 
-/** A labelled industrial selector that opens a Paseo modal (bottom sheet on compact layouts). */
+/** A labelled industrial selector that opens an anchored dropdown menu directly under its button. */
 export function Select<V extends string>({
   theme,
   label,
   value,
+  displayValue,
   options,
   onChange,
   compact,
   highlighted,
+  accentColor,
 }: {
   theme: PluginTheme;
   label: string;
   value: V;
+  displayValue?: string;
   options: readonly SelectOption<V>[];
   onChange(value: V): void;
   compact?: boolean;
   highlighted?: boolean;
+  accentColor?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [anchor, setAnchor] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  const triggerRef = useRef<View | null>(null);
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
   const c = theme.colors;
+  const accent = accentColor ?? c.accent;
   const current = options.find((option) => option.value === value);
+  const shownText = displayValue ?? current?.label ?? "";
+
+  const filteredOptions = useMemo(() => {
+    const term = filter.trim().toLowerCase();
+    if (!term) return options;
+    return options.filter(
+      (option) =>
+        option.label.toLowerCase().includes(term) ||
+        option.value.toLowerCase().includes(term) ||
+        (option.hint ? option.hint.toLowerCase().includes(term) : false),
+    );
+  }, [filter, options]);
+
+  const openMenu = () => {
+    setFilter("");
+    const node = triggerRef.current;
+    if (node && typeof node.measureInWindow === "function") {
+      node.measureInWindow((x, y, width, height) => {
+        if (Number.isFinite(x) && Number.isFinite(y) && (width > 0 || height > 0)) {
+          setAnchor({ x, y, width, height });
+        } else {
+          setAnchor(null);
+        }
+        setOpen(true);
+      });
+    } else {
+      setAnchor(null);
+      setOpen(true);
+    }
+  };
+
+  const maxAllowedWidth = Math.min(340, Math.max(180, winWidth - 16));
+  const menuWidth = Math.min(maxAllowedWidth, Math.max(anchor?.width ?? 0, 220));
+  const menuLeft = anchor
+    ? Math.max(8, Math.min(anchor.x, Math.max(8, winWidth - menuWidth - 8)))
+    : Math.max(8, Math.round((winWidth - menuWidth) / 2));
+  const viewportMaxHeight = Math.max(80, winHeight - 16);
+  const spaceBelow = anchor ? Math.max(0, winHeight - (anchor.y + anchor.height) - 12) : viewportMaxHeight;
+  const spaceAbove = anchor ? Math.max(0, anchor.y - 12) : 0;
+  const tightViewport = Boolean(anchor && Math.max(spaceBelow, spaceAbove) < 120);
+  const flipAbove = Boolean(anchor && !tightViewport && spaceBelow < 200 && spaceAbove > spaceBelow);
+  const availableSpace = !anchor || tightViewport ? viewportMaxHeight : flipAbove ? spaceAbove : spaceBelow;
+  const menuMaxHeight = Math.min(320, availableSpace);
+  const menuTop = !anchor
+    ? Math.max(8, Math.round((winHeight - menuMaxHeight) / 2))
+    : tightViewport
+      ? 8
+      : flipAbove
+        ? undefined
+        : anchor.y + anchor.height + 4;
+  const menuBottom = anchor && !tightViewport && flipAbove ? Math.max(8, winHeight - anchor.y + 4) : undefined;
+
   return (
-    <>
+    <View ref={triggerRef} collapsable={false}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`${label}: ${current?.label ?? ""}`}
-        onPress={() => setOpen(true)}
+        accessibilityLabel={`${label}: ${shownText}`}
+        accessibilityState={{ expanded: open }}
+        onPress={openMenu}
         style={({ pressed }) => ({
           minHeight: compact ? 28 : 32,
           flexDirection: "row",
@@ -272,56 +339,117 @@ export function Select<V extends string>({
           paddingHorizontal: 8,
           borderRadius: 5,
           borderWidth: 1,
-          borderColor: highlighted ? c.accent : c.border,
-          backgroundColor: highlighted ? c.surface2 : c.surface1,
+          borderColor: open || highlighted ? accent : c.border,
+          backgroundColor: open || highlighted ? c.surface2 : c.surface1,
           opacity: pressed ? 0.75 : 1,
-          maxWidth: 240,
+          maxWidth: 260,
         })}
       >
         <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{label}</Text>
         <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
-          {current?.label ?? ""}
+          {shownText}
         </Text>
-        <Icon name="ChevronDown" size={13} color={c.foregroundMuted} />
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? accent : c.foregroundMuted} />
       </Pressable>
-      <Modal title={label} open={open} onOpenChange={setOpen}>
-        <Modal.Content contentContainerStyle={{ padding: 8, gap: 2 }}>
-          {options.map((option) => {
-            const active = option.value === value;
-            return (
-              <Pressable
-                key={option.value}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                }}
-                style={({ pressed }) => ({
+      <NativeModal visible={open} transparent animationType="none" onRequestClose={() => setOpen(false)}>
+        <View style={{ flex: 1 }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={label}
+            onPress={() => setOpen(false)}
+            style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0 }}
+          />
+          <View
+            style={{
+              position: "absolute",
+              left: menuLeft,
+              top: menuTop,
+              bottom: menuBottom,
+              width: menuWidth,
+              maxHeight: menuMaxHeight,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: c.border,
+              backgroundColor: c.surface1,
+              overflow: "hidden",
+              elevation: 8,
+            }}
+          >
+            {options.length > 8 ? (
+              <View
+                style={{
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 9,
-                  borderRadius: 5,
-                  backgroundColor: active ? c.surface2 : pressed ? c.surface1 : "transparent",
-                })}
+                  gap: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderBottomWidth: 1,
+                  borderBottomColor: c.border,
+                  backgroundColor: c.surface0,
+                }}
               >
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: active ? "700" : "400" }}>{option.label}</Text>
-                  {option.hint ? (
-                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace" }}>
-                      {option.hint}
-                    </Text>
-                  ) : null}
-                </View>
-                {active ? <Icon name="Check" size={15} color={c.accent} /> : null}
-              </Pressable>
-            );
-          })}
-        </Modal.Content>
-      </Modal>
-    </>
+                <Icon name="Search" size={12} color={c.foregroundMuted} />
+                <TextInput
+                  value={filter}
+                  onChangeText={setFilter}
+                  placeholder={label}
+                  placeholderTextColor={c.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={{ flex: 1, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
+                />
+                {filter ? (
+                  <Pressable accessibilityRole="button" onPress={() => setFilter("")} hitSlop={6}>
+                    <Icon name="X" size={12} color={c.foregroundMuted} />
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+            <ScrollView
+              keyboardShouldPersistTaps="handled"
+              style={{ maxHeight: Math.max(44, options.length > 8 ? menuMaxHeight - 38 : menuMaxHeight) }}
+              contentContainerStyle={{ padding: 4, gap: 2 }}
+            >
+              {filteredOptions.map((option) => {
+                const active = option.value === value;
+                return (
+                  <Pressable
+                    key={option.value}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => {
+                      onChange(option.value);
+                      setOpen(false);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 9,
+                      paddingVertical: 7,
+                      borderRadius: 4,
+                      backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
+                    })}
+                  >
+                    <View style={{ flex: 1, gap: 1 }}>
+                      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12.5, fontWeight: active ? "700" : "400" }}>
+                        {option.label}
+                      </Text>
+                      {option.hint ? (
+                        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+                          {option.hint}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {active ? <Icon name="Check" size={14} color={accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </NativeModal>
+    </View>
   );
 }
 
@@ -490,6 +618,7 @@ export const SearchBox = memo(function SearchBox({
   clearLabel,
   resetToken,
   onCommit,
+  accentColor,
 }: {
   theme: PluginTheme;
   compact: boolean;
@@ -497,9 +626,11 @@ export const SearchBox = memo(function SearchBox({
   clearLabel: string;
   resetToken: number;
   onCommit(value: string): void;
+  accentColor?: string;
 }) {
   const [draft, setDraft] = useState("");
   const c = theme.colors;
+  const accent = accentColor ?? c.accent;
 
   useEffect(() => {
     if (resetToken > 0) setDraft("");
@@ -524,7 +655,7 @@ export const SearchBox = memo(function SearchBox({
         paddingHorizontal: 10,
         borderRadius: 5,
         borderWidth: 1,
-        borderColor: draft ? c.accent : c.border,
+        borderColor: draft ? accent : c.border,
         backgroundColor: c.surface1,
       }}
     >

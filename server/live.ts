@@ -39,6 +39,21 @@ async function readJson(path: string): Promise<unknown> {
   }
 }
 
+function parseSummaryTimestampMs(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("0001-01-01")) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n > 0 ? (n > 1e12 ? n : n * 1000) : null;
+  }
+  const parsed = Date.parse(trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T"));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 /** Session IDs owned by live native processes under one provider directory. */
 export async function liveSessionIds(rootPath: string, provider: ProviderId = "claude", alive: AliveCheck = processAlive): Promise<Set<string>> {
   const result = new Set<string>();
@@ -60,20 +75,40 @@ export async function liveSessionIds(rootPath: string, provider: ProviderId = "c
   }
 
   if (provider === "antigravity") {
-    const [convNames, rows] = await Promise.all([
+    const dbPath = join(rootPath, "conversation_summaries.db");
+    const [convNames, rowsWithTime] = await Promise.all([
       readdir(join(rootPath, "conversations")).catch(() => [] as string[]),
       querySqliteReadOnly(
-        join(rootPath, "conversation_summaries.db"),
-        "SELECT conversation_id, status, not_fully_idle FROM conversation_summaries WHERE not_fully_idle = 1 OR status LIKE '%RUNNING%' OR status LIKE '%WAITING%'",
+        dbPath,
+        "SELECT conversation_id, status, not_fully_idle, last_modified_time FROM conversation_summaries WHERE not_fully_idle = 1 OR status LIKE '%RUNNING%' OR status LIKE '%WAITING%'",
       ),
     ]);
+    // Fall back to legacy summary tables that omit `last_modified_time`.
+    const rows =
+      rowsWithTime ??
+      (await querySqliteReadOnly(
+        dbPath,
+        "SELECT conversation_id, status, not_fully_idle FROM conversation_summaries WHERE not_fully_idle = 1 OR status LIKE '%RUNNING%' OR status LIKE '%WAITING%'",
+      ));
+    const walLive = new Set<string>();
     for (const name of convNames) {
       const match = /^(.+)\.db-(?:wal|shm)$/.exec(name);
-      if (match) result.add(match[1]);
+      if (match) {
+        walLive.add(match[1]);
+        result.add(match[1]);
+      }
     }
     if (rows) {
+      const staleCutoff = Date.now() - 10 * 60_000;
       for (const row of rows) {
-        if (typeof row.conversation_id === "string" && row.conversation_id) result.add(row.conversation_id);
+        if (typeof row.conversation_id !== "string" || !row.conversation_id) continue;
+        if (walLive.has(row.conversation_id)) {
+          result.add(row.conversation_id);
+          continue;
+        }
+        const parsedMs = parseSummaryTimestampMs(row.last_modified_time);
+        if (parsedMs !== null && parsedMs < staleCutoff) continue;
+        result.add(row.conversation_id);
       }
     }
     return result;
