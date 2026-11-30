@@ -440,6 +440,8 @@ export async function scanCodexExtensions(
     projToml && Array.isArray(asTable(projToml.data.skills).config)
       ? (asTable(projToml.data.skills).config as unknown[])
       : [];
+  const seenSkillIds = new Set<string>();
+  const seenSkillPaths = new Set<string>();
 
   const addSkills = (
     skills: SkillDiskEntry[],
@@ -450,10 +452,15 @@ export async function scanCodexExtensions(
     projPath: string | null,
   ) => {
     for (const sk of skills) {
+      const id = `codex:skill:${scope}:${sk.dirName}`;
+      const pathKey = `${targetConfigPath}\0${sk.skillMdReal}`;
+      if (seenSkillIds.has(id) || seenSkillPaths.has(pathKey)) continue;
+      seenSkillIds.add(id);
+      seenSkillPaths.add(pathKey);
       const enabled = evaluateCodexSkillEnabled(effectiveConfigs, sk);
       entries.push({
         item: {
-          id: `codex:skill:${scope}:${sk.dirName}`,
+          id,
           provider: "codex",
           kind: "skill",
           name: sk.name,

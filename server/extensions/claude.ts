@@ -621,11 +621,14 @@ export async function scanClaudeExtensions(
   // ---------------------------------------------------------------------------
   // 3. Claude Code Standalone Skills
   // ---------------------------------------------------------------------------
+  const seenGlobalSkillIds = new Set<string>();
   for (const sk of activeGlobalSkills) {
+    const id = `claude:skill:global:${sk.dirName}`;
+    seenGlobalSkillIds.add(id);
     const rev = hashStrings(["enabled", sk.dir]);
     entries.push({
       item: {
-        id: `claude:skill:global:${sk.dirName}`,
+        id,
         provider: "claude",
         kind: "skill",
         name: sk.name || sk.dirName,
@@ -660,11 +663,14 @@ export async function scanClaudeExtensions(
   }));
   for (const { stashed, parsed } of stashedParsed) {
     const dirName = stashed.meta.name;
+    const id = `claude:skill:global:${dirName}`;
+    if (seenGlobalSkillIds.has(id)) continue;
+    seenGlobalSkillIds.add(id);
     const targetDir = join(globalSkillsRoot, dirName);
     const rev = hashStrings(["disabled", targetDir]);
     entries.push({
       item: {
-        id: `claude:skill:global:${dirName}`,
+        id,
         provider: "claude",
         kind: "skill",
         name: parsed?.name || dirName,

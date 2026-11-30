@@ -1,16 +1,17 @@
-SessionManager 0.3.4 for Paseo: agent-scoped extension counts, unified actionability sorting, fixed parent-plugin navigation, persistent tab/filter memory, and comprehensive server + client performance optimization.
+SessionManager 0.4.0 for Paseo: multi-agent Usage Analytics, live & historical `/context` + `/status` session telemetry, zero-dependency telemetry parsers, and extension deduplication + scroll stability fixes.
 
-- **Agent-scoped counts in Extensions**:
-  - Selecting a specific agent (`Claude Code`, `Codex`, or `Antigravity`) in `ProviderBar` now updates Band 2 (`TelemetryStrip`) and Band 3 Row 2 (`KindBar`: `All`, `Skills`, `MCP`, `Plugins`) plus the list header totals to reflect that agent's breakdown, while `ProviderBar` continues showing host-wide per-agent counts.
-- **Unified tiered sorting across Skills, MCP, Plugins, and All**:
-  - Added shared `compareExtensionItems` ordering: Enabled Project/Local → Enabled Global → Enabled Built-in (toggleable then read-only) → Disabled Project/Local → Disabled Global → Disabled Built-in → Other Read-only → Plugin-bundled non-toggleable items (clustered cleanly by parent plugin, enabled before disabled).
-- **Fixed "Inspect plugin" (`查看所属插件`) navigation**:
-  - Clicking **Inspect plugin** (or the parent plugin link) on any plugin-bundled Skill or MCP now automatically relaxes conflicting filters (`kind`, `status`, `search`, `provider`), switches to the parent plugin, jumps pagination to its page, and opens its inspector with the toggle switch immediately.
-- **Persistent tab & view memory (`会话 | 扩展 | 回收站`)**:
-  - Added guarded browser-storage persistence (`client/web.ts`) paired with per-host in-memory state so switching away from SessionManager or reloading Paseo remembers the active top tab (`Sessions` / `Extensions` / `Trash`) as well as Sessions, Extensions, and Trash filter selections.
-- **Comprehensive end-to-end performance optimization**:
-  - **Extensions**: Single-fetch `(hostId, projectPath)` query with 0ms client-side filtering/sorting/pagination (50 rows/page), stat-validated server scan cache with in-flight deduplication, single-provider partial cache refresh on `toggle()`, single-read `Buffer` hashing (eliminating double reads of `~/.claude.json`, `config.toml`, etc.), and `mapConcurrent` across plugin/skill/backup scanners.
-  - **Sessions & Liveness**: Single-open SQLite batch queries (`querySqliteReadOnlyBatch`), parallelized `conversation_metadata.json` + `history.jsonl` `(mtimeMs, size)` caching, concurrent `paseoAgents` with per-file stat cache, parallel Claude discovery & directory size measurement, O(1) `indexedByKey` lookup, and paused 30s `Sessions` polling while viewing `Extensions` or `Trash`.
+- **Multi-agent Usage Analytics (`Usage` / `用量` tab, `sm.usage.query`)**:
+  - Cross-agent request and token analytics across Claude Code, Codex, and Antigravity, accessible from the top navigation bar, Command Center (`⌘K` / `Ctrl+K`), or per-session drill-down buttons.
+  - KPI summary cards for static reference API cost, deduplicated requests, total tokens, and cache hit rate, paired with an interactive Bar / By-App Stacked trend chart (Auto, Hourly, Daily, Weekly buckets) and Model / Application distribution bars.
+  - Paginated drill-down tables (`Request logs` with expandable token, TTFT, and latency details, plus `Vendors`, `Models`, and `Projects`) and single-session usage filtering.
+- **Live & Historical `/context` + `/status` Session Telemetry**:
+  - Redesigned session inspector with segmented sub-tabs (`Context & Status` · `Conversation` · `Files & Meta`), compact status pill strip, and adaptive polling while inspecting running/recent sessions.
+  - Context window composition bar (`Cached context`, `Cache write`, `New input`, `Remaining space`) with multi-orchestrator model breakdown for Antigravity, generation/turn `tok/s` speed sparkline, TTFT & model/tool timing, observed local rate-limit quota windows (credentials are never read and external billing APIs are never queried), and a compaction/status timeline.
+  - Inline session-row indicators showing active model, context window `%`, compact token total, and compaction count.
+- **Zero-dependency Multi-agent Telemetry Parsers**:
+  - Streaming Claude JSONL deduplication (`message.id` + `requestId`) with subagent rollups, Codex cumulative/legacy `token_count` delta reconstruction + `rate_limits` snapshots, and zero-dependency protobuf wire-format decoding (`server/antigravity-protobuf.ts`) for Antigravity `conversations/<id>.db` (`steps.metadata`, `gen_metadata.data`, `model_Context`) with `(mtimeMs, size)` incremental caching.
+- **Extension Deduplication & ScrollView Stability**:
+  - Canonical path and ID deduplication across active, stashed, symlinked, and global/project skill & plugin registrations (`claude`, `codex`, `antigravity`), plus scoped `ScrollView` re-keying across Sessions, Extensions, and Trash views to eliminate stale view retention.
 
 Install: `paseo plugin add git:jjayjackie/SessionManager`, or extract the archive below on the daemon machine and run `paseo plugin install <path>`.
 Verify downloads with `SHA256SUMS.txt`.

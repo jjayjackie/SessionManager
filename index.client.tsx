@@ -36,6 +36,16 @@ export default function contribute(client: PluginClientContext) {
       },
     }),
     client.addCommandCenterItem({
+      id: "open-usage-analytics",
+      title: messages.message("app.openUsage"),
+      icon: "BarChart3",
+      context: "global",
+      keywords: ["usage", "tokens", "cost", "stats", "analytics", "ccswitch", "claude", "codex", "antigravity", "agy", "用量", "统计", "成本", "缓存"],
+      onSelect({ openScreen }) {
+        openScreen({ screenId: SCREEN, params: { tab: "usage" } });
+      },
+    }),
+    client.addCommandCenterItem({
       id: "open-extensions-manager",
       title: messages.message("app.openExtensions"),
       icon: "Blocks",

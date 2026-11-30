@@ -59,6 +59,8 @@ export interface AntigravityMeta {
   agentName: string;
   internal: boolean;
   running: boolean;
+  inSummariesDb?: boolean;
+  nativeStatus?: { updatedAt: string | null; state: "running" | "idle" | "unknown" };
   ftsUserBody: string;
 }
 
@@ -234,15 +236,24 @@ async function readMetadataJsonCached(rootReal: string): Promise<Record<string, 
 async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataResult> {
   const result = new Map<string, AntigravityMeta>();
   const dbPath = join(rootReal, "conversation_summaries.db");
-  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [
+  const ftsSql = "SELECT conversation_id, user_body FROM conversations_fts WHERE user_body IS NOT NULL AND user_body != ''";
+  let { results, failed } = await querySqliteReadOnlyBatch(dbPath, [
     "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, not_fully_idle, project_id, agent_name FROM conversation_summaries",
-    "SELECT conversation_id, user_body FROM conversations_fts WHERE user_body IS NOT NULL AND user_body != ''",
+    ftsSql,
   ]);
+  if (failed) {
+    ({ results, failed } = await querySqliteReadOnlyBatch(dbPath, [
+      "SELECT conversation_id, step_count, last_modified_time, status, not_fully_idle FROM conversation_summaries",
+      ftsSql,
+    ]));
+  }
   const [rows, ftsRows] = results;
   if (rows) {
     for (const row of rows) {
       const id = str(row.conversation_id);
       if (!id) continue;
+      const status = str(row.status);
+      const running = isRunningStatus(status, row.not_fully_idle);
       result.set(id, {
         title: str(row.title),
         preview: str(row.preview),
@@ -252,7 +263,12 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
         projectId: str(row.project_id),
         agentName: str(row.agent_name),
         internal: false,
-        running: isRunningStatus(str(row.status), row.not_fully_idle),
+        running,
+        inSummariesDb: true,
+        nativeStatus: {
+          updatedAt: parseTimestamp(row.last_modified_time),
+          state: running ? "running" : /(?:^|_)IDLE$/i.test(status) ? "idle" : "unknown",
+        },
         ftsUserBody: "",
       });
     }
@@ -278,6 +294,7 @@ async function readSummariesDb(rootReal: string): Promise<AntigravityMetadataRes
           agentName: "",
           internal: false,
           running: false,
+          inSummariesDb: true,
           ftsUserBody: clip(body, MAX_PROMPT),
         });
       }
@@ -308,6 +325,8 @@ export async function readAntigravityMetadataDetailed(rootReal: string): Promise
       agentName: str(summary.AgentName) || existing?.agentName || "",
       internal: Boolean(summary.Internal),
       running: existing?.running ?? false,
+      inSummariesDb: existing?.inSummariesDb ?? false,
+      nativeStatus: existing?.nativeStatus,
       ftsUserBody: existing?.ftsUserBody ?? "",
     });
   }

@@ -94,10 +94,13 @@ export function TrashView({ theme, hostId, compact }: Props) {
     () => entries.slice(safePage * TRASH_PAGE_SIZE, (safePage + 1) * TRASH_PAGE_SIZE),
     [entries, safePage],
   );
+  const listRenderKey = `${hostId}:${provider}:${safePage}`;
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [safePage]);
+    if (listRenderKey || search) {
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
+  }, [listRenderKey, search]);
 
   const changeProvider = useCallback((next: ProviderFilter) => {
     setProvider(next);
@@ -329,22 +332,24 @@ export function TrashView({ theme, hostId, compact }: Props) {
             </Text>
             {pager}
           </View>
-          <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+          <ScrollView key={listRenderKey} ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
             {pageEntries.length ? (
-              pageEntries.map((entry) => (
-                <TrashRow
-                  key={entry.trashId}
-                  theme={theme}
-                  compact={compact}
-                  entry={entry}
-                  locale={locale}
-                  selected={selected.has(entry.trashId)}
-                  busy={busy}
-                  onToggle={toggle}
-                  onRestore={onRestoreRow}
-                  onPurge={onPurgeRow}
-                />
-              ))
+              <View key={`${listRenderKey}:${search}`}>
+                {pageEntries.map((entry) => (
+                  <TrashRow
+                    key={`${entry.provider}:${entry.trashId}`}
+                    theme={theme}
+                    compact={compact}
+                    entry={entry}
+                    locale={locale}
+                    selected={selected.has(entry.trashId)}
+                    busy={busy}
+                    onToggle={toggle}
+                    onRestore={onRestoreRow}
+                    onPurge={onPurgeRow}
+                  />
+                ))}
+              </View>
             ) : (
               <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
                 <Icon name="Trash" size={26} color={c.foregroundMuted} />

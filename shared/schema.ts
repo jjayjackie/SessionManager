@@ -1,14 +1,17 @@
 import { z } from "zod";
+import {
+  ProviderCountsSchema, ProviderFilterSchema, ProviderSchema, PROVIDERS, SessionContextStatusSchema,
+  SessionStateSchema, SessionTelemetrySummarySchema,
+} from "./usage-schema";
+
+export { ProviderCountsSchema, ProviderFilterSchema, ProviderSchema, PROVIDERS, SessionStateSchema };
 
 /**
  * Language-neutral data exchanged between the daemon-side scanner and the app.
  * Every human-readable label is translated on the client; the server only sends codes.
  */
 
-export const PROVIDERS = ["claude", "codex", "antigravity"] as const;
-export const ProviderSchema = z.enum(PROVIDERS);
 export type ProviderId = z.infer<typeof ProviderSchema>;
-export const ProviderFilterSchema = z.enum(["all", ...PROVIDERS]);
 export type ProviderFilter = z.infer<typeof ProviderFilterSchema>;
 
 /** Why an action on a session or trash entry did not happen. */
@@ -32,7 +35,6 @@ export const WarningSchema = z.object({
 });
 export type ScanWarning = z.infer<typeof WarningSchema>;
 
-export const SessionStateSchema = z.enum(["running", "recent", "idle"]);
 export type SessionState = z.infer<typeof SessionStateSchema>;
 export const HealthSchema = z.enum(["ok", "damaged", "empty"]);
 export type Health = z.infer<typeof HealthSchema>;
@@ -67,6 +69,7 @@ export const SessionSummarySchema = z.object({
   snippet: z.string().nullable(),
   /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
   isShell: z.boolean().default(false),
+  telemetry: SessionTelemetrySummarySchema.nullable().default(null),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -94,11 +97,6 @@ export const RootSchema = z.object({
 });
 export type RootInfo = z.infer<typeof RootSchema>;
 
-export const ProviderCountsSchema = z.object({
-  claude: z.number(),
-  codex: z.number(),
-  antigravity: z.number(),
-});
 export type ProviderCounts = z.infer<typeof ProviderCountsSchema>;
 
 export const StatsSchema = z.object({
@@ -215,6 +213,7 @@ export const DetailOutputSchema = z.object({
   duplicateUuids: z.number(),
   preview: z.array(PreviewMessageSchema),
   blocked: ReasonCodeSchema.nullable(),
+  telemetry: SessionContextStatusSchema.nullable().default(null),
 });
 export type DetailOutput = z.infer<typeof DetailOutputSchema>;
 

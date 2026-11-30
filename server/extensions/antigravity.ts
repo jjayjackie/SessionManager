@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionMeta, ExtensionWarning } from "../../shared/extensions-schema";
 import { clip } from "../../shared/format";
@@ -257,7 +257,7 @@ export async function scanAntigravityExtensions(
     for (const sk of bundledSkills) {
       group.push({
         item: {
-          id: `antigravity:skill:plugin:${pluginDirName}:${sk.dirName}`,
+          id: `antigravity:skill:plugin:${root.scope}:${pluginDirName}:${sk.dirName}`,
           provider: "antigravity",
           kind: "skill",
           name: `${pluginDirName}:${sk.name}`,
@@ -286,7 +286,7 @@ export async function scanAntigravityExtensions(
       const mVal = asRecord(bundledMcpServers[mName]);
       group.push({
         item: {
-          id: `antigravity:mcp:plugin:${pluginDirName}:${mName}`,
+          id: `antigravity:mcp:plugin:${root.scope}:${pluginDirName}:${mName}`,
           provider: "antigravity",
           kind: "mcp",
           name: mName,
@@ -603,5 +603,20 @@ export async function scanAntigravityExtensions(
     }
   }
 
-  return { entries, warnings, allowedParents };
+  const skillPaths = new Set<string>();
+  const unique = await mapConcurrent(entries, 16, async (entry) => ({
+    entry,
+    path: entry.item.kind === "skill" ? await realpath(entry.item.sourcePath).catch(() => entry.item.sourcePath) : null,
+  }));
+  return {
+    entries: unique.flatMap(({ entry, path }) => {
+      // A project registration has a different toggle target from the global installation.
+      const key = path === null ? null : JSON.stringify([entry.item.projectPath, path]);
+      if (key === null) return [entry];
+      if (skillPaths.has(key)) return [];
+      skillPaths.add(key);
+      return [entry];
+    }),
+    warnings, allowedParents,
+  };
 }

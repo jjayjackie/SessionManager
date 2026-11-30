@@ -9,12 +9,14 @@ import {
   listTrash,
   previewDelete,
   purgeTrash,
+  queryUsage,
   restoreTrash,
   sessionDetail,
 } from "../shared/contracts";
 import type { ExtensionListOutput } from "../shared/extensions-schema";
 import { hostKey } from "../shared/format";
 import type { ListInput, OperationResult, PreviewItem, PreviewOutput } from "../shared/schema";
+import type { UsageInput, UsageOutput } from "../shared/usage-schema";
 
 /**
  * Query hooks. Paseo gives each host its own query client; keys still start with the host ID so
@@ -82,13 +84,21 @@ export function useRefresh(hostId: string, input: ListInput) {
   });
 }
 
-export function useSessionDetail(hostId: string, key: string | null) {
+export function useSessionDetail(hostId: string, key: string | null, active = true) {
   const detail = useRpc(sessionDetail);
   return useQuery({
     queryKey: hostKey(hostId, "detail", key),
     queryFn: () => detail({ key: key ?? "" }),
     enabled: Boolean(key),
     staleTime: 10_000,
+    refetchInterval: (query) => {
+      if (!active) return false;
+      const state = query.state.data?.session.state;
+      if (state === "running") return 5_000;
+      if (state === "recent") return 15_000;
+      if (state === "idle") return 30_000;
+      return false;
+    },
     retry: 1,
   });
 }
@@ -185,13 +195,17 @@ export function usePurge(hostId: string) {
   });
 }
 
-/** Unified fetch status and refresh dispatchers for Extensions and Trash tabs from the shared top bar. */
+/** Unified fetch status and refresh dispatchers for Usage, Extensions, and Trash tabs from the shared top bar. */
 export function useTabFetchState(hostId: string) {
   const client = useQueryClient();
   const extListRpc = useRpc(listExtensions);
+  const usageRpc = useRpc(queryUsage);
   const [extRefreshing, setExtRefreshing] = useState(false);
+  const [usageRefreshing, setUsageRefreshing] = useState(false);
   const extQueryFetching = useIsFetching({ queryKey: hostKey(hostId, "extensions") }) > 0;
+  const usageQueryFetching = useIsFetching({ queryKey: hostKey(hostId, "usage") }) > 0;
   const extFetching = extRefreshing || extQueryFetching;
+  const usageFetching = usageRefreshing || usageQueryFetching;
   const trashFetching = useIsFetching({ queryKey: hostKey(hostId, "trash") }) > 0;
 
   const refreshExtensions = useCallback(() => {
@@ -223,9 +237,37 @@ export function useTabFetchState(hostId: string) {
     })();
   }, [client, extListRpc, hostId]);
 
+  const refreshUsage = useCallback(() => {
+    setUsageRefreshing(true);
+    void (async () => {
+      try {
+        const active = client.getQueriesData<UsageOutput>({
+          queryKey: hostKey(hostId, "usage"),
+          type: "active",
+        });
+        if (active.length === 0) {
+          await client.refetchQueries({ queryKey: hostKey(hostId, "usage"), type: "active" });
+        } else {
+          await Promise.all(
+            active.map(async ([queryKey]) => {
+              const rawInput = (queryKey as readonly unknown[])[3];
+              const input = rawInput && typeof rawInput === "object" ? (rawInput as UsageInput) : {};
+              const fresh = await usageRpc({ ...input, refresh: true });
+              client.setQueryData(queryKey, fresh);
+            }),
+          );
+        }
+      } catch {
+        await client.refetchQueries({ queryKey: hostKey(hostId, "usage"), type: "active" });
+      } finally {
+        setUsageRefreshing(false);
+      }
+    })();
+  }, [client, hostId, usageRpc]);
+
   const refreshTrash = useCallback(() => {
     void client.refetchQueries({ queryKey: hostKey(hostId, "trash"), type: "active" });
   }, [client, hostId]);
 
-  return { extFetching, trashFetching, refreshExtensions, refreshTrash };
+  return { extFetching, usageFetching, trashFetching, refreshExtensions, refreshUsage, refreshTrash };
 }

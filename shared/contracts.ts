@@ -22,12 +22,14 @@ import {
   RestoreInputSchema,
   TrashListOutputSchema,
 } from "./schema";
+import { UsageOutputSchema, UsageQueryInputSchema } from "./usage-schema";
 
 /**
  * Plugin RPCs. Paseo routes each call to the daemon of the host selected in the screen header,
  * so every scan, read, delete, restore, and extension toggle runs on that host.
  */
 export const listSessions = defineRpc({ name: "sm.sessions.list", input: ListInputSchema, output: ListOutputSchema });
+export const queryUsage = defineRpc({ name: "sm.usage.query", input: UsageQueryInputSchema, output: UsageOutputSchema });
 
 export const listSessionKeys = defineRpc({ name: "sm.sessions.keys", input: ListInputSchema, output: MatchingKeysOutputSchema });
 

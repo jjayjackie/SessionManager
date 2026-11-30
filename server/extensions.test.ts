@@ -50,6 +50,53 @@ async function makeSandbox(): Promise<{
 }
 
 describe("ExtensionManager (Claude Code, Codex, Antigravity)", () => {
+  it("lists one row per skill across active, stashed and canonical registrations", async () => {
+    const sb = await makeSandbox();
+    try {
+      const skill = "---\nname: shared-skill\n---\n# Sample skill\n";
+      const claude = join(sb.paths.claudeDir, "skills", "shared-skill");
+      const stashed = join(sb.paths.paseoHome, "plugin-data", "session-manager", "disabled-skills", "claude", "global", "shared-skill");
+      await writeDeep(join(claude, "SKILL.md"), skill);
+      await writeDeep(join(stashed, "skill", "SKILL.md"), skill);
+      await writeDeep(join(stashed, "meta.json"), JSON.stringify({ name: "shared-skill", originalDir: claude }));
+
+      const agySkills = join(sb.paths.antigravityConfigDir, "skills");
+      const agyAlias = join(sb.paths.antigravityCliDir, "skills");
+      await writeDeep(join(agySkills, "shared-skill", "SKILL.md"), skill);
+      await mkdir(dirname(agyAlias), { recursive: true });
+      await symlink(agySkills, agyAlias, "dir");
+      await writeDeep(join(sb.paths.antigravityConfigDir, "skills.json"), JSON.stringify({ entries: [{ path: agyAlias }] }));
+
+      const codexSkills = join(sb.paths.codexDir, "skills");
+      await writeDeep(join(codexSkills, "shared-skill", "SKILL.md"), skill);
+      await mkdir(join(sb.project, ".agents"), { recursive: true });
+      await symlink(codexSkills, join(sb.project, ".agents", "skills"), "dir");
+
+      const manager = new ExtensionManager({ paths: sb.paths });
+      for (const provider of ["all", "codex", "antigravity", "claude", "codex", "all"] as const) {
+        const { items } = await manager.list(ExtensionListInputSchema.parse({ provider, kind: "skill" }));
+        assert.equal(new Set(items.map((item) => item.id)).size, items.length);
+        assert.equal(items.length, provider === "all" ? 3 : 1);
+        assert.ok(items.every((item) => item.enabled && (provider === "all" || item.provider === provider)));
+      }
+      const scoped = ExtensionListInputSchema.parse({ provider: "codex", kind: "skill", projectPath: sb.project });
+      const { items } = await manager.list(scoped);
+      assert.equal(items.length, 2);
+      const globalSkill = items.find((item) => item.scope === "global");
+      const projectSkill = items.find((item) => item.scope === "project");
+      assert.ok(globalSkill && projectSkill);
+      assert.notEqual(globalSkill.id, projectSkill.id);
+      assert.ok(globalSkill.canToggle && projectSkill.canToggle);
+      const disabled = await manager.toggle({ id: projectSkill.id, enabled: false, revision: projectSkill.revision, projectPath: sb.project });
+      assert.equal(disabled.ok, true);
+      const updated = await manager.list(scoped);
+      assert.equal(updated.items.find((item) => item.id === projectSkill.id)?.enabled, false);
+      assert.equal(updated.items.find((item) => item.id === globalSkill.id)?.enabled, true);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
   it("manages Claude plugins, MCPs (global shadow stash + project native), and skills while redacting secrets", async () => {
     const sb = await makeSandbox();
     try {
@@ -271,6 +318,31 @@ describe("ExtensionManager (Claude Code, Codex, Antigravity)", () => {
       assert.ok(corruptList.warnings.some((w) => w.code === "corrupt_config" && w.provider === "codex"));
       const lockedPlugin = corruptList.items.find((i) => i.id === plugin.id)!;
       assert.equal(lockedPlugin.canToggle, false);
+    } finally {
+      await sb.cleanup();
+    }
+  });
+
+  it("keeps bundled items of same-name global and project Antigravity plugins", async () => {
+    const sb = await makeSandbox();
+    try {
+      for (const dir of [join(sb.paths.antigravityConfigDir, "plugins"), join(sb.project, ".agents", "plugins")]) {
+        const plugin = join(dir, "shared");
+        await writeDeep(join(plugin, "plugin.json"), JSON.stringify({ name: "shared" }));
+        await writeDeep(join(plugin, "skills", "review", "SKILL.md"), "---\nname: review\n---\n# Review\n");
+        await writeDeep(join(plugin, "mcp_config.json"), JSON.stringify({ mcpServers: { index: { command: "index" } } }));
+      }
+      const manager = new ExtensionManager({ paths: sb.paths });
+      const { items } = await manager.list(ExtensionListInputSchema.parse({ provider: "antigravity", projectPath: sb.project }));
+      assert.equal(items.length, 6);
+      assert.equal(new Set(items.map(({ id }) => id)).size, 6);
+      for (const scope of ["global", "project"]) {
+        const parent = `antigravity:plugin:${scope}:shared`;
+        assert.ok(items.some(({ id }) => id === parent));
+        assert.deepEqual(items.filter((item) => item.meta.managedByPluginId === parent).map(({ id }) => id).sort(), [
+          `antigravity:mcp:plugin:${scope}:shared:index`, `antigravity:skill:plugin:${scope}:shared:review`,
+        ]);
+      }
     } finally {
       await sb.cleanup();
     }
