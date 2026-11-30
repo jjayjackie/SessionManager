@@ -1,4 +1,4 @@
-Manage native Claude Code, Codex, and Antigravity session history and toggle each agent's Skills, MCP servers, and native plugins on each Paseo host. Browse sessions grouped by working directory across providers, switch between All, Claude Code, Codex, and Antigravity views, search titles, prompts, replies, paths, and IDs, inspect metadata and disk artifacts, copy native resume commands, and move sessions to a per-host trash from which they can be restored or deleted permanently.
+Manage native Claude Code, Codex, and Antigravity session history, inspect multi-agent usage analytics and live/historical `/context` & `/status` telemetry, and toggle each agent's Skills, MCP servers, and native plugins on each Paseo host. Browse sessions grouped by working directory across providers, switch between All, Claude Code, Codex, and Antigravity views, search titles, prompts, replies, paths, and IDs, inspect metadata, telemetry, and disk artifacts, copy native resume commands, and move sessions to a per-host trash from which they can be restored or deleted permanently.
 
 The plugin scans configured agent directories on the selected host:
 - Claude Code: `CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude.json`, and Paseo provider profiles.
@@ -6,6 +6,8 @@ The plugin scans configured agent directories on the selected host:
 - Antigravity: `ANTIGRAVITY_DATA_DIR`, `ANTIGRAVITY_CLI_DIR`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, `~/.gemini/config`, and Paseo provider profiles.
 
 Each host runs its own scan and maintains its own trash, configuration snapshots, and disabled-item stashes under `$PASEO_HOME/plugin-data/session-manager/`. Use Paseo's host picker to switch hosts. All data remains local to each host and its connected Paseo clients.
+
+Usage Analytics (`Usage`) and per-session `/context` + `/status` telemetry are computed read-only from native local session transcripts and databases (including streaming Claude JSONL deduplication, Codex rollout token/rate-limit snapshots, and zero-dependency protobuf decoding of Antigravity SQLite step metadata). Costs use static reference API pricing; agent credentials are never read and external billing APIs are never queried.
 
 Session deletion moves only allowlisted per-session files: Claude transcripts, session folders, legacy subagents, and per-ID artifacts; Codex rollouts, capability markers, and shell snapshots; Antigravity conversation databases (including companion WAL files), brain directories, annotations, and presence locks. Sessions used by a live Claude Code process, an open Antigravity WAL database, a running Paseo agent, or written in the last 90 seconds cannot be deleted. Aborted zero-step Antigravity conversations recorded in `history.jsonl` are surfaced automatically, while unstarted pre-allocated shells can be revealed on demand.
 

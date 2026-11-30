@@ -23,6 +23,80 @@ export function formatTime(iso: string | null, locale: string): string {
   }
 }
 
+export function formatTimeSeconds(iso: string | null, locale: string): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+export function formatInteger(value: number | null | undefined, locale: string): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  try {
+    return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(Math.round(value));
+  } catch {
+    return String(Math.round(value));
+  }
+}
+
+export function formatCompactCount(value: number | null | undefined, locale: string): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
+  if (value < 1_000) return formatInteger(value, locale);
+  if (value < 1_000_000) return `${(value / 1_000).toFixed(value >= 100_000 ? 0 : 1)}k`;
+  if (value < 1_000_000_000) return `${(value / 1_000_000).toFixed(value >= 100_000_000 ? 0 : 1)}M`;
+  return `${(value / 1_000_000_000).toFixed(1)}B`;
+}
+
+export function formatPercentValue(value: number | null | undefined, digits = 1): string {
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
+  return `${value.toFixed(digits)}%`;
+}
+
+export function formatDurationHuman(ms: number | null | undefined, locale: string): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
+  const zh = locale.toLowerCase().startsWith("zh");
+  if (ms < 1_000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1_000;
+  if (totalSec < 60) {
+    const sec = totalSec < 10 ? totalSec.toFixed(1) : String(Math.round(totalSec));
+    return zh ? `${sec}秒` : `${sec}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.round(totalSec % 60);
+  if (mins < 60) {
+    const secPad = String(remSec).padStart(2, "0");
+    return zh ? `${mins}分${secPad}秒` : `${mins}m ${remSec}s`;
+  }
+  const hours = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return zh ? `${hours}小时${remMin}分` : `${hours}h ${remMin}m`;
+}
+
+export function formatResetCountdown(iso: string | null, locale: string, now = Date.now()): string {
+  if (!iso) return "";
+  const target = Date.parse(iso);
+  if (!Number.isFinite(target)) return "";
+  const diffSec = Math.max(0, Math.round((target - now) / 1_000));
+  if (diffSec <= 0) return "";
+  try {
+    const relative = new Intl.RelativeTimeFormat(locale, { numeric: "always", style: "short" });
+    if (diffSec < 3_600) return relative.format(Math.max(1, Math.round(diffSec / 60)), "minute");
+    if (diffSec < 86_400) return relative.format(Math.max(1, Math.round(diffSec / 3_600)), "hour");
+    return relative.format(Math.max(1, Math.round(diffSec / 86_400)), "day");
+  } catch {
+    return "";
+  }
+}
+
 /** Compact relative age such as "5m", "3h", "2d"; dates older than a week use the short date. */
 export function formatAge(iso: string | null, locale: string, now = Date.now()): string {
   if (!iso) return "—";

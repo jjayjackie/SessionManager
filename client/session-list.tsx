@@ -5,7 +5,7 @@ import { memo, useEffect, useMemo, useRef } from "react";
 import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { formatBytes } from "../shared/format";
 import type { SessionSummary } from "../shared/schema";
-import { formatAge } from "./format";
+import { formatAge, formatCompactCount, formatPercentValue } from "./format";
 import { messages } from "./messages";
 import { Badge, Button, Checkbox, ProviderTag, providerBrandColor, type Tone } from "./ui";
 
@@ -50,6 +50,9 @@ const SessionRow = memo(function SessionRow({ theme, session, selected, active, 
   const c = theme.colors;
   const title = session.title || t("list.untitled");
   const messagesCount = session.userMessages + session.assistantMessages;
+  const tele = session.telemetry;
+  const ctxPct = tele?.contextUsedPercent ?? null;
+  const ctxTone: Tone = ctxPct != null && ctxPct >= 90 ? "danger" : ctxPct != null && ctxPct >= 75 ? "warning" : "neutral";
   return (
     <View
       style={{
@@ -122,6 +125,25 @@ const SessionRow = memo(function SessionRow({ theme, session, selected, active, 
             <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontVariant: ["tabular-nums"] }}>{t("list.subagents", { count: session.subagentCount })}</Text>
           ) : null}
           <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{formatBytes(session.bytes)}</Text>
+          {tele?.latestModel ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 3, maxWidth: 150 }}>
+              <Icon name="Cpu" size={11} color={c.foregroundMuted} />
+              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", flexShrink: 1 }}>
+                {tele.latestModel}
+              </Text>
+            </View>
+          ) : null}
+          {ctxPct != null ? (
+            <Badge theme={theme} label={formatPercentValue(ctxPct, 0)} tone={ctxTone} icon="Gauge" />
+          ) : null}
+          {tele?.totalTokens != null && tele.totalTokens > 0 ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              {formatCompactCount(tele.totalTokens, locale)}
+            </Text>
+          ) : null}
+          {tele && tele.compactionCount > 0 ? (
+            <Badge theme={theme} label={t("ctx.compactedShort", { count: tele.compactionCount })} tone="warning" />
+          ) : null}
           {badges.map((badge) => (
             <Badge key={badge.key} theme={theme} label={badge.label} tone={badge.tone} icon={badge.icon} />
           ))}
@@ -134,6 +156,7 @@ const SessionRow = memo(function SessionRow({ theme, session, selected, active, 
 interface ListProps {
   theme: PluginTheme;
   compact: boolean;
+  listKey: string;
   items: SessionSummary[];
   total: number;
   page: number;
@@ -153,7 +176,7 @@ interface ListProps {
 }
 
 export const SessionList = memo(function SessionList(props: ListProps) {
-  const { theme, compact, items, total, page, pageSize, selected, activeKey, showProject } = props;
+  const { theme, compact, listKey, items, total, page, pageSize, selected, activeKey, showProject } = props;
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const scrollRef = useRef<NativeScrollView | null>(null);
@@ -163,8 +186,10 @@ export const SessionList = memo(function SessionList(props: ListProps) {
   const canSelectAllMatching = total > items.length && selected.size < total;
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [page]);
+    if (listKey || page >= 0) {
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
+  }, [listKey, page]);
 
   const pager =
     pages > 1 ? (
@@ -217,22 +242,24 @@ export const SessionList = memo(function SessionList(props: ListProps) {
         {pager}
       </View>
 
-      {/* Scrollable Rows Only */}
-      <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+      {/* Scrollable Rows Only (re-keyed on scope switches to prevent stale view retention) */}
+      <ScrollView key={listKey} ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
         {items.length ? (
-          items.map((session) => (
-            <SessionRow
-              key={session.key}
-              theme={theme}
-              session={session}
-              selected={selected.has(session.key)}
-              active={session.key === activeKey}
-              compact={compact}
-              showProject={showProject}
-              onToggle={props.onToggle}
-              onOpen={props.onOpen}
-            />
-          ))
+          <View>
+            {items.map((session) => (
+              <SessionRow
+                key={`${session.provider}:${session.key}`}
+                theme={theme}
+                session={session}
+                selected={selected.has(session.key)}
+                active={session.key === activeKey}
+                compact={compact}
+                showProject={showProject}
+                onToggle={props.onToggle}
+                onOpen={props.onOpen}
+              />
+            ))}
+          </View>
         ) : (
           <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
             <Icon name="Inbox" size={26} color={c.foregroundMuted} />

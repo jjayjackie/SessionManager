@@ -72,8 +72,12 @@ function flattenScan(scan: CachedExtensionScan): {
   entries: ManagedExtension[];
   warnings: ExtensionWarning[];
 } {
+  const unique = new Map<string, ManagedExtension>();
+  for (const entry of [...scan.claude.entries, ...scan.codex.entries, ...scan.antigravity.entries]) {
+    if (!unique.has(entry.item.id)) unique.set(entry.item.id, entry);
+  }
   return {
-    entries: [...scan.claude.entries, ...scan.codex.entries, ...scan.antigravity.entries],
+    entries: [...unique.values()],
     warnings: [...scan.claude.warnings, ...scan.codex.warnings, ...scan.antigravity.warnings],
   };
 }

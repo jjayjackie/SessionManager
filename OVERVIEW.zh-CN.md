@@ -1,4 +1,4 @@
-统一管理每台 Paseo 主机上的 Claude Code、Codex 与 Antigravity 原生历史会话，以及三大 Agent 各自的 Skills、MCP 服务与插件开关。支持跨引擎按工作目录分组、全文检索、检视元数据与磁盘文件、一键复制原生恢复命令，并将不需要的会话安全移入主机回收站以供恢复或永久删除。
+统一管理每台 Paseo 主机上的 Claude Code、Codex 与 Antigravity 原生历史会话、跨引擎用量统计、实时与历史 `/context` 与 `/status` 会话遥测，以及三大 Agent 各自的 Skills、MCP 服务与插件开关。支持跨引擎按工作目录分组、全文检索、检视上下文遥测、元数据与磁盘文件、一键复制原生恢复命令，并将不需要的会话安全移入主机回收站以供恢复或永久删除。
 
 插件会自动扫描目标主机上已配置的各引擎目录：
 - Claude Code：`CLAUDE_CONFIG_DIR`、`~/.claude`、`~/.claude.json` 以及 Paseo Provider 配置目录。
@@ -6,6 +6,8 @@
 - Antigravity：`ANTIGRAVITY_DATA_DIR`、`ANTIGRAVITY_CLI_DIR`、`~/.gemini/antigravity-cli`、`~/.gemini/antigravity`、`~/.gemini/config` 以及 Paseo Provider 配置目录。
 
 每台主机独立维护各自的回收站、配置快照与停用暂存区（位于 `$PASEO_HOME/plugin-data/session-manager/`），可通过 Paseo 主机选择器切换主机。所有数据仅保留在对应主机与已连接的 Paseo 客户端之间。
+
+用量统计（`用量`）与单会话 `/context` + `/status` 遥测完全以只读方式从本地原生会话日志与数据库解析（包含 Claude JSONL 流式请求去重、Codex Token 增量与本地限额快照解析，以及 Antigravity SQLite 步骤元数据的零依赖 Protobuf 解码）。费用估算基于静态 API 参考单价，绝不读取登录凭据或请求外部账单接口。
 
 删除会话仅移动白名单内的会话专属文件：Claude 会话记录、子目录、旧版子 Agent 与按 ID 存放的文件；Codex Rollout 记录、能力标记与 Shell 快照；Antigravity 对话数据库（含伴生 WAL 文件）、Brain 目录、批注与锁文件。正被活跃 Claude Code 进程、打开中的 Antigravity WAL 数据库或运行中的 Paseo Agent 使用，或最近 90 秒内有写入的会话无法删除。记录在 `history.jsonl` 中的异常中断 Antigravity 会话会自动召回显示，未启动的预分配空壳支持按需展开清理。
 

@@ -18,6 +18,7 @@ import {
   type SessionSummary,
   type TrashListOutput,
 } from "../shared/schema";
+import type { UsageOutput, UsageQuery } from "../shared/usage-schema";
 import { clip } from "../shared/format";
 import { readAntigravityPreview } from "./antigravity-parser";
 import { createPlanContext, planSession } from "./artifacts";
@@ -27,8 +28,10 @@ import { readPreview } from "./parser";
 import { discoverRoots, paseoHome, type AgentRoot } from "./roots";
 import { Scanner, sessionIdLookupKey, type CatalogSession, type ScanResult } from "./scanner";
 import { BatchIndexSession } from "./sessions-index";
+import { buildTelemetry, summarizeTelemetry, TelemetryReader, type ParsedTelemetry } from "./telemetry";
 import { OperationError, Trash } from "./trash";
 import { mapConcurrent, UnsafePathError } from "./safety";
+import { aggregateUsage, type CatalogUsageRequest } from "./usage";
 
 export const RECENT_MS = 90_000;
 const STALE_MS = 15_000;
@@ -48,6 +51,7 @@ export interface ManagerOptions {
 interface IndexedSession {
   session: CatalogSession;
   summary: SessionSummary;
+  usage: CatalogUsageRequest[];
   newestMs: number;
   /** Lowercased metadata-only haystack (kept separate from `parsed.searchText` to avoid huge concatenations). */
   metaHaystack: string;
@@ -124,6 +128,7 @@ function newestMtimeOf(session: CatalogSession): number {
  */
 export class SessionManager {
   private readonly scanner = new Scanner();
+  private readonly telemetryReader = new TelemetryReader();
   private readonly trash: Trash;
   private readonly home: string;
   private readonly now: () => number;
@@ -184,6 +189,7 @@ export class SessionManager {
     agents: Map<string, PaseoAgent>,
     bySessionId: Map<string, string[]>,
     scannedAt: number,
+    parsedTelemetry?: ParsedTelemetry,
   ): IndexedSession {
     const p = session.parsed;
     const titleSource = p.customTitle ? "custom" : p.aiTitle ? "ai" : p.summary ? "summary" : p.firstPrompt ? "prompt" : "none";
@@ -195,6 +201,7 @@ export class SessionManager {
     const lookup = sessionIdLookupKey(session.provider, session.sessionId);
     const isRunning = Boolean(live.get(session.root.id)?.has(session.sessionId) || paseoAgentRunning(agent));
     const state: SessionState = isRunning ? "running" : scannedAt - newestMs < this.recentMs ? "recent" : "idle";
+    const telemetry = parsedTelemetry ? buildTelemetry(parsedTelemetry, session.provider, state, scannedAt) : null;
     const summary: SessionSummary = {
       key: session.key,
       provider: session.provider,
@@ -219,9 +226,15 @@ export class SessionManager {
       paseo: agent ? { agentId: agent.agentId, title: agent.title, archived: agent.archived } : null,
       snippet: null,
       isShell: session.isShell,
+      telemetry: telemetry ? summarizeTelemetry(telemetry) : null,
     };
     const metaHaystack = `${title}\n${p.cwd}\n${session.sessionId}\n${p.gitBranch}\n${session.provider}\n${agent?.title ?? ""}`.toLowerCase();
-    return { session, summary, newestMs, metaHaystack };
+    const usage: CatalogUsageRequest[] = (parsedTelemetry?.requests ?? []).map((row) => ({
+      ...row, id: `${session.provider}:${row.id}`, provider: session.provider,
+      sessionKey: session.key, sessionTitle: title, projectKey: session.projectKey, projectPath: session.projectLabel,
+      archived: session.codexArchived ?? false,
+    }));
+    return { session, summary, usage, newestMs, metaHaystack };
   }
 
   /** Starts a scan unless one is running. A mutation during a scan makes it scan again. */
@@ -234,9 +247,10 @@ export class SessionManager {
           const result = await this.scanner.scan(roots, (done, total) => {
             this.progress = { done, total };
           });
-          const [liveEntries, agents] = await Promise.all([
+          const [liveEntries, agents, telemetry] = await Promise.all([
             Promise.all(roots.map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
             paseoAgents(this.home),
+            this.telemetryReader.scan([...result.sessions.values()]),
           ]);
           const live = new Map<string, Set<string>>(liveEntries);
           if (epoch === this.epoch || this.disposed) {
@@ -251,7 +265,7 @@ export class SessionManager {
             let shellCount = 0;
             let shellBytes = 0;
             for (const session of result.sessions.values()) {
-              const entry = this.buildSummary(session, live, agents, result.bySessionId, scannedAt);
+              const entry = this.buildSummary(session, live, agents, result.bySessionId, scannedAt, telemetry.get(session.key));
               indexed.push(entry);
               indexedByKey.set(session.key, entry);
               if (session.isShell) {
@@ -384,12 +398,24 @@ export class SessionManager {
     return { terms, includeShells, inProvider, visibleByProvider, visibleSessions, visibleBytes, activeCount, matchingByProject, inProject };
   }
 
-  async list(query: ListQuery): Promise<ListOutput> {
-    if (query.refresh || !this.catalog || this.now() - this.catalog.scannedAt > STALE_MS) void this.ensureScan().catch(() => undefined);
+  private async catalogForRead(refresh: boolean): Promise<Catalog | null> {
+    if (refresh || !this.catalog || this.now() - this.catalog.scannedAt > STALE_MS) void this.ensureScan().catch(() => undefined);
     if (this.scanPromise && !this.catalog) {
       await Promise.race([this.scanPromise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, FIRST_WAIT_MS).unref?.())]);
     }
-    const catalog = this.catalog;
+    return this.catalog;
+  }
+
+  async queryUsage(query: UsageQuery): Promise<UsageOutput> {
+    const catalog = await this.catalogForRead(query.refresh);
+    return aggregateUsage(
+      catalog?.indexed.flatMap((entry) => entry.usage) ?? [], query, this.now(),
+      catalog ? new Date(catalog.scannedAt).toISOString() : null, this.scanPromise ? { ...this.progress } : null,
+    );
+  }
+
+  async list(query: ListQuery): Promise<ListOutput> {
+    const catalog = await this.catalogForRead(query.refresh);
     const scanning = this.scanPromise ? { ...this.progress } : null;
     const trash = await this.trashSummary(query.refresh);
     if (!catalog) {
@@ -495,10 +521,30 @@ export class SessionManager {
     const catalog = this.catalog ?? (await this.fresh());
     const session = catalog.sessions.get(key);
     if (!session) throw new OperationError("not_found");
-    const plan = await planSession(session, catalog);
+    const [plan, nativeSessions, agents, lockMtime, freshTelemetry] = await Promise.all([
+      planSession(session, catalog),
+      liveSessionIds(session.root.real, session.provider, this.alive),
+      paseoAgents(this.home),
+      session.provider === "codex" ? codexLockMtime(session.root.real, session.sessionId) : 0,
+      this.telemetryReader.readSession(session),
+    ]);
     const currentNow = this.now();
     const entry = catalog.indexedByKey.get(key) ?? this.buildSummary(session, catalog.live, catalog.agents, catalog.bySessionId, currentNow);
-    const summary = this.effectiveSummary(entry, currentNow);
+    const nativeLive = nativeSessions.has(session.sessionId);
+    const agent = agents.get(session.sessionId);
+    const paseoLive = paseoAgentRunning(agent);
+    const newestMs = Math.max(entry.newestMs, freshTelemetry.newestMs, lockMtime);
+    const state: SessionState = nativeLive || paseoLive ? "running" : currentNow - newestMs < this.recentMs ? "recent" : "idle";
+    const blocked: ReasonCode | null = nativeLive ? "running" : paseoLive ? "paseo_running" : state === "recent" ? "recent" : null;
+    const telemetry = freshTelemetry.data ? buildTelemetry(freshTelemetry.data, session.provider, state, currentNow) : null;
+    const mtime = new Date(newestMs || currentNow).toISOString();
+    const summary: SessionSummary = {
+      ...entry.summary,
+      state,
+      updatedAt: mtime > entry.summary.updatedAt ? mtime : entry.summary.updatedAt,
+      telemetry: telemetry ? summarizeTelemetry(telemetry) : null,
+      paseo: agent ? { agentId: agent.agentId, title: agent.title, archived: agent.archived } : null,
+    };
 
     const related: DetailOutput["related"] = [];
     const uuids = session.parsed.uuids;
@@ -521,8 +567,8 @@ export class SessionManager {
         preview = await readPreview(session.transcript.path);
       } else if (session.provider === "codex") {
         preview = await readCodexPreview(session.transcript.path);
-      } else if (session.antigravityTranscriptPath) {
-        preview = await readAntigravityPreview(session.antigravityTranscriptPath);
+      } else if (freshTelemetry.antigravityTranscriptPath) {
+        preview = await readAntigravityPreview(freshTelemetry.antigravityTranscriptPath);
       }
     } catch {
       // Shown as an empty preview.
@@ -532,14 +578,11 @@ export class SessionManager {
     }
     const toInfo = (file: (typeof plan.files)[number]) => ({ path: file.rel, kind: file.kind, bytes: file.bytes });
     const lookup = sessionIdLookupKey(session.provider, session.sessionId);
-    const nativeLive = catalog.live.get(session.root.id)?.has(session.sessionId);
-    const paseoLive = paseoAgentRunning(catalog.agents.get(session.sessionId));
-    const blocked: ReasonCode | null = nativeLive ? "running" : paseoLive ? "paseo_running" : summary.state === "recent" ? "recent" : null;
     return {
       session: summary,
       rootPath: session.root.real,
       isDefaultRoot: session.root.isDefault,
-      transcriptPath: session.antigravityTranscriptPath ?? session.transcript.path,
+      transcriptPath: freshTelemetry.antigravityTranscriptPath ?? session.antigravityTranscriptPath ?? session.transcript.path,
       version: session.parsed.version,
       models: session.parsed.models,
       files: plan.files.map(toInfo),
@@ -549,6 +592,7 @@ export class SessionManager {
       duplicateUuids: session.parsed.duplicateUuids,
       preview,
       blocked,
+      telemetry,
     };
   }
 

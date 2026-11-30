@@ -4,7 +4,7 @@
 
 # SessionManager
 
-**在 [Paseo](https://paseo.sh) 中统一管理 Claude Code、Codex 与 Antigravity 的原生历史会话、Skills、MCP 服务与各引擎插件开关。**
+**在 [Paseo](https://paseo.sh) 中统一管理 Claude Code、Codex 与 Antigravity 的原生历史会话、用量统计、实时 `/context` 与 `/status` 遥测，以及 Skills、MCP 服务与插件开关。**
 
 [English](./README.md) · 简体中文
 
@@ -22,6 +22,8 @@
 ## 功能
 
 - 🧩 **多引擎原生适配**：在同一界面统一管理 **Claude Code**、**Codex** 与 **Antigravity** 的原生会话记录，包括在 Paseo 之外直接通过终端启动的会话，并自动从 `history.jsonl` 召回因地区/网络报错中断的 Antigravity 会话。
+- 📊 **跨引擎用量统计（`用量`）**：直接从本地原生会话日志汇总去重请求数、Token 消耗、缓存命中率与静态 API 参考成本，提供交互式柱状 / 按应用堆叠趋势图、模型与应用分布，以及请求日志、供应商、模型和项目分页下钻视图。
+- 🧭 **实时与历史 `/context` · `/status` 遥测**：在会话详情面板展示上下文窗口占比与缓存构成、Antigravity 多模型上下文、生成速度曲线（`tok/s`）、首字延迟与模型/工具耗时、本地限额快照以及压缩/状态事件时间线；全程只读本地日志，绝不读取登录凭据或请求外部账单接口。
 - 🎛️ **Skills / MCP / Agent 插件统一开关**：集中管理 Claude Code、Codex 与 Antigravity 各自原生的 Skills、MCP 服务与插件开关（绝不介入 Paseo 自身插件），内置零依赖保注释 TOML 编辑、写前 `0600` 自动快照与一键回滚，以及服务端严格脱敏。
 - 🗂️ **跨引擎统一项目分组**：共享同一工作目录的各引擎会话自动合并至同一项目条目，带引擎色标指示，并支持顶部一键切换（`全部` · `Claude Code` · `Codex` · `Antigravity`）。
 - 🔎 **高速检索与筛选**：全文搜索标题、提问、回复、工作目录、分支与会话 ID；支持状态、完整性、来源及未启动空壳按需筛选，以及排序和分页。
@@ -57,9 +59,9 @@ paseo --host <地址> plugin add git:jjayjackie/SessionManager   # 远程主机
 
 ```bash
 curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.3.4/session-manager-0.3.4.tar.gz
+curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.0/session-manager-0.4.0.tar.gz
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.3.4.tar.gz -C ~/paseo-plugins
+mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.0.tar.gz -C ~/paseo-plugins
 paseo plugin install ~/paseo-plugins/session-manager
 paseo plugin ls   # 状态应为 running
 ```

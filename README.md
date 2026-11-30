@@ -4,7 +4,7 @@
 
 # SessionManager
 
-**Manage native Claude Code, Codex, and Antigravity sessions, Skills, MCP servers, and agent plugins from [Paseo](https://paseo.sh).**
+**Manage native Claude Code, Codex, and Antigravity sessions, usage analytics, live `/context` & `/status` telemetry, Skills, MCP servers, and agent plugins from [Paseo](https://paseo.sh).**
 
 English · [简体中文](./README.zh-CN.md)
 
@@ -25,6 +25,8 @@ English · [简体中文](./README.zh-CN.md)
 ## Features
 
 - 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including sessions started outside Paseo and aborted zero-step Antigravity turns recovered from `history.jsonl`.
+- 📊 **Multi-agent Usage Analytics (`Usage`)**: aggregates deduplicated requests, tokens, cache hit rate, static reference API cost, interactive Bar / By-App Stacked trend charts, model & app distributions, and paginated `Request logs` / `Vendors` / `Models` / `Projects` drill-downs strictly from local session logs.
+- 🧭 **Live & Historical `/context` · `/status` Telemetry**: inspects context window composition, Antigravity multi-orchestrator model contexts, `tok/s` speed sparklines, TTFT & model/tool timing, local rate-limit snapshots, and compaction/status timelines without ever reading credentials or querying external billing APIs.
 - 🎛️ **Skills, MCP & Agent Plugin Manager**: toggle native **Skills**, **MCP servers**, and **agent Plugins** across Claude Code, Codex, and Antigravity (Paseo's own plugins remain Paseo-managed and are never touched), with automatic `0600` pre-write snapshots, one-click rollback, comment-preserving TOML editing, and strict server-side secret redaction.
 - 🗂️ **Unified project grouping**: merges sessions from all three agents that share the same working directory, with per-provider indicators and instant provider tabs (`All` · `Claude Code` · `Codex` · `Antigravity`).
 - 🔎 **Fast search & filtering**: full-text search across titles, prompts, replies, paths, branches, and session IDs; filter by status, health, origin, and optional unstarted Antigravity shells; sort and paginate.
@@ -60,9 +62,9 @@ Then open **SessionManager** in the sidebar, or press <kbd>⌘K</kbd> / <kbd>Ctr
 
 ```bash
 curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.3.4/session-manager-0.3.4.tar.gz
+curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.0/session-manager-0.4.0.tar.gz
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.3.4.tar.gz -C ~/paseo-plugins
+mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.0.tar.gz -C ~/paseo-plugins
 paseo plugin install ~/paseo-plugins/session-manager
 paseo plugin ls   # should report "running"
 ```

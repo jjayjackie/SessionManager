@@ -65,6 +65,10 @@ export interface CatalogSession {
   transcript: FileInfo;
   /** Antigravity brain transcript.jsonl path when present, used for preview streaming. */
   antigravityTranscriptPath: string | null;
+  antigravityDatabase?: FileInfo;
+  antigravityStatus?: { steps: number; state: "running" | "idle" | "unknown"; updatedAt: string | null };
+  codexVendor?: string;
+  codexArchived?: boolean;
   /** Fallback preview messages synthesized from history.jsonl or FTS when transcript.jsonl is absent. */
   antigravityFallbackPreview?: PreviewMessage[];
   /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
@@ -381,7 +385,7 @@ export class Scanner {
       for (const entry of presenceEntries) {
         if (entry.isFile()) presenceFiles.add(entry.name);
       }
-      const allIds = [...new Set([...dbFiles.keys(), ...brainDirs.keys()])];
+      const allIds = [...new Set([...dbFiles.keys(), ...brainDirs.keys(), ...metadata.keys()])].filter((id) => SAFE_SEGMENT.test(id));
       await mapLimit(allIds, 24, async (sessionId) => {
         const meta = metadata.get(sessionId);
         if (meta?.internal) return;
@@ -403,6 +407,7 @@ export class Scanner {
             history ||
             (meta && (meta.numSteps > 0 || meta.title || meta.preview || meta.ftsUserBody)),
         );
+        if (!dbFile && !brainDir && !hasActivity) return;
         if (!hasActivity && dbFile && dbFile.size > 400_000 && (!meta || summariesDbFailed)) {
           if ((await probeAntigravityDbSteps(dbFile.path)) > 0) hasActivity = true;
         }
@@ -583,6 +588,8 @@ export class Scanner {
           projectLabel: normalized || item.relDir,
           projectPath: dirname(item.transcript.path),
           sessionId: canonicalId,
+          codexVendor: item.meta?.modelProvider,
+          codexArchived: item.relDir === "archived_sessions" || item.relDir.startsWith("archived_sessions/"),
           transcript: item.transcript,
           antigravityTranscriptPath: null,
           isShell: false,
@@ -626,6 +633,10 @@ export class Scanner {
           sessionId: item.sessionId,
           transcript: primary,
           antigravityTranscriptPath: item.transcriptFile?.path ?? null,
+          antigravityDatabase: item.dbFile ?? undefined,
+          antigravityStatus: item.meta?.nativeStatus
+            ? { steps: item.meta.numSteps, ...item.meta.nativeStatus }
+            : undefined,
           antigravityFallbackPreview: item.transcriptFile ? undefined : fallbackAntigravityPreview(item.history, item.meta),
           isShell: item.isShell,
           sessionDir: item.brainDir,

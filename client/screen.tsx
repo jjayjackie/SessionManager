@@ -27,6 +27,7 @@ import { SESSION_MANAGER_ICON } from "./icons/brands";
 import { messages } from "./messages";
 import { SessionList } from "./session-list";
 import { TrashView } from "./trash-view";
+import { UsageView } from "./usage-view";
 import { readStoredJson, writeStoredJson } from "./web";
 import {
   Banner,
@@ -41,7 +42,7 @@ import {
   type SelectOption,
 } from "./ui";
 
-type MainTab = "sessions" | "extensions" | "trash";
+type MainTab = "sessions" | "usage" | "extensions" | "trash";
 
 interface Filters {
   provider: ProviderFilter;
@@ -130,7 +131,7 @@ function baseName(path: string): string {
 }
 
 function parseTabParam(raw?: string): MainTab | null {
-  if (raw === "sessions" || raw === "extensions" || raw === "trash") return raw;
+  if (raw === "sessions" || raw === "usage" || raw === "extensions" || raw === "trash") return raw;
   return null;
 }
 
@@ -159,11 +160,19 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [usageSessionKey, setUsageSessionKey] = useState<string | null>(null);
+  const [usageSessionTitle, setUsageSessionTitle] = useState<string | null>(null);
   const [deleteKeys, setDeleteKeys] = useState<string[] | null>(null);
   const [width, setWidth] = useState(0);
 
   useEffect(() => {
-    if (paramTab) setTab(paramTab);
+    if (paramTab) {
+      if (paramTab === "usage") {
+        setUsageSessionKey(null);
+        setUsageSessionTitle(null);
+      }
+      setTab(paramTab);
+    }
   }, [paramTab]);
 
   useEffect(() => {
@@ -202,9 +211,17 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status;
   const data = list.data;
 
-  const refreshBusy = tab === "sessions" ? refresh.isPending : tab === "extensions" ? tabFetch.extFetching : tabFetch.trashFetching;
+  const refreshBusy =
+    tab === "sessions"
+      ? refresh.isPending
+      : tab === "usage"
+        ? tabFetch.usageFetching
+        : tab === "extensions"
+          ? tabFetch.extFetching
+          : tabFetch.trashFetching;
   const onRefreshActiveTab = useCallback(() => {
     if (tab === "sessions") refresh.mutate();
+    else if (tab === "usage") tabFetch.refreshUsage();
     else if (tab === "extensions") tabFetch.refreshExtensions();
     else tabFetch.refreshTrash();
   }, [refresh, tab, tabFetch]);
@@ -252,6 +269,26 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     });
   }, []);
   const open = useCallback((key: string) => setActiveKey(key), []);
+  const handleSelectTab = useCallback((next: MainTab) => {
+    if (next === "usage") {
+      setUsageSessionKey(null);
+      setUsageSessionTitle(null);
+    }
+    setTab(next);
+  }, []);
+  const openUsageForSession = useCallback((sessionKey: string, sessionTitle?: string) => {
+    setUsageSessionKey(sessionKey);
+    setUsageSessionTitle(sessionTitle?.trim() || null);
+    setTab("usage");
+  }, []);
+  const clearUsageSession = useCallback(() => {
+    setUsageSessionKey(null);
+    setUsageSessionTitle(null);
+  }, []);
+  const openSessionFromUsage = useCallback((sessionKey: string) => {
+    setActiveKey(sessionKey);
+    setTab("sessions");
+  }, []);
   const items = useMemo(() => data?.items ?? [], [data?.items]);
   const togglePage = useCallback(() => {
     setSelected((current) => {
@@ -400,8 +437,9 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
         <Tabs
           theme={theme}
           tab={tab}
-          onTab={setTab}
+          onTab={handleSelectTab}
           sessionsLabel={t("toolbar.sessions")}
+          usageLabel={t("toolbar.usage")}
           extensionsLabel={t("toolbar.extensions")}
           trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })}
         />
@@ -546,13 +584,35 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   );
 
   const openAgent = useMemo(() => (navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined), [navigation]);
-  const detail = <DetailPane theme={theme} hostId={host.id} sessionKey={activeKey} onDelete={deleteSingle} onOpenSession={open} openAgent={openAgent} />;
+  const detail = (
+    <DetailPane
+      theme={theme}
+      hostId={host.id}
+      sessionKey={activeKey}
+      active={tab === "sessions"}
+      onDelete={deleteSingle}
+      onOpenSession={open}
+      onOpenUsage={openUsageForSession}
+      openAgent={openAgent}
+    />
+  );
   const providerTotal = filters.provider === "all" ? (stats?.sessions ?? 0) : (stats?.byProvider[filters.provider] ?? 0);
+  const sessionListKey = `${host.id}:${filters.provider}:${projectKey ?? ""}:${filters.state}:${filters.health}:${filters.origin}:${filters.sort}:${filters.direction}:${page}:${search}`;
 
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       {header}
-      {tab === "extensions" ? (
+      {tab === "usage" ? (
+        <UsageView
+          theme={theme}
+          hostId={host.id}
+          mode={mode}
+          sessionFilterKey={usageSessionKey}
+          sessionFilterTitle={usageSessionTitle}
+          onClearSessionFilter={clearUsageSession}
+          onOpenSession={openSessionFromUsage}
+        />
+      ) : tab === "extensions" ? (
         <ExtensionsView theme={theme} hostId={host.id} mode={mode} extraWide={extraWide} initialKind={paramKind} />
       ) : tab === "trash" ? (
         <TrashView theme={theme} hostId={host.id} compact={mode === "compact"} />
@@ -569,6 +629,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
             <SessionList
               theme={theme}
               compact={mode === "compact"}
+              listKey={sessionListKey}
               items={items}
               total={data?.total ?? 0}
               page={data?.page ?? page}
@@ -588,7 +649,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
             />
           </View>
           {wide ? (
-            <View style={{ width: extraWide ? 428 : 376, borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
+            <View style={{ width: extraWide ? 480 : 416, borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
               <ScrollView style={{ flex: 1 }}>{detail}</ScrollView>
             </View>
           ) : null}
@@ -639,6 +700,7 @@ function Tabs({
   tab,
   onTab,
   sessionsLabel,
+  usageLabel,
   extensionsLabel,
   trashLabel,
 }: {
@@ -646,6 +708,7 @@ function Tabs({
   tab: MainTab;
   onTab(tab: MainTab): void;
   sessionsLabel: string;
+  usageLabel: string;
   extensionsLabel: string;
   trashLabel: string;
 }) {
@@ -675,6 +738,7 @@ function Tabs({
   return (
     <View accessibilityRole="tablist" style={{ flexDirection: "row", padding: 2, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, gap: 2 }}>
       {item("sessions", sessionsLabel, "MessagesSquare")}
+      {item("usage", usageLabel, "BarChart3")}
       {item("extensions", extensionsLabel, "Blocks")}
       {item("trash", trashLabel, "Trash2")}
     </View>

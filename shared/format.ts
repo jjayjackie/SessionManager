@@ -50,6 +50,35 @@ export function formatBytes(bytes: number): string {
   return `${unit === 0 ? value : value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
 
+function validMeasurement(value: number | null | undefined): value is number {
+  return value != null && Number.isFinite(value) && value >= 0;
+}
+
+export function formatTokens(value: number | null | undefined, locale?: string): string {
+  return validMeasurement(value) ? new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }).format(value) : "—";
+}
+
+export function formatUsd(value: number | null | undefined, locale?: string): string {
+  return validMeasurement(value) ? new Intl.NumberFormat(locale, {
+    style: "currency", currency: "USD", maximumFractionDigits: value > 0 && value < 0.01 ? 6 : 2,
+  }).format(value) : "—";
+}
+
+/** Percent values on the wire are on a 0–100 scale. */
+export function formatPercent(value: number | null | undefined, locale?: string): string {
+  return validMeasurement(value) ? new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 1 }).format(value / 100) : "—";
+}
+
+export function formatDurationMs(value: number | null | undefined, locale?: string): string {
+  if (!validMeasurement(value)) return "—";
+  const [amount, unit] = value < 1_000 ? [value, "ms"] : value < 60_000 ? [value / 1_000, "s"] : [value / 60_000, "min"];
+  return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(amount)} ${unit}`;
+}
+
+export function formatSpeed(value: number | null | undefined, locale?: string): string {
+  return validMeasurement(value) ? `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(value)} tok/s` : "—";
+}
+
 /**
  * Query keys always start with the host ID, so cached data from one host is never shown for
  * another, even if the app shares a cache between installations.

@@ -74,6 +74,7 @@ export interface CodexThreadMeta {
   cliVersion: string;
   model: string;
   firstUserMessage: string;
+  modelProvider?: string;
 }
 
 export class CodexRolloutAccumulator {
@@ -292,6 +293,8 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
   const stateDb = await latestCodexStateDb(rootReal);
   if (stateDb) {
     const rows =
+      (await querySqliteReadOnly(stateDb, "SELECT id, title, name, cwd, git_branch, cli_version, model, first_user_message, model_provider FROM threads")) ??
+      (await querySqliteReadOnly(stateDb, "SELECT id, title, cwd, git_branch, cli_version, model, first_user_message, model_provider FROM threads")) ??
       (await querySqliteReadOnly(stateDb, "SELECT id, title, name, cwd, git_branch, cli_version, model, first_user_message FROM threads")) ??
       (await querySqliteReadOnly(stateDb, "SELECT id, title, cwd, git_branch, cli_version, first_user_message FROM threads"));
     if (rows) {
@@ -305,6 +308,7 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
           cliVersion: str(row.cli_version),
           model: str(row.model),
           firstUserMessage: str(row.first_user_message),
+          modelProvider: str(row.model_provider),
         });
       }
     }
@@ -331,6 +335,7 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
         cliVersion: existing?.cliVersion ?? "",
         model: existing?.model ?? "",
         firstUserMessage: existing?.firstUserMessage ?? "",
+        modelProvider: existing?.modelProvider,
       });
     } catch {
       // Ignore malformed lines in the index.

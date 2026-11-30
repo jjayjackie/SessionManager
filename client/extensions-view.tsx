@@ -124,7 +124,18 @@ export function ExtensionsView({
   const toggle = useToggleExtension(hostId);
 
   const data = query.data;
-  const allItems = useMemo(() => data?.items ?? [], [data?.items]);
+  // Defensively deduplicate by item.id so no duplicate rows can ever accumulate in UI state or counts.
+  const allItems = useMemo(() => {
+    const raw = data?.items ?? [];
+    const seen = new Set<string>();
+    const unique: ExtensionItem[] = [];
+    for (const item of raw) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      unique.push(item);
+    }
+    return unique;
+  }, [data?.items]);
   const wide = mode === "wide";
   const compact = mode === "compact";
   const px = compact ? 12 : 16;
@@ -179,10 +190,13 @@ export function ExtensionsView({
     () => filteredItems.slice(safePage * EXT_PAGE_SIZE, (safePage + 1) * EXT_PAGE_SIZE),
     [filteredItems, safePage],
   );
+  const listRenderKey = `${hostId}:${provider}:${kind}:${status}:${projectPath ?? ""}:${safePage}`;
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
-  }, [safePage]);
+    if (listRenderKey || search) {
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
+  }, [listRenderKey, search]);
 
   // After jumping to a parent plugin, jump pagination directly to the page containing it.
   useEffect(() => {
@@ -494,7 +508,7 @@ export function ExtensionsView({
                 {pager}
               </View>
             </View>
-            <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+            <ScrollView key={listRenderKey} ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
               {pageItems.length === 0 ? (
                 <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 36, gap: 8 }}>
                   <Icon name="Blocks" size={24} color={c.foregroundMuted} />
@@ -503,18 +517,20 @@ export function ExtensionsView({
                   </Text>
                 </View>
               ) : (
-                pageItems.map((item) => (
-                  <ExtensionRow
-                    key={item.id}
-                    theme={theme}
-                    compact={compact}
-                    item={item}
-                    active={activeId === item.id}
-                    busy={busyId === item.id}
-                    onOpen={setActiveId}
-                    onToggle={handleToggle}
-                  />
-                ))
+                <View key={`${listRenderKey}:${search}`}>
+                  {pageItems.map((item) => (
+                    <ExtensionRow
+                      key={`${item.provider}:${item.id}`}
+                      theme={theme}
+                      compact={compact}
+                      item={item}
+                      active={activeId === item.id}
+                      busy={busyId === item.id}
+                      onOpen={setActiveId}
+                      onToggle={handleToggle}
+                    />
+                  ))}
+                </View>
               )}
             </ScrollView>
             {pages > 1 ? (
