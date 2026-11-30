@@ -5,7 +5,7 @@ import { memo, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatSpeed, formatUsd } from "../shared/format";
 import type { ProviderId } from "../shared/schema";
-import type { QuotaWindow, SessionContextStatus, StatusEvent } from "../shared/usage-schema";
+import type { ContextCategoryKey, QuotaWindow, SessionContextStatus, StatusEvent } from "../shared/usage-schema";
 import { ProgressMeter, SegmentedBar, SpeedSparkline, type BarSegment } from "./charts";
 import {
   formatCompactCount,
@@ -153,13 +153,100 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
 }) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
+  const brandAccent = providerBrandColor(provider);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
+  const [showAllCategories, setShowAllCategories] = useState(false);
+
+  const categoryColor = useMemo<Record<ContextCategoryKey, string>>(
+    () => ({
+      user_messages: providerBrandColor("antigravity"),
+      agent_responses: providerBrandColor("codex"),
+      tool_calls: c.statusWarning,
+      system_prompt: providerBrandColor("claude"),
+      system_tools: c.accent,
+      rules: c.foregroundMuted,
+      skills: providerBrandColor("codex"),
+      subagents: providerBrandColor("antigravity"),
+      mcp_tools: providerBrandColor("claude"),
+      system_messages: c.statusDanger,
+    }),
+    [c.accent, c.foregroundMuted, c.statusDanger, c.statusWarning],
+  );
 
   const contextSegments = useMemo<BarSegment[]>(() => {
     if (!telemetry) return [];
     const ctx = telemetry.context;
     const windowTokens = ctx.windowTokens;
     const usedTokens = ctx.usedTokens;
+    const denom = windowTokens && windowTokens > 0 ? windowTokens : usedTokens && usedTokens > 0 ? usedTokens : 0;
+    if (denom <= 0) return [];
+
+    if (ctx.categories && ctx.categories.length > 0) {
+      const segs: BarSegment[] = [];
+      if (showAllCategories) {
+        for (const cat of ctx.categories) {
+          if (cat.tokens <= 0) continue;
+          segs.push({
+            key: cat.key,
+            label: t(`ctx.cat.${cat.key}` as never),
+            valueText: formatCompactCount(cat.tokens, locale),
+            percent: Math.min(100, cat.percentOfWindow ?? (cat.tokens / denom) * 100),
+            color: categoryColor[cat.key],
+          });
+        }
+      } else {
+        const byKey = new Map<ContextCategoryKey, number>();
+        for (const cat of ctx.categories) byKey.set(cat.key, (byKey.get(cat.key) ?? 0) + cat.tokens);
+        const groups: Array<{ key: string; labelKey: string; tokens: number; color: string }> = [
+          {
+            key: "messages",
+            labelKey: "ctx.groupMessages",
+            tokens: (byKey.get("user_messages") ?? 0) + (byKey.get("agent_responses") ?? 0) + (byKey.get("tool_calls") ?? 0),
+            color: providerBrandColor("antigravity"),
+          },
+          {
+            key: "systemPrompt",
+            labelKey: "ctx.groupSystem",
+            tokens: (byKey.get("system_prompt") ?? 0) + (byKey.get("rules") ?? 0) + (byKey.get("system_messages") ?? 0),
+            color: providerBrandColor("claude"),
+          },
+          {
+            key: "systemTools",
+            labelKey: "ctx.groupTools",
+            tokens: (byKey.get("system_tools") ?? 0) + (byKey.get("mcp_tools") ?? 0),
+            color: providerBrandColor("codex"),
+          },
+          {
+            key: "skills",
+            labelKey: "ctx.groupSkills",
+            tokens: (byKey.get("skills") ?? 0) + (byKey.get("subagents") ?? 0),
+            color: c.statusWarning,
+          },
+        ];
+        for (const group of groups) {
+          if (group.tokens <= 0) continue;
+          segs.push({
+            key: group.key,
+            label: t(group.labelKey as never),
+            valueText: formatCompactCount(group.tokens, locale),
+            percent: Math.min(100, (group.tokens / denom) * 100),
+            color: group.color,
+          });
+        }
+      }
+      if (windowTokens && windowTokens > 0 && ctx.remainingTokens != null) {
+        segs.push({
+          key: "remaining",
+          label: t("ctx.remaining"),
+          valueText: formatCompactCount(ctx.remainingTokens, locale),
+          percent: Math.max(0, Math.min(100, (ctx.remainingTokens / windowTokens) * 100)),
+          color: c.surface2,
+          subdued: true,
+        });
+      }
+      return segs;
+    }
+
     if (windowTokens && windowTokens > 0 && usedTokens != null) {
       const segs: BarSegment[] = [];
       const hasSplit = ctx.cacheReadTokens != null && ctx.newInputTokens != null;
@@ -173,7 +260,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
             label: t("ctx.cacheReuse"),
             valueText: formatCompactCount(cacheRead, locale),
             percent: Math.min(100, (cacheRead / windowTokens) * 100),
-            color: c.accent,
+            color: brandAccent,
           });
         }
         if (cacheWrite > 0) {
@@ -190,7 +277,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
           label: t("ctx.newInput"),
           valueText: formatCompactCount(newInput, locale),
           percent: Math.min(100, (newInput / windowTokens) * 100),
-          color: providerBrandColor(provider),
+          color: c.accent,
         });
       } else {
         segs.push({
@@ -198,7 +285,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
           label: t("ctx.usedContext"),
           valueText: formatCompactCount(usedTokens, locale),
           percent: Math.min(100, (usedTokens / windowTokens) * 100),
-          color: c.accent,
+          color: brandAccent,
         });
       }
       if (ctx.remainingTokens != null) {
@@ -214,33 +301,44 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
       return segs;
     }
     return [];
-  }, [c.accent, c.statusWarning, c.surface2, locale, provider, t, telemetry]);
+  }, [brandAccent, c.accent, c.statusWarning, c.surface2, categoryColor, locale, showAllCategories, t, telemetry]);
 
   const cacheSegments = useMemo<BarSegment[]>(() => {
     if (!telemetry) return [];
     const ctx = telemetry.context;
     if (ctx.cacheReadTokens == null || ctx.newInputTokens == null) return [];
     const cacheRead = ctx.cacheReadTokens;
-    const fresh = ctx.newInputTokens + (ctx.cacheWriteTokens ?? 0);
-    const denom = cacheRead + fresh;
+    const cacheWrite = ctx.cacheWriteTokens ?? 0;
+    const newInput = ctx.newInputTokens;
+    const denom = cacheRead + cacheWrite + newInput;
     if (denom <= 0) return [];
-    return [
+    const segs: BarSegment[] = [
       {
         key: "cached",
         label: t("ctx.cacheReuse"),
         valueText: formatCompactCount(cacheRead, locale),
         percent: (cacheRead / denom) * 100,
-        color: c.accent,
-      },
-      {
-        key: "fresh",
-        label: t("ctx.newInput"),
-        valueText: formatCompactCount(fresh, locale),
-        percent: (fresh / denom) * 100,
-        color: providerBrandColor(provider),
+        color: brandAccent,
       },
     ];
-  }, [c.accent, locale, provider, t, telemetry]);
+    if (cacheWrite > 0) {
+      segs.push({
+        key: "cacheWrite",
+        label: t("ctx.cacheWrite"),
+        valueText: formatCompactCount(cacheWrite, locale),
+        percent: (cacheWrite / denom) * 100,
+        color: c.statusWarning,
+      });
+    }
+    segs.push({
+      key: "fresh",
+      label: t("ctx.newInput"),
+      valueText: formatCompactCount(newInput, locale),
+      percent: (newInput / denom) * 100,
+      color: c.foregroundMuted,
+    });
+    return segs;
+  }, [brandAccent, c.foregroundMuted, c.statusWarning, locale, t, telemetry]);
 
   const reversedTimeline = useMemo(() => {
     if (!telemetry) return [];
@@ -286,11 +384,11 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
 
   return (
     <View style={{ gap: 12 }}>
-      {/* Card 1: Context Window (modeled after 1.png left card) */}
+      {/* Card 1: Context Window */}
       <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="Layers" size={13} color={c.accent} />
+            <Icon name="Layers" size={13} color={brandAccent} />
             <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>{t("ctx.windowTitle")}</Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
@@ -301,27 +399,55 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
           </View>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-          <Text style={{ color: c.foreground, fontSize: 18, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-            {context.usedPercent != null
-              ? t("ctx.usedPercent", { percent: formatPercentValue(context.usedPercent, 1) })
-              : context.usedTokens != null
-                ? formatCompactCount(context.usedTokens, locale)
-                : t("ctx.unknown")}
-          </Text>
-          <Text style={{ color: c.foregroundMuted, fontSize: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-            {context.usedTokens != null && context.windowTokens != null
-              ? `${formatCompactCount(context.usedTokens, locale)} / ${formatCompactCount(context.windowTokens, locale)}`
-              : context.usedTokens != null
-                ? formatCompactCount(context.usedTokens, locale)
-                : "—"}
-          </Text>
+        <View style={{ gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <Text style={{ color: c.foreground, fontSize: 18, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+              {context.usedPercent != null
+                ? t("ctx.usedPercent", { percent: formatPercentValue(context.usedPercent, 1) })
+                : context.usedTokens != null
+                  ? formatCompactCount(context.usedTokens, locale)
+                  : t("ctx.unknown")}
+            </Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              {context.usedTokens != null && context.windowTokens != null
+                ? `${formatCompactCount(context.usedTokens, locale)} / ${formatCompactCount(context.windowTokens, locale)}`
+                : context.usedTokens != null
+                  ? formatCompactCount(context.usedTokens, locale)
+                  : "—"}
+            </Text>
+          </View>
+          {context.autoCompactTokens != null ? (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              {t("ctx.autoCompactAt", { tokens: formatCompactCount(context.autoCompactTokens, locale) })}
+            </Text>
+          ) : null}
         </View>
 
         {contextSegments.length > 0 ? (
-          <SegmentedBar theme={theme} segments={contextSegments} />
+          <View style={{ gap: 6 }}>
+            <SegmentedBar theme={theme} segments={contextSegments} height={7} />
+            {context.categories.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setShowAllCategories((v) => !v)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  alignSelf: "flex-start",
+                  gap: 4,
+                  paddingVertical: 2,
+                  opacity: pressed ? 0.7 : 1,
+                })}
+              >
+                <Icon name={showAllCategories ? "ChevronUp" : "ChevronDown"} size={12} color={brandAccent} />
+                <Text style={{ color: brandAccent, fontSize: 11, fontWeight: "600" }}>
+                  {showAllCategories ? t("ctx.collapseCategories") : t("ctx.expandCategories", { count: context.categories.length })}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         ) : context.usedPercent != null ? (
-          <ProgressMeter theme={theme} percent={context.usedPercent} />
+          <ProgressMeter theme={theme} percent={context.usedPercent} color={brandAccent} />
         ) : null}
 
         {cacheSegments.length > 0 ? (
@@ -368,7 +494,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
           </View>
         ) : null}
 
-        {/* Orchestrator / Multi-Role Context (modeled after 1.png left bottom) */}
+        {/* Orchestrator / Multi-Role Context */}
         {context.roles.length > 0 ? (
           <>
             <Divider theme={theme} />
@@ -376,49 +502,57 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
               <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>
                 {t("ctx.orchestratorTitle")}
               </Text>
-              {context.roles.map((roleSnap, idx) => (
-                <View key={`${roleSnap.role}-${roleSnap.model ?? idx}`} style={{ gap: 4 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 3,
-                        backgroundColor: roleSnap.active ? c.accent : c.foregroundMuted,
-                      }}
-                    />
-                    <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12, fontWeight: roleSnap.active ? "700" : "500" }}>
-                      {[roleSnap.role, roleSnap.model && roleSnap.model !== roleSnap.role ? roleSnap.model : ""].filter(Boolean).join(" · ")}
-                    </Text>
-                    {roleSnap.active ? <Badge theme={theme} label={t("ctx.current")} tone="accent" /> : null}
-                    <Text style={{ color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                      {roleSnap.usedPercent != null
-                        ? formatPercentValue(roleSnap.usedPercent, 1)
-                        : formatCompactCount(roleSnap.usedTokens, locale)}
-                    </Text>
-                  </View>
-                  {roleSnap.windowTokens != null ? (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <View style={{ flex: 1 }}>
-                        <ProgressMeter theme={theme} percent={roleSnap.usedPercent} height={5} />
-                      </View>
-                      <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                        {`${formatCompactCount(roleSnap.usedTokens, locale)} / ${formatCompactCount(roleSnap.windowTokens, locale)}`}
+              {context.roles.map((roleSnap, idx) => {
+                const roleTag = t(`ctx.role.${roleSnap.roleKind}` as never);
+                const modelText = roleSnap.model || roleSnap.role;
+                const tierTag =
+                  roleSnap.displayLabel && roleSnap.displayLabel !== modelText ? roleSnap.displayLabel : null;
+                return (
+                  <View key={`${roleSnap.role}-${roleSnap.model ?? idx}`} style={{ gap: 4 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 3,
+                          backgroundColor: roleSnap.active ? brandAccent : c.foregroundMuted,
+                        }}
+                      />
+                      <Badge theme={theme} label={roleTag} tone={roleSnap.active ? "accent" : "neutral"} />
+                      <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12, fontWeight: roleSnap.active ? "700" : "500" }}>
+                        {modelText}
+                      </Text>
+                      {tierTag ? <Badge theme={theme} label={tierTag} tone="neutral" /> : null}
+                      {roleSnap.active ? <Badge theme={theme} label={t("ctx.current")} tone="accent" /> : null}
+                      <Text style={{ color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                        {roleSnap.usedPercent != null
+                          ? formatPercentValue(roleSnap.usedPercent, 1)
+                          : formatCompactCount(roleSnap.usedTokens, locale)}
                       </Text>
                     </View>
-                  ) : null}
-                </View>
-              ))}
+                    {roleSnap.windowTokens != null ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <View style={{ flex: 1 }}>
+                          <ProgressMeter theme={theme} percent={roleSnap.usedPercent} color={roleSnap.active ? brandAccent : c.foregroundMuted} height={5} />
+                        </View>
+                        <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                          {`${formatCompactCount(roleSnap.usedTokens, locale)} / ${formatCompactCount(roleSnap.windowTokens, locale)}`}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })}
             </View>
           </>
         ) : null}
       </View>
 
-      {/* Card 2: Session Statistics (modeled after 1.png middle card) */}
+      {/* Card 2: Session Statistics */}
       <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="BarChart3" size={13} color={c.accent} />
+            <Icon name="BarChart3" size={13} color={brandAccent} />
             <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>{t("ctx.statsTitle")}</Text>
           </View>
           {stats.speedGranularity ? (
@@ -454,7 +588,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
           <StatRow theme={theme} label={t("ctx.latestSpeed")} value={formatSpeed(stats.latestSpeedTokPerSec, locale)} />
         </View>
 
-        <SpeedSparkline theme={theme} points={stats.speedSeries} locale={locale} emptyLabel={t("ctx.noSpeedData")} />
+        <SpeedSparkline theme={theme} points={stats.speedSeries} locale={locale} emptyLabel={t("ctx.noSpeedData")} accentColor={brandAccent} />
 
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <View style={{ gap: 2 }}>
@@ -465,8 +599,8 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
                 onPress={() => onOpenUsage(sessionKey)}
                 style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.7 : 1 })}
               >
-                <Text style={{ color: c.accent, fontSize: 11.5, fontWeight: "600" }}>{t("ctx.moreStats")}</Text>
-                <Icon name="ChevronRight" size={12} color={c.accent} />
+                <Text style={{ color: brandAccent, fontSize: 11.5, fontWeight: "600" }}>{t("ctx.moreStats")}</Text>
+                <Icon name="ChevronRight" size={12} color={brandAccent} />
               </Pressable>
             ) : null}
           </View>
@@ -488,7 +622,7 @@ export const SessionTelemetryCards = memo(function SessionTelemetryCards({
       <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="ShieldCheck" size={13} color={c.accent} />
+            <Icon name="ShieldCheck" size={13} color={brandAccent} />
             <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>{t("ctx.statusQuotaTitle")}</Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>

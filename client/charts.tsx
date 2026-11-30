@@ -153,13 +153,16 @@ export const SpeedSparkline = memo(function SpeedSparkline({
   points,
   locale,
   emptyLabel,
+  accentColor,
 }: {
   theme: PluginTheme;
   points: readonly SpeedPoint[];
   locale: string;
   emptyLabel: string;
+  accentColor?: string;
 }) {
   const c = theme.colors;
+  const sparkAccent = accentColor ?? c.accent;
   const visible = useMemo(() => points.slice(-36), [points]);
   const defaultIdx = useMemo(() => {
     if (visible.length === 0) return -1;
@@ -214,7 +217,7 @@ export const SpeedSparkline = memo(function SpeedSparkline({
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <Text
             numberOfLines={1}
-            style={{ color: c.accent, fontSize: 11.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+            style={{ color: sparkAccent, fontSize: 11.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
           >
             {`#${activePoint.index} ${activePoint.tokensPerSec.toFixed(1)} tok/s`}
           </Text>
@@ -229,18 +232,19 @@ export const SpeedSparkline = memo(function SpeedSparkline({
 
       <View
         style={{
-          height: plotHeight + 8,
+          height: plotHeight + 10,
           flexDirection: "row",
           alignItems: "flex-end",
           gap: visible.length > 24 ? 2 : 3,
           paddingTop: 6,
+          overflow: "hidden",
           borderBottomWidth: 1,
           borderBottomColor: c.border,
         }}
       >
         {visible.map((pt, idx) => {
           const isSelected = idx === activeIdx;
-          const barH = Math.max(4, Math.round((pt.tokensPerSec / maxVal) * plotHeight));
+          const barH = Math.max(4, Math.min(plotHeight - 8, Math.round((pt.tokensPerSec / maxVal) * (plotHeight - 8))));
           return (
             <Pressable
               key={`${pt.index}-${pt.timestamp ?? idx}`}
@@ -250,33 +254,41 @@ export const SpeedSparkline = memo(function SpeedSparkline({
               style={{
                 flex: 1,
                 minWidth: 4,
-                height: plotHeight + 6,
-                justifyContent: "flex-end",
-                alignItems: "center",
+                height: plotHeight + 4,
               }}
             >
-              {isSelected ? (
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 3,
-                    backgroundColor: c.accent,
-                    marginBottom: 2,
-                  }}
-                />
-              ) : null}
               <View
                 style={{
                   width: "100%",
-                  maxWidth: 14,
-                  height: barH,
-                  borderTopLeftRadius: 2,
-                  borderTopRightRadius: 2,
-                  backgroundColor: isSelected ? c.accent : c.foregroundMuted,
-                  opacity: isSelected ? 1 : 0.42,
+                  height: plotHeight + 4,
+                  justifyContent: "flex-end",
+                  alignItems: "center",
+                  overflow: "hidden",
                 }}
-              />
+              >
+                {isSelected ? (
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: sparkAccent,
+                      marginBottom: 2,
+                    }}
+                  />
+                ) : null}
+                <View
+                  style={{
+                    width: "100%",
+                    maxWidth: 14,
+                    height: barH,
+                    borderTopLeftRadius: 2,
+                    borderTopRightRadius: 2,
+                    backgroundColor: isSelected ? sparkAccent : c.foregroundMuted,
+                    opacity: isSelected ? 1 : 0.42,
+                  }}
+                />
+              </View>
             </Pressable>
           );
         })}
@@ -305,6 +317,7 @@ export const BarTrendChart = memo(function BarTrendChart({
   emptyLabel,
   compact,
   providerLabels,
+  accentColor,
 }: {
   theme: PluginTheme;
   items: readonly TrendBarItem[];
@@ -313,8 +326,10 @@ export const BarTrendChart = memo(function BarTrendChart({
   emptyLabel: string;
   compact: boolean;
   providerLabels?: Record<ProviderId, string>;
+  accentColor?: string;
 }) {
   const c = theme.colors;
+  const barAccent = accentColor ?? c.accent;
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const { maxVal, hasAnyData } = useMemo(() => {
@@ -377,15 +392,21 @@ export const BarTrendChart = memo(function BarTrendChart({
         height: plotHeight,
         gap: items.length > 24 ? 3 : 5,
         paddingHorizontal: 4,
+        overflow: "hidden",
         minWidth: needsHorizontalScroll ? items.length * slotWidth : undefined,
         flex: needsHorizontalScroll ? undefined : 1,
       }}
     >
       {items.map((item) => {
         const active = activeItem?.key === item.key;
-        const totalH = item.value > 0 ? Math.max(3, Math.round((item.value / scaleMax) * (plotHeight - 6))) : 0;
+        const maxBarH = plotHeight - 6;
+        const totalH = item.value > 0 ? Math.max(3, Math.min(maxBarH, Math.round((item.value / scaleMax) * maxBarH))) : 0;
         const showStacked = stacked && item.providerValues && item.value > 0;
         const occupied = item.hasData ?? item.value > 0;
+        const stackedParts = showStacked
+          ? PROVIDERS.map((prov) => ({ prov, part: item.providerValues?.[prov] ?? 0 })).filter((entry) => entry.part > 0)
+          : [];
+        const stackedSum = stackedParts.reduce((sum, entry) => sum + entry.part, 0) || item.value;
         return (
           <Pressable
             key={item.key}
@@ -396,65 +417,84 @@ export const BarTrendChart = memo(function BarTrendChart({
               flex: needsHorizontalScroll ? undefined : 1,
               width: needsHorizontalScroll ? slotWidth - 4 : undefined,
               height: plotHeight,
-              justifyContent: "flex-end",
-              alignItems: "center",
             }}
           >
-            {totalH > 0 ? (
-              showStacked ? (
+            <View
+              style={{
+                width: "100%",
+                height: plotHeight,
+                justifyContent: "flex-end",
+                alignItems: "center",
+                overflow: "hidden",
+              }}
+            >
+              {totalH > 0 ? (
+                showStacked && stackedParts.length > 0 ? (
+                  <View
+                    style={{
+                      width: "82%",
+                      maxWidth: 32,
+                      minWidth: 6,
+                      borderTopLeftRadius: 3,
+                      borderTopRightRadius: 3,
+                      borderWidth: active ? 1 : 0,
+                      borderColor: c.foreground,
+                      opacity: selectedKey && !active ? 0.6 : 1,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: "100%",
+                        height: Math.min(maxBarH - (active ? 2 : 0), Math.max(totalH, stackedParts.length)),
+                        justifyContent: "flex-end",
+                      }}
+                    >
+                      {stackedParts.map(({ prov, part }) => (
+                        <View
+                          key={prov}
+                          style={{
+                            width: "100%",
+                            flexGrow: part / stackedSum,
+                            minHeight: 1,
+                            backgroundColor: providerBrandColor(prov),
+                          }}
+                        />
+                      ))}
+                    </View>
+                  </View>
+                ) : (
+                  <View
+                    style={{
+                      width: "82%",
+                      maxWidth: 32,
+                      minWidth: 6,
+                      height: totalH,
+                      borderTopLeftRadius: 3,
+                      borderTopRightRadius: 3,
+                      backgroundColor: barAccent,
+                      opacity: selectedKey && !active ? 0.5 : 1,
+                      borderWidth: active ? 1 : 0,
+                      borderColor: c.foreground,
+                    }}
+                  />
+                )
+              ) : occupied ? (
                 <View
                   style={{
                     width: "82%",
                     maxWidth: 32,
                     minWidth: 6,
-                    height: totalH,
-                    borderTopLeftRadius: 3,
-                    borderTopRightRadius: 3,
-                    overflow: "hidden",
-                    justifyContent: "flex-end",
-                    opacity: selectedKey && !active ? 0.6 : 1,
-                    borderWidth: active ? 1 : 0,
-                    borderColor: c.foreground,
-                  }}
-                >
-                  {PROVIDERS.map((prov) => {
-                    const part = item.providerValues?.[prov] ?? 0;
-                    if (part <= 0) return null;
-                    const segH = Math.max(2, Math.round((part / item.value) * totalH));
-                    return <View key={prov} style={{ width: "100%", height: segH, backgroundColor: providerBrandColor(prov) }} />;
-                  })}
-                </View>
-              ) : (
-                <View
-                  style={{
-                    width: "82%",
-                    maxWidth: 32,
-                    minWidth: 6,
-                    height: totalH,
-                    borderTopLeftRadius: 3,
-                    borderTopRightRadius: 3,
-                    backgroundColor: c.accent,
-                    opacity: selectedKey && !active ? 0.5 : 1,
-                    borderWidth: active ? 1 : 0,
-                    borderColor: c.foreground,
+                    height: 3,
+                    borderRadius: 1.5,
+                    backgroundColor: active ? barAccent : c.foregroundMuted,
+                    opacity: active ? 1 : 0.45,
                   }}
                 />
-              )
-            ) : occupied ? (
-              <View
-                style={{
-                  width: "82%",
-                  maxWidth: 32,
-                  minWidth: 6,
-                  height: 3,
-                  borderRadius: 1.5,
-                  backgroundColor: active ? c.accent : c.foregroundMuted,
-                  opacity: active ? 1 : 0.45,
-                }}
-              />
-            ) : (
-              <View style={{ width: "60%", maxWidth: 20, height: 1, backgroundColor: c.border }} />
-            )}
+              ) : (
+                <View style={{ width: "60%", maxWidth: 20, height: 1, backgroundColor: c.border }} />
+              )}
+            </View>
           </Pressable>
         );
       })}
@@ -511,7 +551,7 @@ export const BarTrendChart = memo(function BarTrendChart({
             <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
               {activeItem.fullLabel}
             </Text>
-            <Text style={{ color: c.accent, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            <Text style={{ color: barAccent, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
               {activeItem.valueText}
             </Text>
             {activeItem.detailText ? (
@@ -632,7 +672,7 @@ export const DistributionBars = memo(function DistributionBars({
               paddingVertical: 6,
               borderRadius: 5,
               borderWidth: 1,
-              borderColor: item.active ? c.accent : c.border,
+              borderColor: item.active ? barColor : c.border,
               backgroundColor: item.active ? c.surface2 : c.surface1,
             }}
           >

@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatSpeed, formatUsd } from "../shared/format";
@@ -8,14 +8,15 @@ import { PROVIDERS, type ProviderFilter, type ProviderId } from "../shared/schem
 import type { UsageBreakdownRow, UsageInput, UsageQuery, UsageRequestLog } from "../shared/usage-schema";
 import { BarTrendChart, DistributionBars, ProgressMeter, type DistributionItem, type TrendBarItem } from "./charts";
 import {
+  defaultCustomRangeStrings,
   errorText,
   formatCompactCount,
-  formatDateTime,
   formatDurationHuman,
   formatInteger,
   formatPercentValue,
+  formatRequestLogTime,
   formatTime,
-  formatTimeSeconds,
+  parseLocalBoundaryIso,
 } from "./format";
 import { messages } from "./messages";
 import {
@@ -29,13 +30,14 @@ import {
   TelemetryDivider,
   TelemetryItem,
   TelemetryStrip,
+  activeAccentColor,
   providerBrandColor,
   type SelectOption,
 } from "./ui";
 import { useUsageQuery } from "./usage-data";
 import { readStoredJson, writeStoredJson } from "./web";
 
-type PresetRange = Exclude<UsageQuery["range"], "custom">;
+type RangeValue = UsageQuery["range"];
 type Granularity = UsageQuery["granularity"];
 type StatusFilter = UsageQuery["statusFilter"];
 type SortKey = UsageQuery["sort"];
@@ -45,7 +47,41 @@ type DrillTab = "requests" | "vendors" | "models" | "projects";
 
 const USAGE_PAGE_SIZE = 50;
 const USAGE_STORAGE_PREFIX = "sm.usage.v1:";
-const VALID_RANGES = new Set<string>(["today", "24h", "7d", "30d", "month", "all"]);
+
+const REQ_COLS = {
+  timeMulti: 118,
+  timeSingle: 76,
+  app: 116,
+  vendor: 96,
+  modelMin: 170,
+  sessionMin: 136,
+  cost: 84,
+  newInput: 78,
+  output: 72,
+  cacheRead: 80,
+  speed: 92,
+  ttft: 74,
+  gap: 8,
+  padX: 14,
+} as const;
+
+function requestTableMinWidth(multiDay: boolean): number {
+  const timeW = multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle;
+  const colsSum =
+    timeW +
+    REQ_COLS.app +
+    REQ_COLS.vendor +
+    REQ_COLS.modelMin +
+    REQ_COLS.sessionMin +
+    REQ_COLS.cost +
+    REQ_COLS.newInput +
+    REQ_COLS.output +
+    REQ_COLS.cacheRead +
+    REQ_COLS.speed +
+    REQ_COLS.ttft;
+  return colsSum + 10 * REQ_COLS.gap + 2 * REQ_COLS.padX;
+}
+const VALID_RANGES = new Set<string>(["today", "24h", "7d", "30d", "month", "all", "custom"]);
 const VALID_GRANULARITIES = new Set<string>(["auto", "hour", "day", "week"]);
 const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
 const VALID_METRICS = new Set<string>(["cost", "requests", "tokens", "cacheHit"]);
@@ -53,7 +89,9 @@ const VALID_CHART_MODES = new Set<string>(["bar", "stacked"]);
 const VALID_DRILL_TABS = new Set<string>(["requests", "vendors", "models", "projects"]);
 
 interface RememberedUsageState {
-  range: PresetRange;
+  range: RangeValue;
+  customStart: string;
+  customEnd: string;
   granularity: Granularity;
   provider: ProviderFilter;
   metric: KpiMetric;
@@ -61,40 +99,53 @@ interface RememberedUsageState {
   drillTab: DrillTab;
 }
 
-const DEFAULT_USAGE_STATE: RememberedUsageState = {
-  range: "today",
-  granularity: "auto",
-  provider: "all",
-  metric: "tokens",
-  chartMode: "bar",
-  drillTab: "requests",
-};
+function defaultUsageState(): RememberedUsageState {
+  const custom = defaultCustomRangeStrings();
+  return {
+    range: "today",
+    customStart: custom.start,
+    customEnd: custom.end,
+    granularity: "auto",
+    provider: "all",
+    metric: "tokens",
+    chartMode: "bar",
+    drillTab: "requests",
+  };
+}
 
 const rememberedUsage = new Map<string, RememberedUsageState>();
 
 function loadRememberedUsage(hostId: string): RememberedUsageState {
   const mem = rememberedUsage.get(hostId);
   if (mem) return mem;
+  const fallback = defaultUsageState();
   const stored = readStoredJson<Partial<RememberedUsageState>>(`${USAGE_STORAGE_PREFIX}${hostId}`);
+  const storedStart = stored && typeof stored.customStart === "string" ? stored.customStart.trim() : "";
+  const storedEnd = stored && typeof stored.customEnd === "string" ? stored.customEnd.trim() : "";
+  const storedStartIso = storedStart ? parseLocalBoundaryIso(storedStart, "start") : null;
+  const storedEndIso = storedEnd ? parseLocalBoundaryIso(storedEnd, "end") : null;
+  const storedCustomValid = Boolean(storedStartIso && storedEndIso && Date.parse(storedStartIso) < Date.parse(storedEndIso));
   const state: RememberedUsageState = {
-    range: stored && typeof stored.range === "string" && VALID_RANGES.has(stored.range) ? (stored.range as PresetRange) : DEFAULT_USAGE_STATE.range,
+    range: stored && typeof stored.range === "string" && VALID_RANGES.has(stored.range) ? (stored.range as RangeValue) : fallback.range,
+    customStart: storedCustomValid ? storedStart : fallback.customStart,
+    customEnd: storedCustomValid ? storedEnd : fallback.customEnd,
     granularity:
       stored && typeof stored.granularity === "string" && VALID_GRANULARITIES.has(stored.granularity)
         ? (stored.granularity as Granularity)
-        : DEFAULT_USAGE_STATE.granularity,
+        : fallback.granularity,
     provider:
       stored && typeof stored.provider === "string" && VALID_PROVIDERS.has(stored.provider)
         ? (stored.provider as ProviderFilter)
-        : DEFAULT_USAGE_STATE.provider,
-    metric: stored && typeof stored.metric === "string" && VALID_METRICS.has(stored.metric) ? (stored.metric as KpiMetric) : DEFAULT_USAGE_STATE.metric,
+        : fallback.provider,
+    metric: stored && typeof stored.metric === "string" && VALID_METRICS.has(stored.metric) ? (stored.metric as KpiMetric) : fallback.metric,
     chartMode:
       stored && typeof stored.chartMode === "string" && VALID_CHART_MODES.has(stored.chartMode)
         ? (stored.chartMode as ChartMode)
-        : DEFAULT_USAGE_STATE.chartMode,
+        : fallback.chartMode,
     drillTab:
       stored && typeof stored.drillTab === "string" && VALID_DRILL_TABS.has(stored.drillTab)
         ? (stored.drillTab as DrillTab)
-        : DEFAULT_USAGE_STATE.drillTab,
+        : fallback.drillTab,
   };
   rememberedUsage.set(hostId, state);
   return state;
@@ -147,7 +198,23 @@ export function UsageView({
     }
   }, []);
 
-  const [range, setRange] = useState<PresetRange>(sessionFilterKey ? "all" : saved.range);
+  const [range, setRange] = useState<RangeValue>(sessionFilterKey ? "all" : saved.range);
+  const [customStart, setCustomStart] = useState<string>(saved.customStart);
+  const [customEnd, setCustomEnd] = useState<string>(saved.customEnd);
+  const [committedCustom, setCommittedCustom] = useState<{ start: string; end: string; startIso: string; endIso: string }>(() => {
+    const s = parseLocalBoundaryIso(saved.customStart, "start");
+    const e = parseLocalBoundaryIso(saved.customEnd, "end");
+    if (s && e && Date.parse(s) < Date.parse(e)) {
+      return { start: saved.customStart.trim(), end: saved.customEnd.trim(), startIso: s, endIso: e };
+    }
+    const def = defaultCustomRangeStrings();
+    return {
+      start: def.start,
+      end: def.end,
+      startIso: parseLocalBoundaryIso(def.start, "start")!,
+      endIso: parseLocalBoundaryIso(def.end, "end")!,
+    };
+  });
   const [granularity, setGranularity] = useState<Granularity>(saved.granularity);
   const [provider, setProvider] = useState<ProviderFilter>(saved.provider);
   const [vendor, setVendor] = useState<string | null>(null);
@@ -165,8 +232,26 @@ export function UsageView({
   const [kpiExpanded, setKpiExpanded] = useState(false);
   const prevSessionRef = useRef<string | null>(sessionFilterKey);
 
+  const customValidation = useMemo(() => {
+    const startIso = parseLocalBoundaryIso(customStart, "start");
+    const endIso = parseLocalBoundaryIso(customEnd, "end");
+    const valid = Boolean(startIso && endIso && Date.parse(startIso) < Date.parse(endIso));
+    return { valid, startIso, endIso };
+  }, [customStart, customEnd]);
+
+  useEffect(() => {
+    if (customValidation.valid && customValidation.startIso && customValidation.endIso) {
+      setCommittedCustom({
+        start: customStart.trim(),
+        end: customEnd.trim(),
+        startIso: customValidation.startIso,
+        endIso: customValidation.endIso,
+      });
+    }
+  }, [customEnd, customStart, customValidation.valid, customValidation.startIso, customValidation.endIso]);
+
   // When deep-linked to a specific session, default to "all" range so historical sessions show data immediately;
-  // when exiting single-session scope, restore remembered range/provider cleanly.
+  // when exiting single-session scope, restore remembered general range, custom dates, and provider cleanly.
   useEffect(() => {
     if (sessionFilterKey) {
       setRange("all");
@@ -176,22 +261,47 @@ export function UsageView({
       setProjectKey(null);
       setPage(0);
     } else if (prevSessionRef.current) {
-      setRange(saved.range);
-      setProvider(saved.provider);
+      const latestSaved = loadRememberedUsage(hostId);
+      const sIso = parseLocalBoundaryIso(latestSaved.customStart, "start");
+      const eIso = parseLocalBoundaryIso(latestSaved.customEnd, "end");
+      setRange(latestSaved.range);
+      setProvider(latestSaved.provider);
+      setVendor(null);
+      setModel(null);
+      setProjectKey(null);
+      setStatusFilter("all");
+      setSearch("");
+      setSearchResetToken((token) => token + 1);
+      setCustomStart(latestSaved.customStart);
+      setCustomEnd(latestSaved.customEnd);
+      if (sIso && eIso && Date.parse(sIso) < Date.parse(eIso)) {
+        setCommittedCustom({ start: latestSaved.customStart, end: latestSaved.customEnd, startIso: sIso, endIso: eIso });
+      }
       setPage(0);
     }
     prevSessionRef.current = sessionFilterKey;
-  }, [saved.provider, saved.range, sessionFilterKey]);
+  }, [hostId, sessionFilterKey]);
 
   useEffect(() => {
     if (!sessionFilterKey) {
-      saveRememberedUsage(hostId, { range, granularity, provider, metric, chartMode, drillTab });
+      saveRememberedUsage(hostId, {
+        range,
+        customStart: committedCustom.start,
+        customEnd: committedCustom.end,
+        granularity,
+        provider,
+        metric,
+        chartMode,
+        drillTab,
+      });
     }
-  }, [hostId, range, granularity, provider, metric, chartMode, drillTab, sessionFilterKey]);
+  }, [hostId, range, committedCustom.start, committedCustom.end, granularity, provider, metric, chartMode, drillTab, sessionFilterKey]);
 
   const queryInput: UsageInput = useMemo(
     () => ({
       range,
+      startIso: range === "custom" ? committedCustom.startIso : null,
+      endIso: range === "custom" ? committedCustom.endIso : null,
       granularity,
       tzOffsetMinutes,
       timeZone,
@@ -207,7 +317,24 @@ export function UsageView({
       page,
       pageSize: USAGE_PAGE_SIZE,
     }),
-    [range, granularity, tzOffsetMinutes, timeZone, provider, vendor, model, projectKey, sessionFilterKey, statusFilter, search, sort, direction, page],
+    [
+      range,
+      committedCustom.startIso,
+      committedCustom.endIso,
+      granularity,
+      tzOffsetMinutes,
+      timeZone,
+      provider,
+      vendor,
+      model,
+      projectKey,
+      sessionFilterKey,
+      statusFilter,
+      search,
+      sort,
+      direction,
+      page,
+    ],
   );
 
   const query = useUsageQuery(hostId, queryInput, true);
@@ -215,6 +342,7 @@ export function UsageView({
   const compact = mode === "compact";
   const wide = mode === "wide";
   const px = compact ? 12 : 16;
+  const accentColor = activeAccentColor(theme, provider);
 
   const commitSearch = useCallback((value: string) => {
     setSearch((cur) => {
@@ -228,11 +356,18 @@ export function UsageView({
     setProvider(next);
     setVendor(null);
     setModel(null);
+    setProjectKey(null);
     setPage(0);
   }, []);
 
   const resetFilters = useCallback(() => {
+    const defCustom = defaultCustomRangeStrings();
+    const defStartIso = parseLocalBoundaryIso(defCustom.start, "start")!;
+    const defEndIso = parseLocalBoundaryIso(defCustom.end, "end")!;
     setRange("today");
+    setCustomStart(defCustom.start);
+    setCustomEnd(defCustom.end);
+    setCommittedCustom({ start: defCustom.start, end: defCustom.end, startIso: defStartIso, endIso: defEndIso });
     setGranularity("auto");
     setProvider("all");
     setVendor(null);
@@ -280,7 +415,7 @@ export function UsageView({
     [t],
   );
 
-  const rangeOptions = useMemo<SelectOption<PresetRange>[]>(
+  const rangeOptions = useMemo<SelectOption<RangeValue>[]>(
     () => [
       { value: "today", label: t("usage.range.today") },
       { value: "24h", label: t("usage.range.24h") },
@@ -288,9 +423,17 @@ export function UsageView({
       { value: "30d", label: t("usage.range.30d") },
       { value: "month", label: t("usage.range.month") },
       { value: "all", label: t("usage.range.all") },
+      { value: "custom", label: t("usage.range.custom") },
     ],
     [t],
   );
+
+  const customRangeButtonLabel = useMemo(() => {
+    if (range !== "custom") return undefined;
+    const s = committedCustom.start.replace(/^\d{4}-/, "");
+    const e = committedCustom.end.replace(/^\d{4}-/, "");
+    return s && e ? `${s} ~ ${e}` : t("usage.range.custom");
+  }, [committedCustom.end, committedCustom.start, range, t]);
 
   const granularityOptions = useMemo<SelectOption<Granularity>[]>(
     () => [
@@ -305,39 +448,52 @@ export function UsageView({
   const sessionLogLabel = t("usage.vendorSessionLog");
   const unknownModelLabel = t("usage.unknownModel");
 
-  const vendorOptions = useMemo<SelectOption<string>[]>(
-    () => [
+  const vendorOptions = useMemo<SelectOption<string>[]>(() => {
+    const facets = data?.facets.vendors ?? [];
+    const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
-      ...(data?.facets.vendors ?? []).map((item) => ({
+      ...facets.map((item) => ({
         value: item.id,
         label: `${formatVendorLabel(item.label, sessionLogLabel)} (${item.requests})`,
       })),
-    ],
-    [data?.facets.vendors, sessionLogLabel, t],
-  );
+    ];
+    if (vendor && !facets.some((item) => item.id === vendor)) {
+      options.push({ value: vendor, label: formatVendorLabel(vendor, sessionLogLabel) });
+    }
+    return options;
+  }, [data?.facets.vendors, sessionLogLabel, t, vendor]);
 
-  const modelOptions = useMemo<SelectOption<string>[]>(
-    () => [
+  const modelOptions = useMemo<SelectOption<string>[]>(() => {
+    const facets = data?.facets.models ?? [];
+    const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
-      ...(data?.facets.models ?? []).map((item) => ({
+      ...facets.map((item) => ({
         value: item.id,
         label: `${formatModelLabel(item.label, unknownModelLabel)} (${item.requests})`,
       })),
-    ],
-    [data?.facets.models, t, unknownModelLabel],
-  );
+    ];
+    if (model && !facets.some((item) => item.id === model)) {
+      options.push({ value: model, label: formatModelLabel(model, unknownModelLabel) });
+    }
+    return options;
+  }, [data?.facets.models, model, t, unknownModelLabel]);
 
-  const projectOptions = useMemo<SelectOption<string>[]>(
-    () => [
+  const projectOptions = useMemo<SelectOption<string>[]>(() => {
+    const facets = data?.facets.projects ?? [];
+    const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
-      ...(data?.facets.projects ?? []).map((item) => ({
+      ...facets.map((item) => ({
         value: item.id,
         label: `${baseName(item.label)} (${item.requests})`,
         hint: item.label,
       })),
-    ],
-    [data?.facets.projects, t],
-  );
+    ];
+    if (projectKey && !facets.some((item) => item.id === projectKey)) {
+      const cleanLabel = projectKey.replace(/^cwd:/, "");
+      options.push({ value: projectKey, label: baseName(cleanLabel), hint: cleanLabel });
+    }
+    return options;
+  }, [data?.facets.projects, projectKey, t]);
 
   const statusOptions = useMemo<SelectOption<StatusFilter>[]>(
     () => [
@@ -535,7 +691,30 @@ export function UsageView({
     },
   ];
 
-  const multiDayRequests = range !== "today" && range !== "24h";
+  const multiDayRequests = useMemo(() => {
+    if (range !== "today" && range !== "24h") return true;
+    if (range === "today") return false;
+    // Last 24h usually crosses local midnight; show dates whenever the returned window or rows span >1 local calendar day.
+    const startIso = data?.rangeStartIso;
+    const endIso = data?.rangeEndIso;
+    if (startIso && endIso) {
+      const s = new Date(startIso);
+      const e = new Date(Date.parse(endIso) - 1);
+      if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime())) {
+        if (s.getFullYear() !== e.getFullYear() || s.getMonth() !== e.getMonth() || s.getDate() !== e.getDate()) return true;
+      }
+    }
+    let firstDay: string | null = null;
+    for (const req of requests) {
+      if (!req.timestamp) continue;
+      const d = new Date(req.timestamp);
+      if (Number.isNaN(d.getTime())) continue;
+      const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      if (firstDay === null) firstDay = dayKey;
+      else if (firstDay !== dayKey) return true;
+    }
+    return false;
+  }, [data?.rangeEndIso, data?.rangeStartIso, range, requests]);
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
@@ -568,31 +747,18 @@ export function UsageView({
         ) : null}
       </TelemetryStrip>
 
-      {/* Band 3: 2-Row CC Switch-Inspired Filter Toolbar */}
+      {/* Band 3: 2-Row Unified Filter Toolbar (aligned with Sessions / Extensions / Trash) */}
       <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface0 }}>
+        {/* Row 1: Provider Segmented Bar + Search (identical alignment across all 4 main tabs) */}
         <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Select<PresetRange>
-              theme={theme}
-              compact
-              label={t("usage.timeLabel")}
-              value={range}
-              options={rangeOptions}
-              highlighted={range !== "today"}
-              onChange={(next) => {
-                setRange(next);
-                setPage(0);
-              }}
-            />
-            <ProviderBar
-              theme={theme}
-              value={provider}
-              total={facetProviderTotal}
-              counts={data?.facets.byProvider}
-              onChange={changeProvider}
-              labels={providerLabels}
-            />
-          </View>
+          <ProviderBar
+            theme={theme}
+            value={provider}
+            total={facetProviderTotal}
+            counts={data?.facets.byProvider}
+            onChange={changeProvider}
+            labels={providerLabels}
+          />
           <SearchBox
             theme={theme}
             compact={compact}
@@ -600,10 +766,75 @@ export function UsageView({
             clearLabel={t("toolbar.clearSearch")}
             resetToken={searchResetToken}
             onCommit={commitSearch}
+            accentColor={accentColor}
           />
         </View>
 
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 6, alignItems: "center" }}>
+        {/* Row 2: Time Controls | Dimension Filters (clean wrapping layout with anchored dropdowns) */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <Select<RangeValue>
+            theme={theme}
+            compact
+            label={t("usage.timeLabel")}
+            value={range}
+            displayValue={customRangeButtonLabel}
+            options={rangeOptions}
+            highlighted={range !== "today"}
+            accentColor={accentColor}
+            onChange={(next) => {
+              setRange(next);
+              setPage(0);
+            }}
+          />
+          {range === "custom" ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                minHeight: 28,
+                paddingHorizontal: 7,
+                borderRadius: 5,
+                borderWidth: 1,
+                borderColor: customValidation.valid ? accentColor : c.statusWarning,
+                backgroundColor: c.surface1,
+              }}
+            >
+              <Icon name="Calendar" size={12} color={customValidation.valid ? accentColor : c.statusWarning} />
+              <TextInput
+                value={customStart}
+                onChangeText={(val) => {
+                  setCustomStart(val);
+                  setPage(0);
+                }}
+                placeholder="YYYY-MM-DD"
+                placeholderTextColor={c.foregroundMuted}
+                accessibilityLabel={t("usage.customStart")}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ width: 92, color: c.foreground, fontSize: 11.5, fontFamily: "monospace", paddingVertical: 2 }}
+              />
+              <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>~</Text>
+              <TextInput
+                value={customEnd}
+                onChangeText={(val) => {
+                  setCustomEnd(val);
+                  setPage(0);
+                }}
+                placeholder="YYYY-MM-DD"
+                placeholderTextColor={c.foregroundMuted}
+                accessibilityLabel={t("usage.customEnd")}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{ width: 92, color: c.foreground, fontSize: 11.5, fontFamily: "monospace", paddingVertical: 2 }}
+              />
+            </View>
+          ) : null}
+          {range === "custom" && !customValidation.valid ? (
+            <Text style={{ color: c.statusWarning, fontSize: 11 }}>
+              {t("usage.customInvalidHint", { active: `${committedCustom.start} ~ ${committedCustom.end}` })}
+            </Text>
+          ) : null}
           <Select<Granularity>
             theme={theme}
             compact
@@ -611,11 +842,13 @@ export function UsageView({
             value={granularity}
             options={granularityOptions}
             highlighted={granularity !== "auto"}
+            accentColor={accentColor}
             onChange={(next) => {
               setGranularity(next);
               setPage(0);
             }}
           />
+          {!compact ? <TelemetryDivider theme={theme} /> : null}
           <Select<string>
             theme={theme}
             compact
@@ -623,6 +856,7 @@ export function UsageView({
             value={vendor ?? ""}
             options={vendorOptions}
             highlighted={Boolean(vendor)}
+            accentColor={accentColor}
             onChange={(val) => {
               setVendor(val || null);
               setPage(0);
@@ -635,6 +869,7 @@ export function UsageView({
             value={model ?? ""}
             options={modelOptions}
             highlighted={Boolean(model)}
+            accentColor={accentColor}
             onChange={(val) => {
               setModel(val || null);
               setPage(0);
@@ -647,6 +882,7 @@ export function UsageView({
             value={projectKey ?? ""}
             options={projectOptions}
             highlighted={Boolean(projectKey)}
+            accentColor={accentColor}
             onChange={(val) => {
               setProjectKey(val || null);
               setPage(0);
@@ -659,13 +895,14 @@ export function UsageView({
             value={statusFilter}
             options={statusOptions}
             highlighted={statusFilter !== "all"}
+            accentColor={accentColor}
             onChange={(next) => {
               setStatusFilter(next);
               setPage(0);
             }}
           />
           {hasActiveFilters ? <Button theme={theme} compact variant="ghost" icon="X" label={t("filter.reset")} onPress={resetFilters} /> : null}
-        </ScrollView>
+        </View>
 
         {sessionFilterKey ? (
           <Banner
@@ -723,7 +960,7 @@ export function UsageView({
                       borderRightWidth: (!compact && idx < 3) || (compact && idx % 2 === 0) ? 1 : 0,
                       borderBottomWidth: active ? 2.5 : compact && idx < 2 ? 1 : 1,
                       borderRightColor: c.border,
-                      borderBottomColor: active ? c.accent : c.border,
+                      borderBottomColor: active ? accentColor : c.border,
                     })}
                   >
                     <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
@@ -785,11 +1022,11 @@ export function UsageView({
             ) : null}
           </View>
 
-          {/* Section 2: Graphical Trend Chart Card (modeled after 3.png middle bar chart) */}
+          {/* Section 2: Graphical Trend Chart Card */}
           <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 14, gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Icon name="BarChart3" size={14} color={c.accent} />
+                <Icon name="BarChart3" size={14} color={accentColor} />
                 <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }}>
                   {`${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`}
                 </Text>
@@ -840,6 +1077,7 @@ export function UsageView({
               emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
               compact={compact}
               providerLabels={engineLabels}
+              accentColor={accentColor}
             />
           </View>
 
@@ -927,7 +1165,7 @@ export function UsageView({
                         borderWidth: 1,
                         borderColor: active ? c.border : "transparent",
                         borderBottomWidth: active ? 2 : 1,
-                        borderBottomColor: active ? c.accent : "transparent",
+                        borderBottomColor: active ? accentColor : "transparent",
                       }}
                     >
                       <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: active ? "700" : "500" }}>
@@ -950,6 +1188,7 @@ export function UsageView({
                     label={t("filter.sort")}
                     value={sort}
                     options={sortOptions}
+                    accentColor={accentColor}
                     onChange={(next) => {
                       setSort(next);
                       setPage(0);
@@ -982,30 +1221,32 @@ export function UsageView({
                 </View>
               ) : (
                 <View>
-                  <ScrollView horizontal showsHorizontalScrollIndicator>
-                    <View style={{ minWidth: 880, width: "100%" }}>
+                  <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={{ flexGrow: 1 }}>
+                    <View style={{ flex: 1, minWidth: requestTableMinWidth(multiDayRequests) }}>
                       {/* Table Header */}
                       <View
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
-                          paddingHorizontal: 12,
+                          gap: REQ_COLS.gap,
+                          paddingHorizontal: REQ_COLS.padX,
                           paddingVertical: 8,
                           borderBottomWidth: 1,
                           borderBottomColor: c.border,
                           backgroundColor: c.surface0,
                         }}
                       >
-                        <ColHeader theme={theme} label={t("usage.col.time")} width={multiDayRequests ? 116 : 78} />
-                        <ColHeader theme={theme} label={t("usage.col.app")} width={110} />
-                        <ColHeader theme={theme} label={t("usage.col.vendor")} width={96} />
-                        <ColHeader theme={theme} label={t("usage.col.model")} flex={1} minWidth={160} />
-                        <ColHeader theme={theme} label={t("usage.col.cost")} width={78} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.newInput")} width={78} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.output")} width={72} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.cacheRead")} width={82} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.speed")} width={82} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.ttft")} width={72} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.time")} width={multiDayRequests ? REQ_COLS.timeMulti : REQ_COLS.timeSingle} />
+                        <ColHeader theme={theme} label={t("usage.col.app")} width={REQ_COLS.app} />
+                        <ColHeader theme={theme} label={t("usage.col.vendor")} width={REQ_COLS.vendor} />
+                        <ColHeader theme={theme} label={t("usage.col.model")} flex={1.3} minWidth={REQ_COLS.modelMin} />
+                        <ColHeader theme={theme} label={t("usage.col.session")} flex={1.1} minWidth={REQ_COLS.sessionMin} />
+                        <ColHeader theme={theme} label={t("usage.col.cost")} width={REQ_COLS.cost} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.newInput")} width={REQ_COLS.newInput} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.output")} width={REQ_COLS.output} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.cacheRead")} width={REQ_COLS.cacheRead} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.speed")} width={REQ_COLS.speed} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.ttft")} width={REQ_COLS.ttft} align="right" />
                       </View>
 
                       {requests.map((req) => (
@@ -1018,6 +1259,7 @@ export function UsageView({
                           providerLabel={providerLabels[req.provider]}
                           vendorLabel={formatVendorLabel(req.vendor, sessionLogLabel)}
                           modelLabel={formatModelLabel(req.model ?? req.normalizedModel, unknownModelLabel)}
+                          sessionLabel={req.sessionTitle || baseName(req.projectPath) || t("list.untitled")}
                           unpricedLabel={t("usage.unpriced")}
                           subagentLabel={t("usage.subagentTag")}
                           onOpenSession={onOpenSession}
@@ -1140,7 +1382,6 @@ function ColHeader({
         color: theme.colors.foregroundMuted,
         fontSize: 11,
         fontWeight: "700",
-        paddingHorizontal: 4,
       }}
     >
       {label}
@@ -1156,6 +1397,7 @@ const RequestLogRow = memo(function RequestLogRow({
   providerLabel,
   vendorLabel,
   modelLabel,
+  sessionLabel,
   unpricedLabel,
   subagentLabel,
   onOpenSession,
@@ -1167,12 +1409,13 @@ const RequestLogRow = memo(function RequestLogRow({
   providerLabel: string;
   vendorLabel: string;
   modelLabel: string;
+  sessionLabel: string;
   unpricedLabel: string;
   subagentLabel: string;
   onOpenSession(sessionKey: string): void;
 }) {
   const c = theme.colors;
-  const timeText = multiDay ? formatDateTime(req.timestamp, locale) : formatTimeSeconds(req.timestamp, locale);
+  const timeText = formatRequestLogTime(req.timestamp, multiDay);
   const speedText = req.speedTokPerSec != null ? `≈${Math.round(req.speedTokPerSec)} tok/s` : "—";
   const ttftText = req.ttftMs != null ? `≈${formatDurationHuman(req.ttftMs, locale)}` : "—";
 
@@ -1183,7 +1426,8 @@ const RequestLogRow = memo(function RequestLogRow({
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
-        paddingHorizontal: 12,
+        gap: REQ_COLS.gap,
+        paddingHorizontal: REQ_COLS.padX,
         paddingVertical: 9,
         borderBottomWidth: 1,
         borderBottomColor: c.border,
@@ -1193,8 +1437,7 @@ const RequestLogRow = memo(function RequestLogRow({
       <Text
         numberOfLines={1}
         style={{
-          width: multiDay ? 116 : 78,
-          paddingHorizontal: 4,
+          width: multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle,
           color: c.foregroundMuted,
           fontSize: 11.5,
           fontFamily: "monospace",
@@ -1204,18 +1447,18 @@ const RequestLogRow = memo(function RequestLogRow({
         {timeText}
       </Text>
 
-      <View style={{ width: 110, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ width: REQ_COLS.app, flexDirection: "row", alignItems: "center", gap: 6 }}>
         <ProviderLogo provider={req.provider} size={13} />
         <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
           {providerLabel}
         </Text>
       </View>
 
-      <Text numberOfLines={1} style={{ width: 96, paddingHorizontal: 4, color: c.foregroundMuted, fontSize: 12 }}>
+      <Text numberOfLines={1} style={{ width: REQ_COLS.vendor, color: c.foregroundMuted, fontSize: 12 }}>
         {vendorLabel}
       </Text>
 
-      <View style={{ flex: 1, minWidth: 160, paddingHorizontal: 4, flexDirection: "row", alignItems: "center", gap: 5 }}>
+      <View style={{ flex: 1.3, minWidth: REQ_COLS.modelMin, flexDirection: "row", alignItems: "center", gap: 5 }}>
         <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", flexShrink: 1 }}>
           {modelLabel}
         </Text>
@@ -1225,11 +1468,14 @@ const RequestLogRow = memo(function RequestLogRow({
         ) : null}
       </View>
 
+      <Text numberOfLines={1} style={{ flex: 1.1, minWidth: REQ_COLS.sessionMin, color: c.foregroundMuted, fontSize: 11.5 }}>
+        {sessionLabel}
+      </Text>
+
       <Text
         numberOfLines={1}
         style={{
-          width: 78,
-          paddingHorizontal: 4,
+          width: REQ_COLS.cost,
           textAlign: "right",
           color: req.costUsd != null ? c.foreground : c.foregroundMuted,
           fontSize: 11.5,
@@ -1242,14 +1488,14 @@ const RequestLogRow = memo(function RequestLogRow({
 
       <Text
         numberOfLines={1}
-        style={{ width: 78, paddingHorizontal: 4, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+        style={{ width: REQ_COLS.newInput, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
       >
         {formatInteger(req.tokens.input, locale)}
       </Text>
 
       <Text
         numberOfLines={1}
-        style={{ width: 72, paddingHorizontal: 4, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+        style={{ width: REQ_COLS.output, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
       >
         {formatInteger(req.tokens.output, locale)}
       </Text>
@@ -1257,8 +1503,7 @@ const RequestLogRow = memo(function RequestLogRow({
       <Text
         numberOfLines={1}
         style={{
-          width: 82,
-          paddingHorizontal: 4,
+          width: REQ_COLS.cacheRead,
           textAlign: "right",
           color: c.foreground,
           fontSize: 11.5,
@@ -1272,8 +1517,7 @@ const RequestLogRow = memo(function RequestLogRow({
       <Text
         numberOfLines={1}
         style={{
-          width: 82,
-          paddingHorizontal: 4,
+          width: REQ_COLS.speed,
           textAlign: "right",
           color: req.speedTokPerSec != null ? c.statusSuccess : c.foregroundMuted,
           fontSize: 11.5,
@@ -1287,8 +1531,7 @@ const RequestLogRow = memo(function RequestLogRow({
       <Text
         numberOfLines={1}
         style={{
-          width: 72,
-          paddingHorizontal: 4,
+          width: REQ_COLS.ttft,
           textAlign: "right",
           color: req.ttftMs != null ? c.foreground : c.foregroundMuted,
           fontSize: 11.5,

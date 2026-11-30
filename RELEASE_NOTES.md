@@ -1,17 +1,20 @@
-SessionManager 0.4.0 for Paseo: multi-agent Usage Analytics, live & historical `/context` + `/status` session telemetry, zero-dependency telemetry parsers, and extension deduplication + scroll stability fixes.
+SessionManager 0.4.1 for Paseo: Antigravity ghost-session cleanup, official multi-provider pricing, accurate TTFT & generation speed across Claude Code / Codex / Antigravity, 10-category `/context` window breakdowns, anchored dropdowns, custom date ranges, and unified provider brand styling.
 
-- **Multi-agent Usage Analytics (`Usage` / `用量` tab, `sm.usage.query`)**:
-  - Cross-agent request and token analytics across Claude Code, Codex, and Antigravity, accessible from the top navigation bar, Command Center (`⌘K` / `Ctrl+K`), or per-session drill-down buttons.
-  - KPI summary cards for static reference API cost, deduplicated requests, total tokens, and cache hit rate, paired with an interactive Bar / By-App Stacked trend chart (Auto, Hourly, Daily, Weekly buckets) and Model / Application distribution bars.
-  - Paginated drill-down tables (`Request logs` with expandable token, TTFT, and latency details, plus `Vendors`, `Models`, and `Projects`) and single-session usage filtering.
-- **Live & Historical `/context` + `/status` Session Telemetry**:
-  - Redesigned session inspector with segmented sub-tabs (`Context & Status` · `Conversation` · `Files & Meta`), compact status pill strip, and adaptive polling while inspecting running/recent sessions.
-  - Context window composition bar (`Cached context`, `Cache write`, `New input`, `Remaining space`) with multi-orchestrator model breakdown for Antigravity, generation/turn `tok/s` speed sparkline, TTFT & model/tool timing, observed local rate-limit quota windows (credentials are never read and external billing APIs are never queried), and a compaction/status timeline.
-  - Inline session-row indicators showing active model, context window `%`, compact token total, and compaction count.
-- **Zero-dependency Multi-agent Telemetry Parsers**:
-  - Streaming Claude JSONL deduplication (`message.id` + `requestId`) with subagent rollups, Codex cumulative/legacy `token_count` delta reconstruction + `rate_limits` snapshots, and zero-dependency protobuf wire-format decoding (`server/antigravity-protobuf.ts`) for Antigravity `conversations/<id>.db` (`steps.metadata`, `gen_metadata.data`, `model_Context`) with `(mtimeMs, size)` incremental caching.
-- **Extension Deduplication & ScrollView Stability**:
-  - Canonical path and ID deduplication across active, stashed, symlinked, and global/project skill & plugin registrations (`claude`, `codex`, `antigravity`), plus scoped `ScrollView` re-keying across Sessions, Extensions, and Trash views to eliminate stale view retention.
+- **Antigravity Undeletable Empty Ghost Cleanup (`server/scanner.ts`, `server/live.ts`)**:
+  - Build Antigravity session lists strictly from on-disk per-session artifacts (`conversations/*.db`, `brain/`, `annotations/`, `presence/`) so deleted rows lingering in `conversation_summaries.db` / `conversations_fts` never reappear as undeletable `0 B` ghosts.
+  - Release deletion protection for stale `not_fully_idle` / `RUNNING` summary rows older than 10 minutes without active `.db-wal`/`.db-shm` files, with fallback for legacy summary schemas and numeric/string timestamps.
+- **Official Reference API Pricing & Long-Context Tiers (`server/pricing.ts`)**:
+  - Added official reference rates and context windows across Claude Code (Haiku 3.5/4.5/5.5 with `>100k` 5× tier, Sonnet 3.5–5.5, Opus 3–5.5 incl. 4.6–4.8 1M windows, Fable 5/5.1/5.2), Codex (GPT-5 through GPT-6.2 Sol/Astra with `>272k` long-context tiering and 30-min cache write rates, codex-mini, o3/o4-mini), and Antigravity / Gemini (Gemini 2.5 through Gemini 4 Hydrogen/Neon/Carbon, with `>200k` tiering for Gemini 2.5/3 Pro).
+  - Normalized provider/gateway prefixes, date tags, and reasoning effort suffixes (`-low`..`-xhigh`/`-thinking`) so custom gateways (e.g., `codex-config-guard`) are priced accurately.
+- **Accurate Per-Request TTFT & Generation Speed (`server/telemetry.ts`, `server/antigravity-protobuf.ts`)**:
+  - Added per-request TTFT and `tok/s` speed for Claude Code (`api-request` / `requestRef`, `thinkingDurationMs`, `toolInputStreamMs`, single-use prompt fallback) and Codex (main-thread step timing, persisted `item_completed.started_at_ms`, origin-aligned `task_complete.time_to_first_token_ms`, full child-thread isolation across lifecycle, window, compaction, and usage events).
+  - Fixed Antigravity `≈17k`–`48k tok/s` speed spikes by computing end-to-end `f11 + f12` duration for `f4`-metered generations and suppressing implausible flush-only outliers.
+- **Detailed 10-Category `/context` Breakdown & Layout Polish (`shared/usage-schema.ts`, `server/antigravity-protobuf.ts`, `server/telemetry.ts`, `client/session-telemetry.tsx`)**:
+  - Extracts 10 context categories (`user_messages`, `agent_responses`, `tool_calls`, `system_prompt`, `system_tools`, `rules`, `skills`, `subagents`, `mcp_tools`, `system_messages`) across Antigravity (paginated 64-row `steps` + 8-row batched `gen_metadata` + on-demand single-generation decode + database-only session support), Claude Code (O(1) rolling prompt snapshots frozen at dispatch), and Codex (per-candidate input-boundary snapshots + idempotent compaction merging), using Hamilton largest-remainder apportionment.
+  - Upgraded the Context Window inspector with a 4-group summary bar, one-tap expand to all categories, distinct cache reuse/write/new-input bar, and multi-role `Orchestrator` progress meters displaying model IDs cleanly with separate tier badges.
+- **Usage Toolbar, Custom Date Range, Request Logs & Unified UI (`client/ui.tsx`, `client/charts.tsx`, `client/usage-view.tsx`, `client/format.ts`)**:
+  - Replaced centered modal pickers with `measureInWindow`-anchored `Select` dropdowns (auto-flip, viewport width/height clamping, built-in search for >8 options, mobile `keyboardShouldPersistTaps="handled"`).
+  - Reorganized Usage filters into a clean 2-row toolbar with DST-safe half-open custom `YYYY-MM-DD` ranges, validated persistence, and preserved facet labels; fixed Request Logs full-width expansion and tabular timestamps; unified provider brand accent colors across all tabs and fixed React Native Web chart bar vertical overflow & short stacked-bar selection outlines.
 
 Install: `paseo plugin add git:jjayjackie/SessionManager`, or extract the archive below on the daemon machine and run `paseo plugin install <path>`.
 Verify downloads with `SHA256SUMS.txt`.

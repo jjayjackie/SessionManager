@@ -437,6 +437,7 @@ it("refreshes an Antigravity summary-only session when its transcript and genera
   } finally {
     summaries.close();
   }
+  await writeFileDeep(join(host.antigravity, "presence", `${id}.lock`), "");
   const service = manager(host, { now });
   const { keys: [key] } = await service.listMatchingKeys(listQuery());
   assert.ok(key);
@@ -619,4 +620,397 @@ it("uses historical IANA offsets for calendar dates, weeks and DST hours", async
   const month = await service.queryUsage(query({ range: "month", timeZone: fall.timeZone }));
   assert.equal(month.rangeStartIso, "2026-11-01T07:00:00.000Z");
   assert.equal(month.totalRequests, 4);
+});
+
+it("ignores deleted Antigravity conversations lingering only in conversation_summaries.db", async (t) => {
+  const host = await makeHost("antigravity-deleted-summaries");
+  t.after(host.cleanup);
+  const ghostId = randomUUID();
+  const realId = randomUUID();
+  const summaries = new DatabaseSync(join(host.antigravity, "conversation_summaries.db"));
+  try {
+    summaries.exec(
+      "CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, not_fully_idle INTEGER, project_id TEXT, agent_name TEXT)",
+    );
+    const ins = summaries.prepare(
+      "INSERT INTO conversation_summaries VALUES (?, ?, '', ?, ?, '', 'CASCADE_RUN_STATUS_IDLE', 0, '', '')",
+    );
+    ins.run(ghostId, "Deleted ghost session", 5, created);
+    ins.run(realId, "Real session on disk", 2, created);
+  } finally {
+    summaries.close();
+  }
+  await writeFileDeep(
+    join(host.antigravity, "brain", realId, ".system_generated", "logs", "transcript.jsonl"),
+    jsonl([
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 1,
+        created_at: created,
+        model: "gemini-4-neon",
+        content: "Hello",
+        input_tokens: 100,
+        cache_read_tokens: 50,
+        output_tokens: 20,
+      },
+    ]),
+  );
+  const service = manager(host, { now });
+  const listed = await service.list(listQuery({ provider: "antigravity", includeShells: true }));
+  assert.deepEqual(
+    listed.items.map((item) => item.sessionId),
+    [realId],
+  );
+});
+
+it("prices Claude, Codex (custom gateway) and Antigravity models using official reference rates", async (t) => {
+  const host = await makeHost("official-pricing");
+  t.after(host.cleanup);
+  const claudeId = randomUUID();
+  await writeTranscript(host, "project", claudeId, [
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-opus",
+      timestamp: created,
+      message: {
+        role: "assistant",
+        model: "claude-opus-5-5-20260601",
+        usage: { input_tokens: 1_000, cache_creation_input_tokens: 500, cache_read_input_tokens: 2_000, output_tokens: 400 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-fable",
+      timestamp: later,
+      message: {
+        role: "assistant",
+        model: "claude-fable-5-2",
+        usage: { input_tokens: 1_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1_000 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-fable-5",
+      timestamp: later,
+      message: {
+        role: "assistant",
+        model: "claude-fable-5",
+        usage: { input_tokens: 1_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 1_000, output_tokens: 1_000 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-opus-5",
+      timestamp: later,
+      message: {
+        role: "assistant",
+        model: "claude-opus-5",
+        usage: { input_tokens: 1_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 1_000, output_tokens: 1_000 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-sonnet-5",
+      timestamp: later,
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-5",
+        usage: { input_tokens: 1_000, cache_creation_input_tokens: 0, cache_read_input_tokens: 1_000, output_tokens: 1_000 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "req-haiku-5-5-long",
+      timestamp: later,
+      message: {
+        role: "assistant",
+        model: "claude-haiku-5-5",
+        usage: { input_tokens: 120_000, output_tokens: 1_000 },
+      },
+    },
+  ]);
+
+  const codexId = randomUUID();
+  await writeFileDeep(
+    join(host.codex, "sessions", "2026", "01", "18", `rollout-2026-01-18T19-30-00-${codexId}.jsonl`),
+    jsonl([
+      { type: "session_meta", timestamp: created, payload: { id: codexId, cwd: "/work/app", model_provider: "codex-config-guard" } },
+      { type: "turn_context", timestamp: created, payload: { turn_id: "t1", model: "codex-config-guard/gpt-6.2-sol-xhigh" } },
+      {
+        type: "token_usage_record",
+        timestamp: later,
+        payload: {
+          thread_id: codexId,
+          turn_id: "t1",
+          response_id: "r1",
+          usage: { input_tokens: 2_000, cached_input_tokens: 1_000, output_tokens: 500, total_tokens: 2_500 },
+        },
+      },
+      {
+        type: "token_usage_record",
+        timestamp: later,
+        payload: {
+          thread_id: codexId,
+          turn_id: "t1",
+          response_id: "r2-long",
+          usage: { input_tokens: 300_000, cached_input_tokens: 0, output_tokens: 1_000, total_tokens: 301_000 },
+        },
+      },
+      { type: "turn_context", timestamp: later, payload: { turn_id: "t2", model: "gpt-6-astra" } },
+      {
+        type: "token_usage_record",
+        timestamp: later,
+        payload: {
+          thread_id: codexId,
+          turn_id: "t2",
+          response_id: "r3-astra6",
+          usage: { input_tokens: 2_000, cached_input_tokens: 1_000, output_tokens: 1_000, total_tokens: 3_000 },
+        },
+      },
+    ]),
+  );
+
+  const agyId = randomUUID();
+  await writeFileDeep(
+    join(host.antigravity, "brain", agyId, ".system_generated", "logs", "transcript.jsonl"),
+    jsonl([
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 1,
+        created_at: created,
+        model: "gemini-4-neon-xhigh",
+        content: "Plan",
+        input_tokens: 5_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 1_000,
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 2,
+        created_at: later,
+        model: "gemini-4-carbon-high",
+        content: "Long context",
+        input_tokens: 50_000,
+        cache_read_tokens: 200_000,
+        output_tokens: 1_000,
+      },
+    ]),
+  );
+
+  const service = manager(host, { now });
+  const usage = UsageOutputSchema.parse(await service.queryUsage(query()));
+  assert.equal(usage.totalRequests, 11);
+  assert.equal(usage.summary.pricedRequests, 11);
+  assert.equal(usage.summary.pricingCoverage, "full");
+  const haikuLongReq = usage.requests.find((r) => r.model === "claude-haiku-5-5");
+  assert.ok(haikuLongReq);
+  // Anthropic >100k Haiku 5.5 tier (5x): $0.50/1M input, $2.50/1M output
+  assert.equal(haikuLongReq.costUsd, (120_000 * 0.5 + 1_000 * 2.5) / 1_000_000);
+  const opusReq = usage.requests.find((r) => r.model === "claude-opus-5-5-20260601");
+  assert.ok(opusReq);
+  assert.equal(opusReq.costUsd, (1_000 * 4 + 400 * 20 + 500 * 5 + 2_000 * 0.2) / 1_000_000);
+  const fableReq = usage.requests.find((r) => r.model === "claude-fable-5-2");
+  assert.ok(fableReq);
+  assert.equal(fableReq.costUsd, (1_000 * 8 + 1_000 * 40) / 1_000_000);
+  const fable5Req = usage.requests.find((r) => r.model === "claude-fable-5");
+  assert.ok(fable5Req);
+  assert.equal(fable5Req.costUsd, (1_000 * 10 + 1_000 * 50 + 1_000 * 1) / 1_000_000);
+  const opus5Req = usage.requests.find((r) => r.model === "claude-opus-5");
+  assert.ok(opus5Req);
+  assert.equal(opus5Req.costUsd, (1_000 * 5 + 1_000 * 25 + 1_000 * 0.5) / 1_000_000);
+  const sonnet5Req = usage.requests.find((r) => r.model === "claude-sonnet-5");
+  assert.ok(sonnet5Req);
+  assert.equal(sonnet5Req.costUsd, (1_000 * 2 + 1_000 * 10 + 1_000 * 0.2) / 1_000_000);
+  const solShortReq = usage.requests.find((r) => r.provider === "codex" && r.tokens.total === 2_500);
+  assert.ok(solShortReq);
+  // OpenAI Standard short-context schedule: $2/1M input, $10/1M output, $0.10/1M cached input
+  assert.equal(solShortReq.costUsd, (1_000 * 2 + 500 * 10 + 1_000 * 0.1) / 1_000_000);
+  const solLongReq = usage.requests.find((r) => r.provider === "codex" && r.tokens.total === 301_000);
+  assert.ok(solLongReq);
+  // OpenAI Standard >272k long-context schedule: 2x input/cache, 1.5x output -> $4/1M input, $15/1M output
+  assert.equal(solLongReq.costUsd, (300_000 * 4 + 1_000 * 15) / 1_000_000);
+  const astra6Req = usage.requests.find((r) => r.model === "gpt-6-astra");
+  assert.ok(astra6Req);
+  assert.equal(astra6Req.costUsd, (1_000 * 10 + 1_000 * 50 + 1_000 * 1) / 1_000_000);
+  const neonReq = usage.requests.find((r) => r.model === "gemini-4-neon-xhigh");
+  assert.ok(neonReq);
+  // Google Global Standard schedule: $3/1M input, $15/1M output, $0.15/1M cache read
+  assert.equal(neonReq.costUsd, (5_000 * 3 + 1_000 * 15 + 10_000 * 0.15) / 1_000_000);
+  const carbonReq = usage.requests.find((r) => r.model === "gemini-4-carbon-high");
+  assert.ok(carbonReq);
+  // Google Dec 1, 2026 Standard schedule: $4/1M input, $20/1M output, $0.20/1M cache read (flat across 1M context)
+  assert.equal(carbonReq.costUsd, (50_000 * 4 + 1_000 * 20 + 200_000 * 0.2) / 1_000_000);
+});
+
+it("computes realistic TTFT, speed and detailed context categories across Claude, Codex and Antigravity", async (t) => {
+  const host = await makeHost("telemetry-ttft-speed-context");
+  t.after(host.cleanup);
+
+  // 1. Claude Code: api-request + requestRef + thinkingDurationMs + api-request-shape
+  const claudeId = randomUUID();
+  await writeTranscript(host, "project", claudeId, [
+    {
+      type: "api-request-shape",
+      timestamp: "2026-01-18T19:30:00.000Z",
+      shape: { system: [{ text: "S".repeat(800) }], tools: [{ name: "bash" }, { name: "mcp__paseo__list" }] },
+    },
+    { type: "user", sessionId: claudeId, timestamp: "2026-01-18T19:30:01.000Z", message: { role: "user", content: "U".repeat(400) } },
+    { type: "api-request", id: "req-1", timestamp: "2026-01-18T19:30:01.000Z" },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      requestId: "claude-req-1",
+      requestRef: "req-1",
+      timestamp: "2026-01-18T19:30:06.000Z",
+      thinkingDurationMs: 1_500,
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-6",
+        content: [{ type: "text", text: "A".repeat(600) }],
+        usage: { input_tokens: 2_000, cache_creation_input_tokens: 500, cache_read_input_tokens: 7_500, output_tokens: 250 },
+      },
+    },
+  ]);
+
+  // 2. Codex: task_started -> item_started(Reasoning) -> subagent event (ignored by main tracker) -> token_usage_record
+  const codexId = randomUUID();
+  const childThreadId = randomUUID();
+  await writeFileDeep(
+    join(host.codex, "sessions", "2026", "01", "18", `rollout-2026-01-18T19-30-00-${codexId}.jsonl`),
+    jsonl([
+      {
+        type: "session_meta",
+        timestamp: "2026-01-18T19:30:00.000Z",
+        payload: { id: codexId, cwd: "/work/app", model_provider: "openai", base_instructions: { text: "B".repeat(1200) } },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-01-18T19:30:00.100Z",
+        payload: { type: "additional_tools", tools: [{ name: "shell" }, { name: "mcp__github__search" }] },
+      },
+      { type: "event_msg", timestamp: "2026-01-18T19:30:01.000Z", payload: { type: "task_started", turn_id: "t1", model_context_window: 272_000 } },
+      { type: "turn_context", timestamp: "2026-01-18T19:30:01.000Z", payload: { turn_id: "t1", model: "gpt-6.2-sol" } },
+      { type: "response_item", timestamp: "2026-01-18T19:30:01.000Z", payload: { type: "message", role: "user", content: "Explain this" } },
+      // Durable persisted rollout format carries started_at_ms on item_completed (item_started is dropped by rollout writer).
+      {
+        type: "event_msg",
+        timestamp: "2026-01-18T19:30:04.500Z",
+        payload: {
+          type: "item_completed",
+          started_at_ms: Date.parse("2026-01-18T19:30:02.200Z"),
+          completed_at_ms: Date.parse("2026-01-18T19:30:04.500Z"),
+          item: { type: "Reasoning" },
+        },
+      },
+      // Subagent lifecycle & context-window events must NOT reset main-thread timing or parent context window.
+      {
+        type: "event_msg",
+        timestamp: "2026-01-18T19:30:03.000Z",
+        payload: { type: "task_started", thread_id: childThreadId, turn_id: "child-t1", root_turn_id: "t1", model_context_window: 128_000 },
+      },
+      {
+        type: "event_msg",
+        timestamp: "2026-01-18T19:30:03.500Z",
+        payload: { type: "item_completed", thread_id: childThreadId, item: { type: "UserMessage" } },
+      },
+      { type: "response_item", timestamp: "2026-01-18T19:30:04.500Z", payload: { type: "reasoning", summary: ["Thinking carefully"] } },
+      {
+        type: "token_usage_record",
+        timestamp: "2026-01-18T19:30:05.000Z",
+        payload: {
+          thread_id: codexId,
+          turn_id: "t1",
+          response_id: "resp-1",
+          usage: { input_tokens: 10_000, cached_input_tokens: 6_000, output_tokens: 400, total_tokens: 10_400 },
+        },
+      },
+    ]),
+  );
+
+  // 3. Antigravity: real gen_metadata with f4 usage + f11 (4.9s TTFT) + f12 (2ms flush) + f1/f2/f8 context breakdown
+  const agyId = randomUUID();
+  const agyDb = new DatabaseSync(join(host.antigravity, "conversations", `${agyId}.db`));
+  try {
+    agyDb.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB); CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)");
+    agyDb.prepare("INSERT INTO steps VALUES (1, 15, ?)").run(Buffer.from(bytes(20, integer(3, 1))));
+    const genBlob = Buffer.from(
+      bytes(1, [
+        ...bytes(1, [
+          ...Buffer.from(
+            "<identity>Core prompt</identity><user_rules>Rule A</user_rules><skills>Skill B</skills><subagents>Sub C</subagents><mcp_servers>Mcp D</mcp_servers>",
+          ),
+        ]),
+        ...bytes(2, [...integer(2, 1), ...bytes(3, [...Buffer.from("Hello user")]), ...integer(4, 500)]),
+        ...bytes(2, [...integer(2, 2), ...bytes(3, [...Buffer.from("Agent reply")]), ...integer(4, 1500)]),
+        ...bytes(2, [...integer(2, 4), ...bytes(3, [...Buffer.from("tool result")]), ...integer(4, 3000)]),
+        ...bytes(2, [...integer(2, 1), ...bytes(3, [...Buffer.from("<SYSTEM_MESSAGE>Notice</SYSTEM_MESSAGE>")]), ...integer(4, 250)]),
+        ...bytes(4, [...integer(2, 2_484), ...integer(3, 108), ...integer(5, 197_000)]),
+        ...bytes(8, [...bytes(1, [...Buffer.from("read_file")])]),
+        ...bytes(8, [...bytes(1, [...Buffer.from("mcp_paseo_list")])]),
+        ...bytes(11, [...integer(1, 4), ...integer(2, 900_000_000)]), // 4,900 ms TTFT
+        ...bytes(12, [...integer(2, 2_000_000)]), // 2 ms flush
+        ...bytes(19, [...Buffer.from("gemini-4-neon")]),
+      ]),
+    );
+    agyDb.prepare("INSERT INTO gen_metadata VALUES (1, ?)").run(genBlob);
+  } finally {
+    agyDb.close();
+  }
+  await writeFileDeep(
+    join(host.antigravity, "brain", agyId, ".system_generated", "logs", "transcript.jsonl"),
+    jsonl([
+      {
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 1,
+        created_at: created,
+        model: "gemini-4-neon",
+        content: "Done",
+        input_tokens: 2_484,
+        cache_read_tokens: 197_000,
+        output_tokens: 108,
+      },
+    ]),
+  );
+
+  const service = manager(host, { now });
+  const usage = UsageOutputSchema.parse(await service.queryUsage(query()));
+
+  const claudeReq = usage.requests.find((r) => r.provider === "claude");
+  assert.ok(claudeReq);
+  assert.equal(claudeReq.ttftMs, 3_500); // 5,000ms to first frame finish - 1,500ms thinking stream
+  assert.equal(claudeReq.speedTokPerSec, 50); // 250 tokens / 5.0s
+
+  const codexReq = usage.requests.find((r) => r.provider === "codex");
+  assert.ok(codexReq);
+  assert.equal(codexReq.ttftMs, 1_200); // 19:30:02.200 - 19:30:01.000
+  assert.equal(codexReq.speedTokPerSec, 100); // 400 tokens / 4.0s
+
+  const agyReq = usage.requests.find((r) => r.provider === "antigravity");
+  assert.ok(agyReq);
+  assert.equal(agyReq.ttftMs, 4_900);
+  assert.ok(agyReq.speedTokPerSec !== null && agyReq.speedTokPerSec < 50 && agyReq.speedTokPerSec > 10, `expected realistic speed, got ${agyReq.speedTokPerSec}`);
+
+  // Verify detailed /context categories on all three providers
+  for (const provider of ["claude", "codex", "antigravity"] as const) {
+    const req = usage.requests.find((r) => r.provider === provider);
+    assert.ok(req);
+    const detail = DetailOutputSchema.parse(await service.detail(req.sessionKey));
+    const cats = detail.telemetry?.context.categories ?? [];
+    assert.ok(cats.length >= 3, `${provider} should expose detailed context categories`);
+    assert.ok(cats.every((c) => c.tokens > 0 && c.percentOfWindow !== null && c.percentOfWindow >= 0));
+  }
 });

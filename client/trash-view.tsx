@@ -20,6 +20,7 @@ import {
   TelemetryDivider,
   TelemetryItem,
   TelemetryStrip,
+  activeAccentColor,
 } from "./ui";
 
 interface Props {
@@ -271,6 +272,7 @@ export function TrashView({ theme, hostId, compact }: Props) {
             clearLabel={t("toolbar.clearSearch")}
             resetToken={searchResetToken}
             onCommit={commitSearch}
+            accentColor={activeAccentColor(theme, provider)}
           />
         </View>
 

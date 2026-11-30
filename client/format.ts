@@ -39,6 +39,75 @@ export function formatTimeSeconds(iso: string | null, locale: string): string {
   }
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+/** Fixed-width tabular timestamp for Request Logs so columns never wrap or collide across locales. */
+export function formatRequestLogTime(iso: string | null, multiDay: boolean): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const hh = pad2(date.getHours());
+  const mm = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+  if (!multiDay) return `${hh}:${mm}:${ss}`;
+  const nowYear = new Date().getFullYear();
+  const y = date.getFullYear();
+  const m = pad2(date.getMonth() + 1);
+  const d = pad2(date.getDate());
+  return y === nowYear ? `${m}-${d} ${hh}:${mm}:${ss}` : `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+export function formatLocalDateInput(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+export function defaultCustomRangeStrings(now = new Date()): { start: string; end: string } {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  return { start: formatLocalDateInput(start), end: formatLocalDateInput(now) };
+}
+
+/**
+ * Parses `YYYY-MM-DD` or `YYYY-MM-DD HH:mm` (local time) into an ISO-8601 datetime with offset.
+ * For `bound === "end"`, produces an exclusive upper bound (next local midnight for date-only input,
+ * or start of the next minute when time is provided) matching server half-open `[start, end)` filtering.
+ */
+export function parseLocalBoundaryIso(raw: string, bound: "start" | "end"): string | null {
+  const text = raw.trim();
+  const match = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?$/.exec(text);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hasTime = match[4] !== undefined;
+  const hour = hasTime ? Number(match[4]) : 0;
+  const minute = hasTime ? Number(match[5]) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  const base = new Date(year, month - 1, day, hour, minute, 0, 0);
+  if (
+    base.getFullYear() !== year ||
+    base.getMonth() !== month - 1 ||
+    base.getDate() !== day ||
+    (hasTime && (base.getHours() !== hour || base.getMinutes() !== minute))
+  ) {
+    return null;
+  }
+  const d =
+    bound === "start"
+      ? base
+      : hasTime
+        ? new Date(base.getTime() + 60_000)
+        : new Date(year, month - 1, day + 1, 0, 0, 0, 0);
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absOffset = Math.abs(offsetMin);
+  const offH = pad2(Math.floor(absOffset / 60));
+  const offM = pad2(absOffset % 60);
+  const msStr = String(d.getMilliseconds()).padStart(3, "0");
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${msStr}${sign}${offH}:${offM}`;
+}
+
 export function formatInteger(value: number | null | undefined, locale: string): string {
   if (value == null || !Number.isFinite(value)) return "—";
   try {

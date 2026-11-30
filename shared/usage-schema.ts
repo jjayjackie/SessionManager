@@ -34,9 +34,44 @@ export const SpeedPointSchema = z.object({
 });
 export type SpeedPoint = z.infer<typeof SpeedPointSchema>;
 
+export const CONTEXT_CATEGORY_KEYS = [
+  "user_messages",
+  "agent_responses",
+  "tool_calls",
+  "system_prompt",
+  "system_tools",
+  "rules",
+  "skills",
+  "subagents",
+  "mcp_tools",
+  "system_messages",
+] as const;
+export const ContextCategoryKeySchema = z.enum(CONTEXT_CATEGORY_KEYS);
+export type ContextCategoryKey = z.infer<typeof ContextCategoryKeySchema>;
+
+export const ContextCategoryItemSchema = z.object({
+  key: ContextCategoryKeySchema,
+  tokens: z.number().nonnegative(),
+  percentOfWindow: measurement,
+  exact: z.boolean().default(false),
+});
+export type ContextCategoryItem = z.infer<typeof ContextCategoryItemSchema>;
+
+export const ContextRoleKindSchema = z.enum(["planner", "executor", "main", "subagent", "advisor"]);
+export type ContextRoleKind = z.infer<typeof ContextRoleKindSchema>;
+
 export const ContextRoleSnapshotSchema = z.object({
-  role: z.string(), model: nullableString, active: z.boolean(), usedTokens: measurement, windowTokens: measurement,
-  windowEstimated: z.boolean(), usedPercent: measurement, cacheReadTokens: measurement, newInputTokens: measurement,
+  role: z.string(),
+  roleKind: ContextRoleKindSchema.default("main"),
+  displayLabel: nullableString.default(null),
+  model: nullableString,
+  active: z.boolean(),
+  usedTokens: measurement,
+  windowTokens: measurement,
+  windowEstimated: z.boolean(),
+  usedPercent: measurement,
+  cacheReadTokens: measurement,
+  newInputTokens: measurement,
   updatedAt: nullableString,
 });
 export type ContextRoleSnapshot = z.infer<typeof ContextRoleSnapshotSchema>;
@@ -72,6 +107,9 @@ export const SessionContextStatusSchema = z.object({
     remainingTokens: measurement, cacheReadTokens: measurement, cacheWriteTokens: measurement, newInputTokens: measurement,
     cacheReusePercent: measurement, compactionCount: count, compactions: z.array(CompactionEventSchema),
     roles: z.array(ContextRoleSnapshotSchema), latestModel: nullableString, categoryBreakdownSupported: z.boolean(),
+    categories: z.array(ContextCategoryItemSchema).default([]),
+    autoCompactTokens: measurement.default(null),
+    checkpointBufferTokens: measurement.default(null),
   }),
   stats: z.object({
     turns: measurement, steps: measurement, requests: count, tokens: TokenBreakdownSchema, estimatedCostUsd: measurement,
