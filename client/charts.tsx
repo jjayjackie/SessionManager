@@ -1,12 +1,18 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { PROVIDERS, type ProviderId } from "../shared/schema";
 import type { SpeedPoint } from "../shared/usage-schema";
 import { formatPercentValue, formatTimeSeconds } from "./format";
 import { ProviderLogo, activeAccentColor, providerBrandColor } from "./ui";
-import { webHorizontalScrollStyle, webScrollRegionProps } from "./web";
+import {
+  announcePoliteNative,
+  webHiddenHorizontalOverflowStyle,
+  webHorizontalScrollStyle,
+  webLiveRegionProps,
+  webScrollRegionProps,
+} from "./web";
 
 /**
  * Zero-dependency cross-platform React Native visualization primitives styled strictly with
@@ -348,6 +354,10 @@ export interface TrendBarItem {
   providerValues?: Record<ProviderId, number>;
   /** Optional partial-pricing coverage note (e.g. "1/2 priced") shown alongside cost breakdowns. */
   partialCoverageLabel?: string;
+  /** True when one or more inactive intervals were omitted before this bucket (e.g. >1000-bucket cap). */
+  gapBefore?: boolean;
+  /** True when one or more inactive intervals were omitted after this bucket (trailing range cap). */
+  gapAfter?: boolean;
 }
 
 /** Interactive vertical column/stacked bar chart (inspired by 3.png) with Y-axis ticks and click-to-inspect callout. */
@@ -361,6 +371,12 @@ export const BarTrendChart = memo(function BarTrendChart({
   compact,
   providerLabels,
   accentColor,
+  scrollLabel,
+  prevLabel,
+  nextLabel,
+  gapNoticeLabel,
+  gapBeforeLabel,
+  gapAfterLabel,
 }: {
   theme: PluginTheme;
   items: readonly TrendBarItem[];
@@ -371,49 +387,379 @@ export const BarTrendChart = memo(function BarTrendChart({
   compact: boolean;
   providerLabels?: Record<ProviderId, string>;
   accentColor?: string;
+  scrollLabel?: string;
+  prevLabel?: string;
+  nextLabel?: string;
+  gapNoticeLabel?: string;
+  gapBeforeLabel?: string;
+  gapAfterLabel?: string;
 }) {
   const c = theme.colors;
   const barAccent = accentColor ?? activeAccentColor(theme, "all");
   const isMonochromeBar = barAccent === c.foreground;
   const formatPart = formatProviderValue ?? formatAxis;
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [inspectedKey, setInspectedKey] = useState<string | null>(null);
-  const [plotViewportW, setPlotViewportW] = useState(0);
+  const count = items.length;
+  const lastIdx = count - 1;
+  const firstKey = items[0]?.key ?? "";
+  const lastKey = lastIdx >= 0 ? (items[lastIdx]?.key ?? "") : "";
+  const scrollSig = `${firstKey}:${lastKey}:${count}`;
 
-  const { maxVal, hasAnyData } = useMemo(() => {
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState("");
+  const [plotViewportW, setPlotViewportW] = useState(0);
+  const plotScrollRef = useRef<NativeScrollView | null>(null);
+  const plotScrollXRef = useRef(0);
+  const scrolledSigRef = useRef("");
+  const prevDefaultKeyRef = useRef("");
+  const prevPinnedKeyRef = useRef("");
+  const prevFocusedKeyRef = useRef("");
+  const awaitingContentWRef = useRef(0);
+  const hasObservedScrollRef = useRef(false);
+  const prevNeedsScrollRef = useRef(false);
+  const prevLayoutRef = useRef({ viewportW: 0, slotStep: 0, contentW: 0 });
+  const [measuredContent, setMeasuredContent] = useState<{ expectedW: number; width: number } | null>(null);
+
+  const { maxVal, hasAnyData, hasTimelineGaps } = useMemo(() => {
     let best = 0;
     let occupied = false;
+    let gaps = false;
     for (const item of items) {
       if (item.value > best) best = item.value;
       if (item.hasData ?? item.value > 0) occupied = true;
+      if (item.gapBefore || item.gapAfter) gaps = true;
     }
-    return { maxVal: best, hasAnyData: occupied };
+    return { maxVal: best, hasAnyData: occupied, hasTimelineGaps: gaps };
   }, [items]);
 
-  const maxLabelChars = useMemo(() => {
-    let best = 4;
-    for (const item of items) {
-      if (item.axisLabel.length > best) best = item.axisLabel.length;
+  const { maxLabelChars, typicalLabelChars } = useMemo(() => {
+    let maxChars = 4;
+    let minInteriorChars = Infinity;
+    for (let i = 0; i < items.length; i += 1) {
+      const len = items[i].axisLabel.length;
+      if (len > maxChars) maxChars = len;
+      if (i > 0 && i < items.length - 1 && len > 0 && len < minInteriorChars) {
+        minInteriorChars = len;
+      }
     }
-    return best;
+    return {
+      maxLabelChars: maxChars,
+      typicalLabelChars: Number.isFinite(minInteriorChars) ? minInteriorChars : maxChars,
+    };
   }, [items]);
 
-  const { activeItem, hasExplicitSelection } = useMemo(() => {
-    if (items.length === 0) return { activeItem: null, hasExplicitSelection: false };
-    const inspected = inspectedKey ? (items.find((item) => item.key === inspectedKey) ?? null) : null;
-    const pinned = selectedKey ? (items.find((item) => item.key === selectedKey) ?? null) : null;
-    if (inspected) return { activeItem: inspected, hasExplicitSelection: true };
-    if (pinned) return { activeItem: pinned, hasExplicitSelection: true };
-    let peak: TrendBarItem | null = null;
-    let firstOccupied: TrendBarItem | null = null;
-    for (const item of items) {
-      if (!firstOccupied && (item.hasData ?? item.value > 0)) firstOccupied = item;
-      if (!peak || item.value > peak.value) peak = item;
+  const { activeItem, defaultItem, defaultIndex, pinnedIndex, focusedIndex, hasExplicitSelection } = useMemo(() => {
+    if (items.length === 0) {
+      return {
+        activeItem: null,
+        defaultItem: null,
+        defaultIndex: 0,
+        pinnedIndex: -1,
+        focusedIndex: -1,
+        hasExplicitSelection: false,
+      };
     }
-    return { activeItem: peak && peak.value > 0 ? peak : firstOccupied, hasExplicitSelection: false };
-  }, [inspectedKey, items, selectedKey]);
+    const hoveredIdx = hoveredKey ? items.findIndex((item) => item.key === hoveredKey) : -1;
+    const focusedIdx = focusedKey ? items.findIndex((item) => item.key === focusedKey) : -1;
+    const pinnedIdx = selectedKey ? items.findIndex((item) => item.key === selectedKey) : -1;
+    let peakIdx = -1;
+    let firstOccupiedIdx = -1;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      if (firstOccupiedIdx < 0 && (item.hasData ?? item.value > 0)) firstOccupiedIdx = i;
+      if (peakIdx < 0 || item.value > items[peakIdx].value) peakIdx = i;
+    }
+    const hasPeak = peakIdx >= 0 && items[peakIdx].value > 0;
+    const resolvedDefaultIdx = hasPeak ? peakIdx : firstOccupiedIdx >= 0 ? firstOccupiedIdx : 0;
+    const resolvedDefault = hasPeak ? items[peakIdx] : firstOccupiedIdx >= 0 ? items[firstOccupiedIdx] : null;
+    const explicitIdx = hoveredIdx >= 0 ? hoveredIdx : focusedIdx >= 0 ? focusedIdx : pinnedIdx;
+    return {
+      activeItem: explicitIdx >= 0 ? items[explicitIdx] : resolvedDefault,
+      defaultItem: resolvedDefault,
+      defaultIndex: resolvedDefaultIdx,
+      pinnedIndex: pinnedIdx,
+      focusedIndex: focusedIdx,
+      hasExplicitSelection: explicitIdx >= 0,
+    };
+  }, [focusedKey, hoveredKey, items, selectedKey]);
 
-  if (items.length === 0 || !hasAnyData) {
+  const padX = 4;
+  const minSlotWidth = compact ? 8 : 5;
+  const minSlotGap = 1;
+  const fallbackPlotW = compact ? 280 : 640;
+  const measuredPlotW = plotViewportW > 0 ? plotViewportW : fallbackPlotW;
+  const minContentW = count > 0 ? count * minSlotWidth + Math.max(0, count - 1) * minSlotGap + padX * 2 : 0;
+  const needsHorizontalScroll = count > 0 && minContentW > measuredPlotW;
+  const scrollSlotWidth = compact ? 14 : 12;
+  const scrollSlotGap = 2;
+  const availW = Math.max(1, measuredPlotW - padX * 2);
+  const fitApproxStep = count > 0 ? availW / count : availW;
+  const slotGap = needsHorizontalScroll
+    ? scrollSlotGap
+    : fitApproxStep >= 28
+      ? 5
+      : fitApproxStep >= 16
+        ? 3
+        : fitApproxStep >= 10
+          ? 2
+          : minSlotGap;
+  const scrollContentW = count > 0 ? count * scrollSlotWidth + Math.max(0, count - 1) * scrollSlotGap + padX * 2 : 0;
+  const estimatedSlotW = needsHorizontalScroll
+    ? scrollSlotWidth
+    : count > 0
+      ? Math.max(minSlotWidth, (availW - Math.max(0, count - 1) * slotGap) / count)
+      : availW;
+  const effectiveSlotStep = Math.max(
+    1,
+    needsHorizontalScroll ? scrollSlotWidth + scrollSlotGap : (availW + slotGap) / Math.max(1, count),
+  );
+  const innerRowW = needsHorizontalScroll ? Math.max(1, scrollContentW - padX * 2) : availW;
+  const minLabelGap = 10;
+  const maxTextW = Math.ceil(maxLabelChars * 6.6);
+  const typicalTextW = Math.ceil(typicalLabelChars * 6.6);
+  const pinEdge = lastIdx > 0 && Math.ceil((maxTextW + minLabelGap) / effectiveSlotStep) > 1;
+  const interiorStride = Math.max(1, Math.ceil((typicalTextW + minLabelGap) / effectiveSlotStep));
+  const barMinWidth = Math.max(2, Math.min(6, Math.floor(estimatedSlotW * 0.72)));
+  const barWidthPct: `${number}%` = estimatedSlotW < 10 ? "84%" : "82%";
+  const barRadius = estimatedSlotW >= 10 ? 3 : 2;
+  const showInactiveOutline = estimatedSlotW >= 10;
+
+  const defaultKey = defaultItem?.key ?? "";
+  const hasValidPinned = pinnedIndex >= 0;
+  const hasValidFocused = focusedIndex >= 0;
+  const measuredContentW = measuredContent && measuredContent.expectedW === scrollContentW ? measuredContent.width : 0;
+
+  const visibleLabelIndices = useMemo(() => {
+    const shown = new Set<number>();
+    if (count <= 0) return shown;
+    if (!pinEdge) {
+      for (let i = 0; i < count; i += 1) shown.add(i);
+      return shown;
+    }
+    const textWAt = (idx: number) => Math.ceil(Math.max(4, items[idx]?.axisLabel.length ?? 4) * 6.6);
+    const boxFor = (idx: number): [number, number] => {
+      const w = textWAt(idx);
+      if (idx === 0) return [0, w];
+      if (idx === lastIdx) return [innerRowW - w, innerRowW];
+      const center = estimatedSlotW / 2 + idx * effectiveSlotStep;
+      return [center - w / 2, center + w / 2];
+    };
+    const reserved: Array<[number, number]> = [];
+    const canPlace = (box: [number, number]) =>
+      box[0] >= 0 &&
+      box[1] <= innerRowW &&
+      reserved.every(([a, b]) => box[1] + minLabelGap <= a || box[0] >= b + minLabelGap);
+
+    const firstBox = boxFor(0);
+    shown.add(0);
+    reserved.push(firstBox);
+
+    const lastBox = boxFor(lastIdx);
+    if (canPlace(lastBox)) {
+      shown.add(lastIdx);
+      reserved.push(lastBox);
+    }
+
+    // Reserve interior year-rollover markers (e.g. "2026-01-01") first so cross-year transitions stay explicit.
+    if (maxLabelChars > typicalLabelChars) {
+      for (let idx = 1; idx < lastIdx; idx += 1) {
+        if (items[idx].axisLabel.length <= typicalLabelChars) continue;
+        const box = boxFor(idx);
+        if (canPlace(box)) {
+          shown.add(idx);
+          reserved.push(box);
+        }
+      }
+    }
+
+    let idx = 1;
+    while (idx < lastIdx) {
+      if (shown.has(idx)) {
+        idx += interiorStride;
+        continue;
+      }
+      const box = boxFor(idx);
+      if (canPlace(box)) {
+        shown.add(idx);
+        reserved.push(box);
+        idx += interiorStride;
+      } else {
+        idx += 1;
+      }
+    }
+    return shown;
+  }, [
+    count,
+    effectiveSlotStep,
+    estimatedSlotW,
+    innerRowW,
+    interiorStride,
+    items,
+    lastIdx,
+    maxLabelChars,
+    minLabelGap,
+    pinEdge,
+    typicalLabelChars,
+  ]);
+
+  // Prune interaction keys only if their bucket disappeared during a live refresh; preserve existing
+  // pins and keyboard focus while the same range stays mounted.
+  useEffect(() => {
+    setSelectedKey((cur) => (cur && items.some((item) => item.key === cur) ? cur : null));
+    setHoveredKey((cur) => (cur && items.some((item) => item.key === cur) ? cur : null));
+    setFocusedKey((cur) => (cur && items.some((item) => item.key === cur) ? cur : null));
+  }, [items]);
+
+  useEffect(() => {
+    if (count === 0 || !hasAnyData) {
+      scrolledSigRef.current = "";
+      prevDefaultKeyRef.current = "";
+      prevPinnedKeyRef.current = "";
+      prevFocusedKeyRef.current = "";
+      awaitingContentWRef.current = 0;
+      hasObservedScrollRef.current = false;
+      prevNeedsScrollRef.current = false;
+      prevLayoutRef.current = { viewportW: 0, slotStep: 0, contentW: 0 };
+      plotScrollXRef.current = 0;
+      setMeasuredContent((cur) => (cur === null ? cur : null));
+      return;
+    }
+    if (plotViewportW <= 0) return;
+
+    const scrollStep = scrollSlotWidth + scrollSlotGap;
+    const effectiveContentW = measuredContentW > 0 ? Math.max(scrollContentW, measuredContentW) : scrollContentW;
+    const maxScrollX = Math.max(0, effectiveContentW - plotViewportW);
+    const targetXForIndex = (idx: number) => {
+      const centerX = padX + idx * scrollStep + scrollSlotWidth / 2;
+      return Math.max(0, Math.min(maxScrollX, Math.round(centerX - plotViewportW * 0.8)));
+    };
+    const ensureIndexVisible = (idx: number) => {
+      const slotLeft = padX + idx * scrollStep;
+      const slotRight = slotLeft + scrollSlotWidth;
+      const visibleLeft = Math.max(0, Math.min(maxScrollX, plotScrollXRef.current));
+      const visibleRight = visibleLeft + plotViewportW;
+      if (slotLeft < visibleLeft || slotRight > visibleRight) {
+        const nextX = targetXForIndex(idx);
+        plotScrollXRef.current = nextX;
+        plotScrollRef.current?.scrollTo({ x: nextX, animated: false });
+      }
+    };
+
+    const wasInitialized = scrolledSigRef.current !== "";
+    const sigChanged = scrolledSigRef.current !== scrollSig;
+    const defaultKeyChanged = prevDefaultKeyRef.current !== "" && prevDefaultKeyRef.current !== defaultKey;
+    prevDefaultKeyRef.current = defaultKey;
+    const currentPinnedKey = selectedKey ?? "";
+    const pinnedKeyChanged = prevPinnedKeyRef.current !== currentPinnedKey;
+    prevPinnedKeyRef.current = currentPinnedKey;
+    const currentFocusedKey = focusedKey ?? "";
+    const focusedKeyChanged = prevFocusedKeyRef.current !== currentFocusedKey;
+    prevFocusedKeyRef.current = currentFocusedKey;
+    const enteredScrollMode = !prevNeedsScrollRef.current && needsHorizontalScroll;
+    prevNeedsScrollRef.current = needsHorizontalScroll;
+    const layoutChanged =
+      prevLayoutRef.current.viewportW !== plotViewportW ||
+      prevLayoutRef.current.slotStep !== scrollStep ||
+      prevLayoutRef.current.contentW !== measuredContentW;
+    prevLayoutRef.current = { viewportW: plotViewportW, slotStep: scrollStep, contentW: measuredContentW };
+
+    if (!needsHorizontalScroll) {
+      scrolledSigRef.current = scrollSig;
+      awaitingContentWRef.current = 0;
+      hasObservedScrollRef.current = false;
+      setMeasuredContent((cur) => (cur === null ? cur : null));
+      if (plotScrollXRef.current !== 0) {
+        plotScrollXRef.current = 0;
+        plotScrollRef.current?.scrollTo({ x: 0, animated: false });
+      }
+      return;
+    }
+
+    const activeTargetIdx = hasValidFocused ? focusedIndex : hasValidPinned ? pinnedIndex : defaultIndex;
+
+    if (sigChanged || enteredScrollMode) {
+      scrolledSigRef.current = scrollSig;
+      if (wasInitialized && !enteredScrollMode) {
+        if (hasValidFocused) {
+          ensureIndexVisible(focusedIndex);
+          return;
+        }
+        if (hasValidPinned) {
+          ensureIndexVisible(pinnedIndex);
+          return;
+        }
+        if (hasObservedScrollRef.current) {
+          plotScrollXRef.current = Math.max(0, Math.min(maxScrollX, plotScrollXRef.current));
+          return;
+        }
+      }
+      const nextX = targetXForIndex(activeTargetIdx);
+      hasObservedScrollRef.current = false;
+      awaitingContentWRef.current = measuredContentW > 0 ? 0 : scrollContentW;
+      plotScrollXRef.current = nextX;
+      plotScrollRef.current?.scrollTo({ x: nextX, animated: false });
+      return;
+    }
+
+    if (awaitingContentWRef.current === scrollContentW && measuredContentW > 0) {
+      awaitingContentWRef.current = 0;
+      if (!hasObservedScrollRef.current) {
+        const nextX = targetXForIndex(activeTargetIdx);
+        plotScrollXRef.current = nextX;
+        plotScrollRef.current?.scrollTo({ x: nextX, animated: false });
+        return;
+      }
+    }
+
+    if (focusedKeyChanged && hasValidFocused) {
+      ensureIndexVisible(focusedIndex);
+      return;
+    }
+
+    if (pinnedKeyChanged && hasValidPinned) {
+      ensureIndexVisible(pinnedIndex);
+      return;
+    }
+
+    if (layoutChanged) {
+      if (hasValidFocused) {
+        ensureIndexVisible(focusedIndex);
+      } else if (hasValidPinned) {
+        ensureIndexVisible(pinnedIndex);
+      } else if (!hasObservedScrollRef.current) {
+        ensureIndexVisible(defaultIndex);
+      } else {
+        plotScrollXRef.current = Math.max(0, Math.min(maxScrollX, plotScrollXRef.current));
+      }
+      return;
+    }
+
+    if (!hasValidPinned && !hasValidFocused && defaultKeyChanged) {
+      ensureIndexVisible(defaultIndex);
+    }
+  }, [
+    count,
+    defaultIndex,
+    defaultKey,
+    focusedIndex,
+    focusedKey,
+    hasAnyData,
+    hasValidFocused,
+    hasValidPinned,
+    measuredContentW,
+    needsHorizontalScroll,
+    padX,
+    pinnedIndex,
+    plotViewportW,
+    scrollContentW,
+    scrollSig,
+    scrollSlotGap,
+    scrollSlotWidth,
+    selectedKey,
+  ]);
+
+  if (count === 0 || !hasAnyData) {
     return (
       <View
         style={{
@@ -436,17 +782,6 @@ export const BarTrendChart = memo(function BarTrendChart({
   const innerPlotHeight = plotHeight - 2;
   const scaleMax = maxVal > 0 ? maxVal : 1;
   const yTicks = maxVal > 0 ? [maxVal, maxVal / 2, 0] : [0];
-  const needsHorizontalScroll = items.length > (compact ? 14 : 32);
-  const slotGap = items.length > 24 ? 3 : 5;
-  const estimatedLabelWidth = Math.ceil(maxLabelChars * 6.4) + 10;
-  const slotWidth = Math.max(compact ? 32 : 38, Math.min(72, Math.ceil(estimatedLabelWidth * 0.6)));
-  const measuredPlotW = plotViewportW > 0 ? plotViewportW : compact ? 240 : 580;
-  const effectiveSlotStep = needsHorizontalScroll
-    ? slotWidth + slotGap
-    : Math.max(14, (measuredPlotW - 8) / Math.max(1, items.length));
-  const labelStride = Math.max(1, Math.ceil(estimatedLabelWidth / effectiveSlotStep));
-  const lastIdx = items.length - 1;
-  const labelHalfSpread = Math.ceil(estimatedLabelWidth / 2);
 
   const barsRow = (
     <View
@@ -458,9 +793,9 @@ export const BarTrendChart = memo(function BarTrendChart({
         paddingTop: 1,
         paddingBottom: 1,
         gap: slotGap,
-        paddingHorizontal: 4,
+        paddingHorizontal: padX,
         overflow: "hidden",
-        width: needsHorizontalScroll ? undefined : "100%",
+        width: needsHorizontalScroll ? scrollContentW : "100%",
       }}
     >
       {items.map((item) => {
@@ -479,24 +814,68 @@ export const BarTrendChart = memo(function BarTrendChart({
             : item.partialCoverageLabel
               ? ` (${item.partialCoverageLabel})`
               : "";
+        const gapNotes = [
+          item.gapBefore && gapBeforeLabel ? gapBeforeLabel : null,
+          item.gapAfter && gapAfterLabel ? gapAfterLabel : null,
+        ].filter(Boolean);
+        const gapA11y = gapNotes.length > 0 ? `, ${gapNotes.join(", ")}` : "";
         return (
           <Pressable
             key={item.key}
             accessibilityRole="button"
-            accessibilityLabel={`${item.fullLabel}: ${item.valueText}${stackedA11y}`}
-            onPress={() => setSelectedKey(item.key)}
-            onHoverIn={() => setInspectedKey(item.key)}
-            onHoverOut={() => setInspectedKey((cur) => (cur === item.key ? null : cur))}
-            onFocus={() => setInspectedKey(item.key)}
-            onBlur={() => setInspectedKey((cur) => (cur === item.key ? null : cur))}
+            accessibilityLabel={`${item.fullLabel}: ${item.valueText}${stackedA11y}${gapA11y}`}
+            onPress={() => {
+              setSelectedKey(item.key);
+              setLiveAnnouncement("");
+            }}
+            onHoverIn={() => setHoveredKey(item.key)}
+            onHoverOut={() => setHoveredKey((cur) => (cur === item.key ? null : cur))}
+            onFocus={() => setFocusedKey(item.key)}
+            onBlur={() => setFocusedKey((cur) => (cur === item.key ? null : cur))}
             style={{
               flex: needsHorizontalScroll ? undefined : 1,
-              width: needsHorizontalScroll ? slotWidth : undefined,
+              minWidth: needsHorizontalScroll ? undefined : 0,
+              width: needsHorizontalScroll ? scrollSlotWidth : undefined,
+              flexShrink: needsHorizontalScroll ? 0 : undefined,
               height: innerPlotHeight,
               justifyContent: "flex-end",
               alignItems: "center",
+              position: "relative",
+              zIndex: active ? 2 : 0,
             }}
           >
+            {item.gapBefore ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  left: -Math.max(1, Math.ceil(slotGap / 2)),
+                  top: 4,
+                  bottom: 2,
+                  width: 1,
+                  borderLeftWidth: 1,
+                  borderStyle: "dashed",
+                  borderColor: c.foregroundMuted,
+                  opacity: 0.65,
+                }}
+              />
+            ) : null}
+            {item.gapAfter ? (
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  right: -Math.max(1, Math.ceil(slotGap / 2)),
+                  top: 4,
+                  bottom: 2,
+                  width: 1,
+                  borderRightWidth: 1,
+                  borderStyle: "dashed",
+                  borderColor: c.foregroundMuted,
+                  opacity: 0.65,
+                }}
+              />
+            ) : null}
             <View
               style={{
                 width: "100%",
@@ -509,9 +888,9 @@ export const BarTrendChart = memo(function BarTrendChart({
                 showStacked && stackedParts.length > 0 ? (
                   <View
                     style={{
-                      width: "82%",
+                      width: barWidthPct,
                       maxWidth: 32,
-                      minWidth: 6,
+                      minWidth: barMinWidth,
                       height: totalH,
                       position: "relative",
                     }}
@@ -520,8 +899,8 @@ export const BarTrendChart = memo(function BarTrendChart({
                       style={{
                         width: "100%",
                         height: "100%",
-                        borderTopLeftRadius: 3,
-                        borderTopRightRadius: 3,
+                        borderTopLeftRadius: barRadius,
+                        borderTopRightRadius: barRadius,
                         overflow: "hidden",
                         justifyContent: "flex-end",
                       }}
@@ -538,63 +917,7 @@ export const BarTrendChart = memo(function BarTrendChart({
                         />
                       ))}
                     </View>
-                    <View
-                      pointerEvents="none"
-                      style={
-                        active
-                          ? {
-                              position: "absolute",
-                              top: -1.5,
-                              right: -1.5,
-                              bottom: -1,
-                              left: -1.5,
-                              borderWidth: 1.5,
-                              borderColor: c.foreground,
-                              borderTopLeftRadius: 4,
-                              borderTopRightRadius: 4,
-                            }
-                          : {
-                              position: "absolute",
-                              top: -1,
-                              right: -1,
-                              bottom: 0,
-                              left: -1,
-                              borderWidth: 1,
-                              borderBottomWidth: 0,
-                              borderColor: c.foregroundMuted,
-                              borderTopLeftRadius: 4,
-                              borderTopRightRadius: 4,
-                            }
-                      }
-                    />
-                  </View>
-                ) : (
-                  <View
-                    style={{
-                      width: "82%",
-                      maxWidth: 32,
-                      minWidth: 6,
-                      height: totalH,
-                      position: "relative",
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        borderTopLeftRadius: 3,
-                        borderTopRightRadius: 3,
-                        backgroundColor: barAccent,
-                        opacity: isMonochromeBar
-                          ? hasExplicitSelection
-                            ? active
-                              ? 0.96
-                              : 0.56
-                            : 0.78
-                          : 1,
-                      }}
-                    />
-                    {active || !isMonochromeBar ? (
+                    {active || showInactiveOutline ? (
                       <View
                         pointerEvents="none"
                         style={
@@ -607,8 +930,8 @@ export const BarTrendChart = memo(function BarTrendChart({
                                 left: -1.5,
                                 borderWidth: 1.5,
                                 borderColor: c.foreground,
-                                borderTopLeftRadius: 4,
-                                borderTopRightRadius: 4,
+                                borderTopLeftRadius: barRadius + 1,
+                                borderTopRightRadius: barRadius + 1,
                               }
                             : {
                                 position: "absolute",
@@ -619,8 +942,66 @@ export const BarTrendChart = memo(function BarTrendChart({
                                 borderWidth: 1,
                                 borderBottomWidth: 0,
                                 borderColor: c.foregroundMuted,
-                                borderTopLeftRadius: 4,
-                                borderTopRightRadius: 4,
+                                borderTopLeftRadius: barRadius + 1,
+                                borderTopRightRadius: barRadius + 1,
+                              }
+                        }
+                      />
+                    ) : null}
+                  </View>
+                ) : (
+                  <View
+                    style={{
+                      width: barWidthPct,
+                      maxWidth: 32,
+                      minWidth: barMinWidth,
+                      height: totalH,
+                      position: "relative",
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        borderTopLeftRadius: barRadius,
+                        borderTopRightRadius: barRadius,
+                        backgroundColor: barAccent,
+                        opacity: isMonochromeBar
+                          ? hasExplicitSelection
+                            ? active
+                              ? 0.96
+                              : 0.56
+                            : 0.78
+                          : 1,
+                      }}
+                    />
+                    {active || (!isMonochromeBar && showInactiveOutline) ? (
+                      <View
+                        pointerEvents="none"
+                        style={
+                          active
+                            ? {
+                                position: "absolute",
+                                top: -1.5,
+                                right: -1.5,
+                                bottom: -1,
+                                left: -1.5,
+                                borderWidth: 1.5,
+                                borderColor: c.foreground,
+                                borderTopLeftRadius: barRadius + 1,
+                                borderTopRightRadius: barRadius + 1,
+                              }
+                            : {
+                                position: "absolute",
+                                top: -1,
+                                right: -1,
+                                bottom: 0,
+                                left: -1,
+                                borderWidth: 1,
+                                borderBottomWidth: 0,
+                                borderColor: c.foregroundMuted,
+                                borderTopLeftRadius: barRadius + 1,
+                                borderTopRightRadius: barRadius + 1,
                               }
                         }
                       />
@@ -630,9 +1011,9 @@ export const BarTrendChart = memo(function BarTrendChart({
               ) : occupied ? (
                 <View
                   style={{
-                    width: "82%",
+                    width: barWidthPct,
                     maxWidth: 32,
-                    minWidth: 6,
+                    minWidth: barMinWidth,
                     height: 3,
                     position: "relative",
                   }}
@@ -677,18 +1058,16 @@ export const BarTrendChart = memo(function BarTrendChart({
         flexDirection: "row",
         flexShrink: 0,
         gap: slotGap,
-        paddingHorizontal: 4,
+        paddingHorizontal: padX,
         paddingTop: 6,
-        width: needsHorizontalScroll ? undefined : "100%",
+        width: needsHorizontalScroll ? scrollContentW : "100%",
       }}
     >
       {items.map((item, idx) => {
-        const showLabel =
-          idx === 0 ||
-          (idx === lastIdx && lastIdx >= labelStride) ||
-          (idx % labelStride === 0 && lastIdx - idx >= labelStride);
-        const pinEdge = labelStride > 1 && lastIdx > 0;
+        const showLabel = visibleLabelIndices.has(idx);
         const active = activeItem?.key === item.key;
+        const itemLabelW = Math.min(innerRowW, Math.ceil(Math.max(4, item.axisLabel.length) * 6.6) + 18);
+        const itemHalfSpread = Math.ceil(itemLabelW / 2);
         const textStyle = {
           color: active ? c.foreground : c.foregroundMuted,
           fontSize: 10,
@@ -702,7 +1081,9 @@ export const BarTrendChart = memo(function BarTrendChart({
             key={item.key}
             style={{
               flex: needsHorizontalScroll ? undefined : 1,
-              width: needsHorizontalScroll ? slotWidth : undefined,
+              minWidth: needsHorizontalScroll ? undefined : 0,
+              width: needsHorizontalScroll ? scrollSlotWidth : undefined,
+              flexShrink: needsHorizontalScroll ? 0 : undefined,
               height: 15,
               position: "relative",
               overflow: "visible",
@@ -711,20 +1092,42 @@ export const BarTrendChart = memo(function BarTrendChart({
           >
             {showLabel ? (
               pinEdge && idx === 0 ? (
-                <Text numberOfLines={1} style={[textStyle, { position: "absolute", left: 0, top: 0 }]}>
-                  {item.axisLabel}
-                </Text>
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    width: itemLabelW,
+                    alignItems: "flex-start",
+                  }}
+                >
+                  <Text numberOfLines={1} style={textStyle}>
+                    {item.axisLabel}
+                  </Text>
+                </View>
               ) : pinEdge && idx === lastIdx ? (
-                <Text numberOfLines={1} style={[textStyle, { position: "absolute", right: 0, top: 0 }]}>
-                  {item.axisLabel}
-                </Text>
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    right: 0,
+                    top: 0,
+                    width: itemLabelW,
+                    alignItems: "flex-end",
+                  }}
+                >
+                  <Text numberOfLines={1} style={textStyle}>
+                    {item.axisLabel}
+                  </Text>
+                </View>
               ) : (
                 <View
                   pointerEvents="none"
                   style={{
                     position: "absolute",
-                    left: -labelHalfSpread,
-                    right: -labelHalfSpread,
+                    left: -itemHalfSpread,
+                    right: -itemHalfSpread,
                     top: 0,
                     alignItems: "center",
                   }}
@@ -741,52 +1144,140 @@ export const BarTrendChart = memo(function BarTrendChart({
     </View>
   );
 
+  const navIndex = hasValidPinned ? pinnedIndex : hasValidFocused ? focusedIndex : defaultIndex;
+  const canStepPrev = count > 1 && navIndex > 0;
+  const canStepNext = count > 1 && navIndex < lastIdx;
+  const stepSelectedBucket = (delta: -1 | 1) => {
+    const nextIdx = Math.max(0, Math.min(lastIdx, navIndex + delta));
+    const target = items[nextIdx];
+    if (!target) return;
+    setSelectedKey(target.key);
+    setHoveredKey(null);
+    const stackedBreakdown =
+      stacked && target.providerValues && providerLabels
+        ? PROVIDERS.map((prov) => ({ prov, part: target.providerValues?.[prov] ?? 0 }))
+            .filter((entry) => entry.part > 0)
+            .map(({ prov, part }) => `${providerLabels[prov]} ${formatPart(part)}`)
+            .join(", ")
+        : "";
+    const extraParts = [
+      target.detailText || null,
+      stackedBreakdown || null,
+      target.partialCoverageLabel || null,
+      target.gapBefore && gapBeforeLabel ? gapBeforeLabel : null,
+      target.gapAfter && gapAfterLabel ? gapAfterLabel : null,
+    ].filter(Boolean);
+    const announcement =
+      extraParts.length > 0
+        ? `${target.fullLabel}: ${target.valueText}, ${extraParts.join("; ")}`
+        : `${target.fullLabel}: ${target.valueText}`;
+    setLiveAnnouncement(announcement);
+    announcePoliteNative(announcement);
+  };
+
   return (
     <View style={{ gap: 8 }}>
+      {/* Polite screen-reader live region updated only on explicit Prev/Next navigation (never on hover) */}
+      <View
+        pointerEvents="none"
+        style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", opacity: 0 }}
+        {...webLiveRegionProps()}
+      >
+        <Text>{liveAnnouncement}</Text>
+      </View>
       {/* Selected / Peak Bucket Readout (single-line scaled rows so hovering never shifts the plot or clips scaled text) */}
       <View style={{ gap: 4 }}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator
-          style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
-          contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
-          {...webScrollRegionProps()}
-        >
-          {activeItem ? (
-            <>
-              <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                {activeItem.fullLabel}
-              </Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                {!stacked && !isMonochromeBar ? (
-                  <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: barAccent }} />
-                ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator
+            style={[{ flex: 1, minWidth: 0, flexGrow: 1 }, webHorizontalScrollStyle]}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+            {...webScrollRegionProps(scrollLabel)}
+          >
+            {activeItem ? (
+              <>
                 <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                  {activeItem.valueText}
+                  {activeItem.fullLabel}
                 </Text>
-              </View>
-              {activeItem.detailText ? (
-                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                  {activeItem.detailText}
-                </Text>
-              ) : null}
-              {!stacked && activeItem.partialCoverageLabel ? (
-                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                  {`(${activeItem.partialCoverageLabel})`}
-                </Text>
-              ) : null}
-            </>
-          ) : (
-            <Text
-              numberOfLines={1}
-              aria-hidden
-              importantForAccessibility="no-hide-descendants"
-              style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", opacity: 0 }}
-            >
-              {"\u00A0"}
-            </Text>
-          )}
-        </ScrollView>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                  {!stacked && !isMonochromeBar ? (
+                    <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: barAccent }} />
+                  ) : null}
+                  <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                    {activeItem.valueText}
+                  </Text>
+                </View>
+                {activeItem.detailText ? (
+                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                    {activeItem.detailText}
+                  </Text>
+                ) : null}
+                {!stacked && activeItem.partialCoverageLabel ? (
+                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                    {`(${activeItem.partialCoverageLabel})`}
+                  </Text>
+                ) : null}
+              </>
+            ) : (
+              <Text
+                numberOfLines={1}
+                aria-hidden
+                importantForAccessibility="no-hide-descendants"
+                style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", opacity: 0 }}
+              >
+                {"\u00A0"}
+              </Text>
+            )}
+          </ScrollView>
+
+          {count > 1 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={prevLabel ?? "Previous"}
+                disabled={!canStepPrev}
+                accessibilityState={{ disabled: !canStepPrev }}
+                hitSlop={4}
+                onPress={() => stepSelectedBucket(-1)}
+                style={({ pressed }) => ({
+                  width: 28,
+                  height: 28,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  backgroundColor: pressed ? c.surface2 : c.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: canStepPrev ? 1 : 0.35,
+                })}
+              >
+                <Icon name="ChevronLeft" size={14} color={c.foreground} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={nextLabel ?? "Next"}
+                disabled={!canStepNext}
+                accessibilityState={{ disabled: !canStepNext }}
+                hitSlop={4}
+                onPress={() => stepSelectedBucket(1)}
+                style={({ pressed }) => ({
+                  width: 28,
+                  height: 28,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  backgroundColor: pressed ? c.surface2 : c.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: canStepNext ? 1 : 0.35,
+                })}
+              >
+                <Icon name="ChevronRight" size={14} color={c.foreground} />
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
 
         {stacked && providerLabels ? (
           <ScrollView
@@ -794,7 +1285,7 @@ export const BarTrendChart = memo(function BarTrendChart({
             showsHorizontalScrollIndicator
             style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
             contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 12 }}
-            {...webScrollRegionProps()}
+            {...webScrollRegionProps(scrollLabel)}
           >
             {PROVIDERS.map((prov) => {
               const part = activeItem?.providerValues?.[prov] ?? 0;
@@ -869,22 +1360,65 @@ export const BarTrendChart = memo(function BarTrendChart({
               <View style={{ height: 1, backgroundColor: c.border }} />
             </View>
 
-            {needsHorizontalScroll ? (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                <View>
-                  {barsRow}
-                  {axisRow}
-                </View>
-              </ScrollView>
-            ) : (
-              <View style={{ width: "100%" }}>
+            <ScrollView
+              ref={plotScrollRef}
+              horizontal
+              scrollEnabled={needsHorizontalScroll}
+              showsHorizontalScrollIndicator={needsHorizontalScroll}
+              scrollEventThrottle={16}
+              style={
+                needsHorizontalScroll
+                  ? { width: "100%" }
+                  : [{ width: "100%", overflow: "hidden" }, webHiddenHorizontalOverflowStyle]
+              }
+              contentContainerStyle={needsHorizontalScroll ? { paddingBottom: 6 } : { width: "100%" }}
+              onScroll={(event) => {
+                if (!needsHorizontalScroll) return;
+                const nextX = event.nativeEvent.contentOffset.x;
+                plotScrollXRef.current = nextX;
+                if (awaitingContentWRef.current === scrollContentW && measuredContentW === 0) {
+                  return;
+                }
+                hasObservedScrollRef.current = true;
+                awaitingContentWRef.current = 0;
+              }}
+              onContentSizeChange={(width) => {
+                if (!needsHorizontalScroll) return;
+                const contentW = Math.floor(width);
+                if (contentW >= scrollContentW - 2 && contentW <= scrollContentW + 16) {
+                  setMeasuredContent((cur) =>
+                    cur && cur.expectedW === scrollContentW && cur.width === contentW
+                      ? cur
+                      : { expectedW: scrollContentW, width: contentW },
+                  );
+                }
+              }}
+              {...(needsHorizontalScroll ? webScrollRegionProps(scrollLabel) : undefined)}
+            >
+              <View style={{ width: needsHorizontalScroll ? scrollContentW : "100%" }}>
                 {barsRow}
                 {axisRow}
               </View>
-            )}
+            </ScrollView>
           </View>
         </View>
       </View>
+
+      {hasTimelineGaps && gapNoticeLabel ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 58 }}>
+          <View
+            style={{
+              width: 10,
+              height: 0,
+              borderTopWidth: 1,
+              borderStyle: "dashed",
+              borderColor: c.foregroundMuted,
+              opacity: 0.75,
+            }}
+          />
+          <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{gapNoticeLabel}</Text>
+        </View>
+      ) : null}
     </View>
   );
 });

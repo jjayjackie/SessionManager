@@ -16,6 +16,7 @@ import {
 } from "./format";
 import { messages } from "./messages";
 import { accessibleFillPair } from "./ui";
+import { webTextInputProps } from "./web";
 
 export interface DateRangeValue {
   range: UsageRange;
@@ -58,19 +59,127 @@ function dateOrdinal(dateStr: string): number | null {
   return Date.UTC(parts.year, parts.month - 1, parts.day);
 }
 
-function parseTimeHm(raw: string): { hour: number; minute: number } | null {
-  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
-  if (!match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  return { hour, minute };
+function normalizeAsciiDigits(raw: string): string {
+  return raw.replace(/[\uFF10-\uFF19]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
 }
 
-function stepTimeHm(raw: string, deltaHours: number, deltaMinutes: number, fallbackHour: number, fallbackMinute: number): string {
-  const current = parseTimeHm(raw) ?? { hour: fallbackHour, minute: fallbackMinute };
-  const total = ((current.hour * 60 + current.minute + deltaHours * 60 + deltaMinutes) % 1440 + 1440) % 1440;
-  return `${pad2(Math.floor(total / 60))}:${pad2(total % 60)}`;
+function normalizeDateInput(raw: string): string {
+  return normalizeAsciiDigits(raw).replace(/\uFF0F/g, "/").replace(/\uFF0D/g, "-");
+}
+
+function normalizeTimeDraft(raw: string, prev: string): string {
+  const ascii = normalizeAsciiDigits(raw).replace(/\uFF1A/g, ":");
+  const trimmed = ascii.trim();
+  const fourDigits = /^(\d{2})(\d{2})$/.exec(trimmed);
+  if (fourDigits && !(prev.includes(":") && trimmed === prev.replace(":", ""))) {
+    const hour = Number(fourDigits[1]);
+    const minute = Number(fourDigits[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+      return `${pad2(hour)}:${pad2(minute)}`;
+    }
+  }
+  return ascii;
+}
+
+function parseTimeHm(raw: string): { hour: number; minute: number } | null {
+  const text = normalizeAsciiDigits(raw).replace(/\uFF1A/g, ":").trim();
+  const colon = /^(\d{1,2}):(\d{1,2})$/.exec(text);
+  if (colon) {
+    const hour = Number(colon[1]);
+    const minute = Number(colon[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) return { hour, minute };
+    return null;
+  }
+  const compact = /^(\d{1,2})(\d{2})$/.exec(text);
+  if (compact) {
+    const hour = Number(compact[1]);
+    const minute = Number(compact[2]);
+    if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) return { hour, minute };
+    return null;
+  }
+  const hourOnly = /^(\d{1,2})$/.exec(text);
+  if (hourOnly) {
+    const hour = Number(hourOnly[1]);
+    if (hour >= 0 && hour <= 23) return { hour, minute: 0 };
+  }
+  return null;
+}
+
+function commitTimeDraft(raw: string): string {
+  const trimmed = normalizeAsciiDigits(raw).replace(/\uFF1A/g, ":").trim();
+  if (trimmed === "") return "";
+  const parsed = parseTimeHm(trimmed);
+  return parsed ? `${pad2(parsed.hour)}:${pad2(parsed.minute)}` : trimmed;
+}
+
+function stepDateTime(
+  dateRaw: string,
+  timeRaw: string,
+  currentOffset: string | null,
+  preservedRaw: string | null,
+  deltaHours: number,
+  deltaMinutes: number,
+  bound: "start" | "end",
+): { date: string; time: string; offset: string | null; dateChanged: boolean } {
+  const deltaMs = (deltaHours * 60 + deltaMinutes) * 60_000;
+  const preservedIso = preservedRaw ? parseLocalBoundaryIso(preservedRaw, bound) : null;
+  const canonicalTime = commitTimeDraft(timeRaw);
+  const resolvedIso =
+    preservedIso ?? normalizeLocalDateTimeValue(dateRaw, canonicalTime, bound, currentOffset)?.iso ?? null;
+  if (resolvedIso) {
+    const baseMs = Date.parse(resolvedIso);
+    if (Number.isFinite(baseMs)) {
+      const nextInstant = new Date(baseMs + deltaMs);
+      if (!Number.isNaN(nextInstant.getTime())) {
+        const nextDate = formatLocalDateSlash(nextInstant);
+        const prevDateParts = parseLocalDateTimeParts(dateRaw);
+        const prevDate = prevDateParts ? formatDateKeySlash(prevDateParts.year, prevDateParts.month, prevDateParts.day) : "";
+        return {
+          date: nextDate,
+          time: formatLocalTimeHm(nextInstant),
+          offset: formatLocalOffsetString(nextInstant),
+          dateChanged: nextDate !== prevDate,
+        };
+      }
+    }
+  }
+
+  const dateParts = parseLocalDateTimeParts(dateRaw);
+  const blankTime = timeRaw.trim() === "";
+  let baseHour: number;
+  let baseMinute: number;
+  let baseDayOffset = 0;
+  if (blankTime) {
+    baseHour = 0;
+    baseMinute = 0;
+    baseDayOffset = bound === "end" ? 1 : 0;
+  } else {
+    const parsed = parseTimeHm(timeRaw);
+    if (parsed) {
+      baseHour = parsed.hour;
+      baseMinute = parsed.minute;
+    } else {
+      baseHour = bound === "start" ? 0 : 23;
+      baseMinute = bound === "start" ? 0 : 59;
+    }
+  }
+  const totalMin = baseHour * 60 + baseMinute + deltaHours * 60 + deltaMinutes;
+  const dayCarry = baseDayOffset + Math.floor(totalMin / 1440);
+  const wrappedMin = ((totalMin % 1440) + 1440) % 1440;
+  const nextTime = `${pad2(Math.floor(wrappedMin / 60))}:${pad2(wrappedMin % 60)}`;
+  if (!dateParts) {
+    return { date: dateRaw, time: nextTime, offset: null, dateChanged: false };
+  }
+  if (dayCarry === 0) {
+    return { date: formatDateKeySlash(dateParts.year, dateParts.month, dateParts.day), time: nextTime, offset: null, dateChanged: false };
+  }
+  const nextUtc = new Date(Date.UTC(dateParts.year, dateParts.month - 1, dateParts.day + dayCarry));
+  return {
+    date: formatDateKeySlash(nextUtc.getUTCFullYear(), nextUtc.getUTCMonth() + 1, nextUtc.getUTCDate()),
+    time: nextTime,
+    offset: null,
+    dateChanged: true,
+  };
 }
 
 function formatLocalOffsetString(date: Date): string {
@@ -205,6 +314,157 @@ function buildCalendarRows(viewYear: number, viewMonth: number): CalendarCell[][
   return rows;
 }
 
+function TimePartInput({
+  value,
+  min,
+  max,
+  label,
+  theme,
+  accent,
+  onCommit,
+  onStep,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  label: string;
+  theme: PluginTheme;
+  accent: string;
+  onCommit(next: number): void;
+  onStep(delta: -1 | 1): void;
+}) {
+  const c = theme.colors;
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => pad2(value));
+  const lastCommittedRef = useRef(value);
+  const untouchedRef = useRef(true);
+
+  useEffect(() => {
+    if (value !== lastCommittedRef.current) {
+      lastCommittedRef.current = value;
+      untouchedRef.current = true;
+      setDraft(pad2(value));
+    }
+  }, [value]);
+
+  const applyNumber = (nextVal: number, nextDraft: string) => {
+    const clamped = Math.max(min, Math.min(max, nextVal));
+    lastCommittedRef.current = clamped;
+    setDraft(nextDraft);
+    onCommit(clamped);
+  };
+
+  const finalizeDraft = (raw: string) => {
+    const digits = normalizeAsciiDigits(raw).replace(/\D/g, "");
+    if (digits === "") {
+      lastCommittedRef.current = value;
+      untouchedRef.current = true;
+      setDraft(pad2(value));
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, Number(digits.slice(-2))));
+    lastCommittedRef.current = clamped;
+    untouchedRef.current = true;
+    setDraft(pad2(clamped));
+    if (clamped !== value) {
+      onCommit(clamped);
+    }
+  };
+
+  const handleChange = (text: string) => {
+    const rawDigits = normalizeAsciiDigits(text).replace(/\D/g, "");
+    if (rawDigits === "") {
+      untouchedRef.current = false;
+      setDraft("");
+      return;
+    }
+    let nextDigits = rawDigits;
+    if (untouchedRef.current && rawDigits.length > draft.length && draft.length > 0) {
+      if (rawDigits.startsWith(draft)) {
+        nextDigits = rawDigits.slice(draft.length);
+      } else if (rawDigits.endsWith(draft)) {
+        nextDigits = rawDigits.slice(0, rawDigits.length - draft.length);
+      } else {
+        let p = 0;
+        while (p < draft.length && p < rawDigits.length && draft[p] === rawDigits[p]) p += 1;
+        let s = 0;
+        while (
+          s < draft.length - p &&
+          s < rawDigits.length - p &&
+          draft[draft.length - 1 - s] === rawDigits[rawDigits.length - 1 - s]
+        ) {
+          s += 1;
+        }
+        const inserted = rawDigits.slice(p, rawDigits.length - s);
+        nextDigits = inserted || rawDigits;
+      }
+    }
+    untouchedRef.current = false;
+    if (nextDigits.length > 2) {
+      nextDigits =
+        draft.length > 0 && nextDigits.length === draft.length + 1 && nextDigits.endsWith(draft)
+          ? nextDigits.slice(0, 2)
+          : nextDigits.slice(-2);
+    }
+    const parsed = Number(nextDigits);
+    const clamped = Math.max(min, Math.min(max, parsed));
+    applyNumber(clamped, parsed === clamped ? nextDigits : pad2(clamped));
+  };
+
+  return (
+    <TextInput
+      value={focused ? draft : pad2(value)}
+      onFocus={() => {
+        setFocused(true);
+        lastCommittedRef.current = value;
+        untouchedRef.current = true;
+        setDraft(pad2(value));
+      }}
+      onBlur={() => {
+        setFocused(false);
+        finalizeDraft(draft);
+      }}
+      onSubmitEditing={() => finalizeDraft(draft)}
+      onChangeText={handleChange}
+      selectTextOnFocus
+      keyboardType="number-pad"
+      autoCapitalize="none"
+      autoCorrect={false}
+      accessibilityLabel={label}
+      style={{
+        width: 32,
+        height: 22,
+        borderRadius: 4,
+        borderWidth: 1,
+        borderColor: focused ? accent : c.border,
+        backgroundColor: c.surface1,
+        color: c.foreground,
+        fontSize: 11.5,
+        fontWeight: "600",
+        fontFamily: "monospace",
+        fontVariant: ["tabular-nums"],
+        textAlign: "center",
+        paddingVertical: 0,
+        paddingHorizontal: 2,
+      }}
+      {...webTextInputProps({
+        selectAllOnInitialClick: true,
+        onKeyDown: (event) => {
+          if (event.key === "ArrowUp") {
+            event.preventDefault?.();
+            onStep(1);
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault?.();
+            onStep(-1);
+          } else if (event.key === "Enter") {
+            finalizeDraft(draft);
+          }
+        },
+      })}
+    />
+  );
+}
+
 /**
  * Interactive cross-platform Date-Time Range Picker with preset pills, editable date/time cards,
  * live "follow current time" end mode, and a 6-week interactive calendar popover.
@@ -244,6 +504,7 @@ export function DateRangePicker({
   const [endPreservedRaw, setEndPreservedRaw] = useState<string | null>(null);
   const [draftFollowNow, setDraftFollowNow] = useState(value.followNow);
   const [activeField, setActiveField] = useState<"start" | "end">("start");
+  const [focusedInput, setFocusedInput] = useState<"startDate" | "startTime" | "endDate" | "endTime" | null>(null);
   const [timeStepperField, setTimeStepperField] = useState<"start" | "end" | null>(null);
   const [timeEdited, setTimeEdited] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -268,6 +529,7 @@ export function DateRangePicker({
     setNowTick(now.getTime());
     setDraftRange(value.range);
     setActiveField("start");
+    setFocusedInput(null);
     setTimeStepperField(null);
 
     if (value.range === "custom") {
@@ -330,6 +592,7 @@ export function DateRangePicker({
     setDraftRange(preset);
     setDraftFollowNow(false);
     setActiveField("start");
+    setFocusedInput(null);
     setTimeStepperField(null);
     setTimeEdited(false);
     const preview = computePresetDates(preset, now);
@@ -357,6 +620,7 @@ export function DateRangePicker({
     const nextFollow = !draftFollowNow;
     setDraftFollowNow(nextFollow);
     setDraftRange("custom");
+    setFocusedInput((cur) => (nextFollow && (cur === "endDate" || cur === "endTime") ? null : cur));
     setTimeStepperField((cur) => (nextFollow && cur === "end" ? null : cur));
     if (nextFollow) {
       setActiveField("start");
@@ -462,36 +726,65 @@ export function DateRangePicker({
   };
 
   const handleDateChange = (field: "start" | "end", text: string) => {
+    const normalized = normalizeDateInput(text);
+    const prevDate = field === "start" ? draftStartDate : draftEndDate;
+    const prevOrd = dateOrdinal(prevDate);
+    const nextOrd = dateOrdinal(normalized);
+    const equivalentDate = prevOrd !== null && prevOrd === nextOrd;
     setDraftRange("custom");
     if (draftFollowNow) setNowTick(Date.now());
     if (field === "start") {
-      setDraftStartDate(text);
-      setDraftStartOffset(null);
-      setStartPreservedRaw(null);
+      setDraftStartDate(normalized);
+      if (!equivalentDate) {
+        setStartPreservedRaw(null);
+      }
     } else {
-      setDraftEndDate(text);
-      setDraftEndOffset(null);
-      setEndPreservedRaw(null);
+      setDraftEndDate(normalized);
+      if (!equivalentDate) {
+        setEndPreservedRaw(null);
+      }
     }
-    const parsed = parseLocalDateTimeParts(text);
+    const parsed = parseLocalDateTimeParts(normalized);
     if (parsed) {
       setViewYear(parsed.year);
       setViewMonth(parsed.month - 1);
     }
   };
 
+  const handleDateBlur = (field: "start" | "end") => {
+    const raw = field === "start" ? draftStartDate : draftEndDate;
+    const trimmed = raw.trim();
+    if (trimmed !== raw) {
+      handleDateChange(field, trimmed);
+    }
+  };
+
   const handleTimeChange = (field: "start" | "end", text: string) => {
+    const prevTime = field === "start" ? draftStartTime : draftEndTime;
+    const prevCanonical = commitTimeDraft(prevTime);
+    const nextCanonical = commitTimeDraft(text);
+    const equivalentTime = prevCanonical !== "" && prevCanonical === nextCanonical;
     setDraftRange("custom");
     setTimeEdited(text.trim() !== "" || (field === "start" ? draftEndTime.trim() !== "" : draftStartTime.trim() !== ""));
     if (draftFollowNow) setNowTick(Date.now());
     if (field === "start") {
       setDraftStartTime(text);
-      setDraftStartOffset(null);
-      setStartPreservedRaw(null);
+      if (!equivalentTime) {
+        setStartPreservedRaw(null);
+      }
     } else {
       setDraftEndTime(text);
-      setDraftEndOffset(null);
-      setEndPreservedRaw(null);
+      if (!equivalentTime) {
+        setEndPreservedRaw(null);
+      }
+    }
+  };
+
+  const handleTimeBlur = (field: "start" | "end") => {
+    const raw = field === "start" ? draftStartTime : draftEndTime;
+    const normalized = commitTimeDraft(raw);
+    if (normalized !== raw) {
+      handleTimeChange(field, normalized);
     }
   };
 
@@ -501,16 +794,19 @@ export function DateRangePicker({
     setViewMonth(next.getUTCMonth());
   };
 
+  const canonicalStartTime = useMemo(() => commitTimeDraft(draftStartTime), [draftStartTime]);
+  const canonicalEndTime = useMemo(() => commitTimeDraft(draftEndTime), [draftEndTime]);
+
   const startCandidates = useMemo<LocalDateTimeCandidate[]>(
-    () => (draftRange !== "all" && draftStartTime.trim() ? resolveLocalDateTimeCandidates(draftStartDate, draftStartTime) : []),
-    [draftRange, draftStartDate, draftStartTime],
+    () => (draftRange !== "all" && canonicalStartTime ? resolveLocalDateTimeCandidates(draftStartDate, canonicalStartTime) : []),
+    [canonicalStartTime, draftRange, draftStartDate],
   );
   const endCandidates = useMemo<LocalDateTimeCandidate[]>(
     () =>
-      draftRange !== "all" && draftEndTime.trim()
-        ? resolveLocalDateTimeCandidates(draftEndDate, draftEndTime)
+      draftRange !== "all" && canonicalEndTime
+        ? resolveLocalDateTimeCandidates(draftEndDate, canonicalEndTime)
         : [],
-    [draftEndDate, draftEndTime, draftRange],
+    [canonicalEndTime, draftEndDate, draftRange],
   );
 
   // Single-source normalization & validation so validation and submission always use identical canonical values,
@@ -549,7 +845,7 @@ export function DateRangePicker({
     const startNorm =
       startPreservedRaw && startPreservedIso
         ? { text: startPreservedRaw, iso: startPreservedIso, offset: pickedStartOffset }
-        : normalizeLocalDateTimeValue(draftStartDate, draftStartTime, "start", pickedStartOffset);
+        : normalizeLocalDateTimeValue(draftStartDate, canonicalStartTime, "start", pickedStartOffset);
     if (!startNorm) {
       return { valid: false, customStart: "", customEnd: "", startOffset: pickedStartOffset, endOffset: null };
     }
@@ -573,7 +869,7 @@ export function DateRangePicker({
               ? draftEndOffset
               : endCandidates[0].offset
             : null;
-        const fixedEndNorm = normalizeLocalDateTimeValue(draftEndDate, draftEndTime, "end", pickedDormantOffset);
+        const fixedEndNorm = normalizeLocalDateTimeValue(draftEndDate, canonicalEndTime, "end", pickedDormantOffset);
         if (fixedEndNorm) {
           dormantEnd = fixedEndNorm.text;
           dormantEndOffset = fixedEndNorm.offset;
@@ -602,7 +898,7 @@ export function DateRangePicker({
     const endNorm =
       endPreservedRaw && endPreservedIso
         ? { text: endPreservedRaw, iso: endPreservedIso, offset: pickedEndOffset }
-        : normalizeLocalDateTimeValue(draftEndDate, draftEndTime, "end", pickedEndOffset);
+        : normalizeLocalDateTimeValue(draftEndDate, canonicalEndTime, "end", pickedEndOffset);
     if (!endNorm) {
       return { valid: false, customStart: "", customEnd: "", startOffset: pickedStartOffset, endOffset: pickedEndOffset };
     }
@@ -617,14 +913,14 @@ export function DateRangePicker({
       endOffset: pickedEndOffset,
     };
   }, [
+    canonicalEndTime,
+    canonicalStartTime,
     draftEndDate,
     draftEndOffset,
-    draftEndTime,
     draftFollowNow,
     draftRange,
     draftStartDate,
     draftStartOffset,
-    draftStartTime,
     endCandidates,
     endPreservedRaw,
     nowTick,
@@ -633,6 +929,36 @@ export function DateRangePicker({
     value.customEnd,
     value.customStart,
   ]);
+
+  const handleStepDateTime = (field: "start" | "end", deltaHours: number, deltaMinutes: number) => {
+    const curDate = field === "start" ? draftStartDate : draftEndDate;
+    const curTime = field === "start" ? draftStartTime : draftEndTime;
+    const curOffset =
+      field === "start" ? (resolvedDraft.startOffset ?? draftStartOffset) : (resolvedDraft.endOffset ?? draftEndOffset);
+    const curPreserved = field === "start" ? startPreservedRaw : endPreservedRaw;
+    const stepped = stepDateTime(curDate, curTime, curOffset, curPreserved, deltaHours, deltaMinutes, field);
+    setDraftRange("custom");
+    setTimeEdited(true);
+    if (draftFollowNow) setNowTick(Date.now());
+    if (field === "start") {
+      setDraftStartDate(stepped.date);
+      setDraftStartTime(stepped.time);
+      setDraftStartOffset(stepped.offset);
+      setStartPreservedRaw(null);
+    } else {
+      setDraftEndDate(stepped.date);
+      setDraftEndTime(stepped.time);
+      setDraftEndOffset(stepped.offset);
+      setEndPreservedRaw(null);
+    }
+    if (stepped.dateChanged) {
+      const parsed = parseLocalDateTimeParts(stepped.date);
+      if (parsed) {
+        setViewYear(parsed.year);
+        setViewMonth(parsed.month - 1);
+      }
+    }
+  };
 
   const handleConfirm = () => {
     if (!resolvedDraft.valid) return;
@@ -834,6 +1160,8 @@ export function DateRangePicker({
     const fallbackH = field === "start" ? 0 : 23;
     const fallbackM = field === "start" ? 0 : 59;
     const parsed = parseTimeHm(currentTime) ?? { hour: fallbackH, minute: fallbackM };
+    const canonical = commitTimeDraft(currentTime);
+    const fieldLabel = field === "start" ? t("usage.picker.startTime") : t("usage.picker.endTime");
     return (
       <View
         style={{
@@ -844,13 +1172,13 @@ export function DateRangePicker({
           gap: 6,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{t("usage.picker.hour")}</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${t("usage.picker.hour")} -1`}
-              onPress={() => handleTimeChange(field, stepTimeHm(currentTime, -1, 0, fallbackH, fallbackM))}
+              onPress={() => handleStepDateTime(field, -1, 0)}
               style={{
                 width: 22,
                 height: 22,
@@ -864,13 +1192,21 @@ export function DateRangePicker({
             >
               <Icon name="Minus" size={11} color={c.foreground} />
             </Pressable>
-            <Text style={{ width: 22, textAlign: "center", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {pad2(parsed.hour)}
-            </Text>
+            <TimePartInput
+              key={`${field}-hour`}
+              value={parsed.hour}
+              min={0}
+              max={23}
+              label={`${fieldLabel} ${t("usage.picker.hour")}`}
+              theme={theme}
+              accent={accent}
+              onCommit={(nextHour) => handleTimeChange(field, `${pad2(nextHour)}:${pad2(parsed.minute)}`)}
+              onStep={(delta) => handleStepDateTime(field, delta, 0)}
+            />
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${t("usage.picker.hour")} +1`}
-              onPress={() => handleTimeChange(field, stepTimeHm(currentTime, 1, 0, fallbackH, fallbackM))}
+              onPress={() => handleStepDateTime(field, 1, 0)}
               style={{
                 width: 22,
                 height: 22,
@@ -891,7 +1227,7 @@ export function DateRangePicker({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${t("usage.picker.minute")} -1`}
-              onPress={() => handleTimeChange(field, stepTimeHm(currentTime, 0, -1, fallbackH, fallbackM))}
+              onPress={() => handleStepDateTime(field, 0, -1)}
               style={{
                 width: 22,
                 height: 22,
@@ -905,13 +1241,21 @@ export function DateRangePicker({
             >
               <Icon name="Minus" size={11} color={c.foreground} />
             </Pressable>
-            <Text style={{ width: 22, textAlign: "center", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {pad2(parsed.minute)}
-            </Text>
+            <TimePartInput
+              key={`${field}-minute`}
+              value={parsed.minute}
+              min={0}
+              max={59}
+              label={`${fieldLabel} ${t("usage.picker.minute")}`}
+              theme={theme}
+              accent={accent}
+              onCommit={(nextMinute) => handleTimeChange(field, `${pad2(parsed.hour)}:${pad2(nextMinute)}`)}
+              onStep={(delta) => handleStepDateTime(field, 0, delta)}
+            />
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`${t("usage.picker.minute")} +1`}
-              onPress={() => handleTimeChange(field, stepTimeHm(currentTime, 0, 1, fallbackH, fallbackM))}
+              onPress={() => handleStepDateTime(field, 0, 1)}
               style={{
                 width: 22,
                 height: 22,
@@ -930,7 +1274,7 @@ export function DateRangePicker({
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
           {QUICK_TIMES.map((qt) => {
-            const active = currentTime.trim() === qt;
+            const active = canonical === qt;
             return (
               <Pressable
                 key={qt}
@@ -1151,33 +1495,46 @@ export function DateRangePicker({
                           </Pressable>
                         ) : (
                           <>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                               <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4, minWidth: 104 }}>
                                 <TextInput
                                   value={draftStartDate}
-                                  onFocus={() => setActiveField("start")}
+                                  onFocus={() => {
+                                    setActiveField("start");
+                                    setFocusedInput("startDate");
+                                  }}
+                                  onBlur={() => {
+                                    setFocusedInput((cur) => (cur === "startDate" ? null : cur));
+                                    handleDateBlur("start");
+                                  }}
+                                  onSubmitEditing={() => handleDateBlur("start")}
                                   onChangeText={(text) => handleDateChange("start", text)}
                                   placeholder="YYYY/MM/DD"
                                   placeholderTextColor={c.foregroundMuted}
                                   accessibilityLabel={t("usage.picker.startTime")}
                                   autoCapitalize="none"
                                   autoCorrect={false}
-                                  maxLength={10}
+                                  maxLength={14}
                                   style={{
                                     flex: 1,
                                     minWidth: 0,
                                     color: c.foreground,
-                                    fontSize: 13.5,
+                                    fontSize: 13,
                                     fontWeight: "600",
                                     fontFamily: "monospace",
                                     fontVariant: ["tabular-nums"],
-                                    paddingVertical: 1,
+                                    paddingHorizontal: 4,
+                                    paddingVertical: 2,
+                                    borderRadius: 4,
+                                    borderWidth: 1,
+                                    borderColor: focusedInput === "startDate" ? accent : "transparent",
+                                    backgroundColor: focusedInput === "startDate" ? c.surface1 : "transparent",
                                   }}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={t("usage.picker.startTime")}
-                                  hitSlop={6}
+                                  hitSlop={3}
                                   onPress={() => setActiveField("start")}
                                 >
                                   <Icon name="Calendar" size={14} color={activeField === "start" ? c.foreground : c.foregroundMuted} />
@@ -1187,28 +1544,59 @@ export function DateRangePicker({
                               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                                 <TextInput
                                   value={draftStartTime}
-                                  onFocus={() => setActiveField("start")}
-                                  onChangeText={(text) => handleTimeChange("start", text)}
+                                  onFocus={() => {
+                                    setActiveField("start");
+                                    setFocusedInput("startTime");
+                                  }}
+                                  onBlur={() => {
+                                    setFocusedInput((cur) => (cur === "startTime" ? null : cur));
+                                    handleTimeBlur("start");
+                                  }}
+                                  onSubmitEditing={() => handleTimeBlur("start")}
+                                  onChangeText={(text) => handleTimeChange("start", normalizeTimeDraft(text, draftStartTime))}
                                   placeholder="00:00"
                                   placeholderTextColor={c.foregroundMuted}
                                   accessibilityLabel={`${t("usage.picker.startTime")} HH:MM`}
+                                  selectTextOnFocus
+                                  keyboardType="numbers-and-punctuation"
                                   autoCapitalize="none"
                                   autoCorrect={false}
-                                  maxLength={5}
+                                  maxLength={8}
                                   style={{
-                                    width: 48,
+                                    width: 58,
+                                    height: 26,
                                     color: c.foreground,
-                                    fontSize: 13.5,
+                                    fontSize: 13,
                                     fontWeight: "600",
                                     fontFamily: "monospace",
                                     fontVariant: ["tabular-nums"],
+                                    textAlign: "center",
+                                    paddingHorizontal: 5,
                                     paddingVertical: 1,
+                                    borderRadius: 5,
+                                    borderWidth: 1,
+                                    borderColor: focusedInput === "startTime" ? accent : c.border,
+                                    backgroundColor: c.surface1,
                                   }}
+                                  {...webTextInputProps({
+                                    selectAllOnInitialClick: true,
+                                    onKeyDown: (event) => {
+                                      if (event.key === "ArrowUp") {
+                                        event.preventDefault?.();
+                                        handleStepDateTime("start", event.shiftKey ? 1 : 0, event.shiftKey ? 0 : 1);
+                                      } else if (event.key === "ArrowDown") {
+                                        event.preventDefault?.();
+                                        handleStepDateTime("start", event.shiftKey ? -1 : 0, event.shiftKey ? 0 : -1);
+                                      } else if (event.key === "Enter") {
+                                        handleTimeBlur("start");
+                                      }
+                                    },
+                                  })}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={t("usage.picker.adjustTime")}
-                                  hitSlop={6}
+                                  hitSlop={3}
                                   onPress={() => {
                                     setActiveField("start");
                                     setTimeStepperField((cur) => (cur === "start" ? null : "start"));
@@ -1269,13 +1657,23 @@ export function DateRangePicker({
                           </Pressable>
                         ) : (
                           <>
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                               <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4, minWidth: 104 }}>
                                 <TextInput
                                   value={shownEndDate}
                                   editable={!draftFollowNow}
                                   onFocus={() => {
-                                    if (!draftFollowNow) setActiveField("end");
+                                    if (!draftFollowNow) {
+                                      setActiveField("end");
+                                      setFocusedInput("endDate");
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    setFocusedInput((cur) => (cur === "endDate" ? null : cur));
+                                    if (!draftFollowNow) handleDateBlur("end");
+                                  }}
+                                  onSubmitEditing={() => {
+                                    if (!draftFollowNow) handleDateBlur("end");
                                   }}
                                   onChangeText={(text) => handleDateChange("end", text)}
                                   placeholder="YYYY/MM/DD"
@@ -1283,23 +1681,28 @@ export function DateRangePicker({
                                   accessibilityLabel={t("usage.picker.endTime")}
                                   autoCapitalize="none"
                                   autoCorrect={false}
-                                  maxLength={10}
+                                  maxLength={14}
                                   style={{
                                     flex: 1,
                                     minWidth: 0,
                                     color: c.foreground,
-                                    fontSize: 13.5,
+                                    fontSize: 13,
                                     fontWeight: "600",
                                     fontFamily: "monospace",
                                     fontVariant: ["tabular-nums"],
-                                    paddingVertical: 1,
+                                    paddingHorizontal: 4,
+                                    paddingVertical: 2,
+                                    borderRadius: 4,
+                                    borderWidth: 1,
+                                    borderColor: !draftFollowNow && focusedInput === "endDate" ? accent : "transparent",
+                                    backgroundColor: !draftFollowNow && focusedInput === "endDate" ? c.surface1 : "transparent",
                                   }}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={t("usage.picker.endTime")}
                                   disabled={draftFollowNow}
-                                  hitSlop={6}
+                                  hitSlop={3}
                                   onPress={() => {
                                     if (!draftFollowNow) setActiveField("end");
                                   }}
@@ -1317,30 +1720,65 @@ export function DateRangePicker({
                                   value={shownEndTime}
                                   editable={!draftFollowNow}
                                   onFocus={() => {
-                                    if (!draftFollowNow) setActiveField("end");
+                                    if (!draftFollowNow) {
+                                      setActiveField("end");
+                                      setFocusedInput("endTime");
+                                    }
                                   }}
-                                  onChangeText={(text) => handleTimeChange("end", text)}
+                                  onBlur={() => {
+                                    setFocusedInput((cur) => (cur === "endTime" ? null : cur));
+                                    if (!draftFollowNow) handleTimeBlur("end");
+                                  }}
+                                  onSubmitEditing={() => {
+                                    if (!draftFollowNow) handleTimeBlur("end");
+                                  }}
+                                  onChangeText={(text) => handleTimeChange("end", normalizeTimeDraft(text, draftEndTime))}
                                   placeholder="23:59"
                                   placeholderTextColor={c.foregroundMuted}
                                   accessibilityLabel={`${t("usage.picker.endTime")} HH:MM`}
+                                  selectTextOnFocus={!draftFollowNow}
+                                  keyboardType="numbers-and-punctuation"
                                   autoCapitalize="none"
                                   autoCorrect={false}
-                                  maxLength={5}
+                                  maxLength={8}
                                   style={{
-                                    width: 48,
+                                    width: 58,
+                                    height: 26,
                                     color: c.foreground,
-                                    fontSize: 13.5,
+                                    fontSize: 13,
                                     fontWeight: "600",
                                     fontFamily: "monospace",
                                     fontVariant: ["tabular-nums"],
+                                    textAlign: "center",
+                                    paddingHorizontal: 5,
                                     paddingVertical: 1,
+                                    borderRadius: 5,
+                                    borderWidth: 1,
+                                    borderColor: !draftFollowNow && focusedInput === "endTime" ? accent : c.border,
+                                    backgroundColor: c.surface1,
                                   }}
+                                  {...(!draftFollowNow
+                                    ? webTextInputProps({
+                                        selectAllOnInitialClick: true,
+                                        onKeyDown: (event) => {
+                                          if (event.key === "ArrowUp") {
+                                            event.preventDefault?.();
+                                            handleStepDateTime("end", event.shiftKey ? 1 : 0, event.shiftKey ? 0 : 1);
+                                          } else if (event.key === "ArrowDown") {
+                                            event.preventDefault?.();
+                                            handleStepDateTime("end", event.shiftKey ? -1 : 0, event.shiftKey ? 0 : -1);
+                                          } else if (event.key === "Enter") {
+                                            handleTimeBlur("end");
+                                          }
+                                        },
+                                      })
+                                    : undefined)}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
                                   accessibilityLabel={t("usage.picker.adjustTime")}
                                   disabled={draftFollowNow}
-                                  hitSlop={6}
+                                  hitSlop={3}
                                   onPress={() => {
                                     if (draftFollowNow) return;
                                     setActiveField("end");
