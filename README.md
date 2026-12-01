@@ -75,11 +75,11 @@ Then open **SessionManager** in the sidebar, or press <kbd>⌘K</kbd> / <kbd>Ctr
 <summary>Install from a release archive instead</summary>
 
 ```bash
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/SHA256SUMS.txt && \
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/session-manager-0.4.4.tar.gz && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.5/SHA256SUMS.txt && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.5/session-manager-0.4.5.tar.gz && \
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing && \
 mkdir -p ~/paseo-plugins && \
-tar -xzf session-manager-0.4.4.tar.gz -C ~/paseo-plugins && \
+tar -xzf session-manager-0.4.5.tar.gz -C ~/paseo-plugins && \
 paseo plugin install ~/paseo-plugins/session-manager && \
 paseo plugin ls   # should report "running"
 ```
