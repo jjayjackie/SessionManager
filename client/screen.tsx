@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useHosts, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { ExtensionKindFilter } from "../shared/extensions-schema";
 import { formatBytes } from "../shared/format";
@@ -25,7 +25,7 @@ import { ExtensionsView } from "./extensions-view";
 import { errorText, formatTime } from "./format";
 import { SESSION_MANAGER_ICON } from "./icons/brands";
 import { messages } from "./messages";
-import { SessionList } from "./session-list";
+import { collectPageActionableKeys, SessionList } from "./session-list";
 import { TrashView } from "./trash-view";
 import { UsageView } from "./usage-view";
 import { readStoredJson, writeStoredJson } from "./web";
@@ -160,6 +160,13 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const [projectKey, setProjectKey] = useState<string | null>(saved?.projectKey ?? null);
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [allSelectedScope, setAllSelectedScope] = useState<{
+    scope: string;
+    revision: string;
+    keys: readonly string[];
+    truncated: boolean;
+  } | null>(null);
+  const selectionGenRef = useRef(0);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [usageSessionKey, setUsageSessionKey] = useState<string | null>(null);
   const [usageSessionTitle, setUsageSessionTitle] = useState<string | null>(null);
@@ -252,14 +259,13 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     setPage(0);
   }, []);
 
-  const hasActiveFilters =
-    Boolean(search) ||
+  const hasMatchFilter =
+    Boolean(search.trim()) ||
     Boolean(projectKey) ||
-    filters.provider !== "all" ||
     filters.state !== "all" ||
     filters.health !== "all" ||
-    filters.origin !== "all" ||
-    filters.includeShells;
+    filters.origin !== "all";
+  const hasActiveFilters = hasMatchFilter || filters.provider !== "all" || filters.includeShells;
 
   const toggle = useCallback((key: string) => {
     setSelected((current) => {
@@ -290,31 +296,93 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     setActiveKey(sessionKey);
     setTab("sessions");
   }, []);
+  const listStale = list.isPlaceholderData;
+  const matchScopeKey = `${host.id}:${filters.provider}:${projectKey ?? ""}:${filters.state}:${filters.health}:${filters.origin}:${filters.includeShells ? 1 : 0}:${search.trim()}`;
+  const matchRevision = data?.matchRevision ?? "";
+  useEffect(() => {
+    // Invalidate any in-flight selectAllMatching response from a previous filter/search scope or matching-set revision.
+    selectionGenRef.current += 1;
+  }, [matchScopeKey, matchRevision]);
   const items = useMemo(() => data?.items ?? [], [data?.items]);
+  const childrenByParent = useMemo(() => data?.childrenByParent ?? {}, [data?.childrenByParent]);
+  const matchedChildKeys = useMemo(() => new Set(data?.matchedChildKeys ?? []), [data?.matchedChildKeys]);
+  const { allMatchingSelected, selectionCap } = useMemo(() => {
+    if (
+      !allSelectedScope ||
+      allSelectedScope.scope !== matchScopeKey ||
+      !matchRevision ||
+      allSelectedScope.revision !== matchRevision
+    ) {
+      return { allMatchingSelected: false, selectionCap: null };
+    }
+    const expected = data?.actionableTotal ?? 0;
+    if (expected === 0 || allSelectedScope.keys.length === 0) {
+      return { allMatchingSelected: false, selectionCap: null };
+    }
+    if (!allSelectedScope.keys.every((key) => selected.has(key))) {
+      return { allMatchingSelected: false, selectionCap: null };
+    }
+    if (allSelectedScope.truncated) {
+      const selectedCount = allSelectedScope.keys.length;
+      const remaining = Math.max(0, expected - selectedCount);
+      return {
+        allMatchingSelected: remaining > 0 ? true : selectedCount === expected,
+        selectionCap: remaining > 0 ? { selected: selectedCount, remaining, total: expected } : null,
+      };
+    }
+    return {
+      allMatchingSelected: allSelectedScope.keys.length === expected,
+      selectionCap: null,
+    };
+  }, [allSelectedScope, matchScopeKey, matchRevision, data?.actionableTotal, selected]);
   const togglePage = useCallback(() => {
+    if (listStale) return;
+    const actionable = collectPageActionableKeys(items, childrenByParent, hasMatchFilter);
+    if (actionable.length === 0) return;
     setSelected((current) => {
       const next = new Set(current);
-      const all = items.every((item) => next.has(item.key));
-      for (const item of items) {
-        if (all) next.delete(item.key);
-        else next.add(item.key);
+      const all = actionable.every((key) => next.has(key));
+      for (const key of actionable) {
+        if (all) next.delete(key);
+        else next.add(key);
       }
       return next;
     });
-  }, [items]);
-  const clearSelection = useCallback(() => setSelected(new Set()), []);
+  }, [listStale, items, childrenByParent, hasMatchFilter]);
+  const clearSelection = useCallback(() => {
+    selectionGenRef.current += 1;
+    setSelected(new Set());
+    setAllSelectedScope(null);
+  }, []);
+  const refetchList = list.refetch;
   const selectAllMatching = useCallback(async () => {
+    const requestedScope = matchScopeKey;
+    const expectedRevision = matchRevision;
+    const gen = ++selectionGenRef.current;
     try {
       const res = await matchingKeys.mutateAsync(input);
+      if (selectionGenRef.current !== gen) return;
+      if (!expectedRevision || res.matchRevision !== expectedRevision) {
+        // Server catalog changed before client polled: avoid applying mismatched keys and refresh list instead.
+        setAllSelectedScope(null);
+        void refetchList();
+        return;
+      }
       setSelected((current) => {
         const next = new Set(current);
         for (const key of res.keys) next.add(key);
         return next;
       });
+      setAllSelectedScope({
+        scope: requestedScope,
+        revision: res.matchRevision,
+        keys: res.keys,
+        truncated: res.truncated,
+      });
     } catch {
       // Handled via list error state on next refresh if host is unavailable.
     }
-  }, [input, matchingKeys]);
+  }, [input, matchRevision, matchScopeKey, matchingKeys, refetchList]);
   const handleSelectAllMatching = useCallback(() => {
     void selectAllMatching();
   }, [selectAllMatching]);
@@ -329,13 +397,24 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const deleteSelected = useCallback(() => requestDelete([...selected]), [requestDelete, selected]);
   const deleteSingle = useCallback((key: string) => requestDelete([key]), [requestDelete]);
   const onDeleted = useCallback(
-    (result: OperationOutput) => {
-      const removed = new Set(result.results.filter((item) => item.ok).map((item) => item.id));
-      setSelected((current) => new Set([...current].filter((key) => !removed.has(key))));
-      if (activeKey && removed.has(activeKey)) setActiveKey(null);
-      setDeleteKeys(null);
+    (result: OperationOutput, nextKeys: string[] | null = null) => {
+      const removed = new Set(
+        result.results.filter((item) => item.ok || Boolean(item.trashId)).map((item) => item.id),
+      );
+      if (removed.size > 0) {
+        selectionGenRef.current += 1;
+        setSelected((current) => new Set([...current].filter((key) => !removed.has(key))));
+        setAllSelectedScope(null);
+        const activeEmbeddedDeleted =
+          activeKey !== null &&
+          [...removed].some((parentKey) =>
+            (childrenByParent[parentKey] ?? []).some((child) => child.key === activeKey && child.embedded),
+          );
+        if (activeKey && (removed.has(activeKey) || activeEmbeddedDeleted)) setActiveKey(null);
+      }
+      setDeleteKeys(nextKeys);
     },
-    [activeKey],
+    [activeKey, childrenByParent],
   );
 
   const stats = data?.stats;
@@ -595,13 +674,14 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
       sessionKey={activeKey}
       active={tab === "sessions"}
       onDelete={deleteSingle}
+      onDeleteMany={requestDelete}
       onOpenSession={open}
       onOpenUsage={openUsageForSession}
       openAgent={openAgent}
     />
   );
   const providerTotal = filters.provider === "all" ? (stats?.sessions ?? 0) : (stats?.byProvider[filters.provider] ?? 0);
-  const sessionListKey = `${host.id}:${filters.provider}:${projectKey ?? ""}:${filters.state}:${filters.health}:${filters.origin}:${filters.sort}:${filters.direction}:${page}:${search}`;
+  const sessionListKey = `${host.id}:${filters.provider}:${projectKey ?? ""}:${filters.state}:${filters.health}:${filters.origin}:${filters.includeShells ? 1 : 0}:${filters.sort}:${filters.direction}:${page}:${search}`;
 
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
@@ -625,16 +705,23 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           <ActivityIndicator color={c.foregroundMuted} />
         </View>
       ) : (
-        <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+        <View style={{ flex: 1, flexDirection: "row", minHeight: 0, minWidth: 0 }}>
           {mode !== "compact" ? (
             <ProjectNav theme={theme} width={wide ? (extraWide ? 248 : 216) : 204} projects={projects} total={providerTotal} active={projectKey} onSelect={changeProject} />
           ) : null}
-          <View style={{ flex: 1, minHeight: 0 }}>
+          <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
             <SessionList
               theme={theme}
               compact={mode === "compact"}
               listKey={sessionListKey}
               items={items}
+              childrenByParent={childrenByParent}
+              matchedChildKeys={matchedChildKeys}
+              actionableTotal={data?.actionableTotal ?? 0}
+              includeMatchedChildren={hasMatchFilter}
+              allMatchingSelected={allMatchingSelected}
+              selectionCap={selectionCap}
+              stale={listStale}
               total={data?.total ?? 0}
               page={data?.page ?? page}
               pageSize={data?.pageSize ?? filters.pageSize}
@@ -653,7 +740,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
             />
           </View>
           {wide ? (
-            <View style={{ width: extraWide ? 480 : 416, borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
+            <View style={{ width: extraWide ? 480 : 416, flexShrink: 0, minWidth: 0, overflow: "hidden", borderLeftWidth: 1, borderLeftColor: c.border, backgroundColor: c.surface0 }}>
               <ScrollView style={{ flex: 1 }}>{detail}</ScrollView>
             </View>
           ) : null}
@@ -690,7 +777,7 @@ function HostChip({ theme, label, status, statusLabel }: { theme: PluginTheme; l
       }}
     >
       <Icon name="Server" size={12} color={c.foregroundMuted} />
-      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", flexShrink: 1 }}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", flexShrink: 1, minWidth: 0 }}>
         {label}
       </Text>
       {status ? <View style={{ width: 6, height: 6, borderRadius: 2, backgroundColor: dot }} /> : null}
@@ -783,26 +870,28 @@ const ProjectNav = memo(function ProjectNav({
           borderLeftColor: selected ? c.accent : "transparent",
           gap: 3,
           backgroundColor: selected ? c.surface2 : pressed ? c.surface1 : "transparent",
+          minWidth: 0,
+          overflow: "hidden",
         })}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 }}>
           <Icon name={key ? (selected ? "FolderOpen" : "Folder") : "Layers"} size={13} color={selected ? c.accent : c.foregroundMuted} />
-          <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12.5, fontWeight: selected ? "700" : "500" }}>
+          <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foreground, fontSize: 12.5, fontWeight: selected ? "700" : "500" }}>
             {title}
           </Text>
-          <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{count}</Text>
+          <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>{count}</Text>
         </View>
         {subtitle || (providers && providers.length > 0) ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 20 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 20, minWidth: 0 }}>
             {subtitle ? (
-              <Text numberOfLines={1} style={{ flex: 1, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+              <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
                 {subtitle}
               </Text>
             ) : (
               <View style={{ flex: 1 }} />
             )}
             {providers && providers.length > 0 ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
                 {providers.map((provider) => (
                   <ProviderLogo key={provider} provider={provider} size={11} />
                 ))}
@@ -814,7 +903,7 @@ const ProjectNav = memo(function ProjectNav({
     );
   };
   return (
-    <View style={{ width, borderRightWidth: 1, borderRightColor: c.border, backgroundColor: c.surface0 }}>
+    <View style={{ width, flexShrink: 0, overflow: "hidden", borderRightWidth: 1, borderRightColor: c.border, backgroundColor: c.surface0 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: c.border }}>
         <Text style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.7, textTransform: "uppercase" }}>{t("projects.title")}</Text>
         <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{projects.length}</Text>

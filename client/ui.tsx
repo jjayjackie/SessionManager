@@ -82,10 +82,12 @@ export function ProviderTag({ theme, provider, label, size = 13 }: { theme: Plug
         paddingHorizontal: 8,
         paddingVertical: 3,
         backgroundColor: c.surface1,
+        maxWidth: 180,
+        overflow: "hidden",
       }}
     >
       <Icon icon={brand.icon} size={size} color={brand.color} />
-      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 11, fontWeight: "700", letterSpacing: 0.2 }}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 11, fontWeight: "700", letterSpacing: 0.2, flexShrink: 1, minWidth: 0 }}>
         {label}
       </Text>
     </View>
@@ -144,13 +146,15 @@ export function Button({ theme, label, icon, onPress, variant = "secondary", dis
           borderColor: variant === "primary" ? c.accent : variant === "danger" ? c.statusDanger : c.border,
           backgroundColor: variant === "primary" ? c.accent : variant === "ghost" ? "transparent" : c.surface1,
           opacity: inactive ? 0.45 : pressed ? 0.75 : 1,
+          maxWidth: "100%",
+          overflow: "hidden",
         },
         style,
       ]}
     >
       {busy ? <ActivityIndicator size="small" color={foreground} /> : icon ? <Icon name={icon} size={compact ? 13 : 15} color={foreground} /> : null}
       {iconOnly ? null : (
-        <Text numberOfLines={1} style={{ color: foreground, fontSize: compact ? 12 : 13, fontWeight: "600" }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: foreground, fontSize: compact ? 12 : 13, fontWeight: "600", flexShrink: 1, minWidth: 0 }}>
           {label}
         </Text>
       )}
@@ -200,17 +204,32 @@ export function Badge({ theme, label, tone = "neutral", icon }: { theme: PluginT
         paddingHorizontal: 5,
         paddingVertical: 1,
         backgroundColor: theme.colors.surface1,
+        flexShrink: 0,
+        maxWidth: 180,
+        overflow: "hidden",
       }}
     >
       {icon ? <Icon name={icon} size={10} color={color} /> : null}
-      <Text numberOfLines={1} style={{ color, fontSize: 10, fontWeight: "700", letterSpacing: 0.3 }}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color, fontSize: 10, fontWeight: "700", letterSpacing: 0.3, flexShrink: 1, minWidth: 0 }}>
         {label}
       </Text>
     </View>
   );
 }
 
-export function Banner({ theme, tone, text, action }: { theme: PluginTheme; tone: Tone; text: string; action?: ReactNode }) {
+export function Banner({
+  theme,
+  tone,
+  text,
+  action,
+  numberOfLines,
+}: {
+  theme: PluginTheme;
+  tone: Tone;
+  text: string;
+  action?: ReactNode;
+  numberOfLines?: number;
+}) {
   const color = toneColor(theme, tone);
   return (
     <View
@@ -227,11 +246,19 @@ export function Banner({ theme, tone, text, action }: { theme: PluginTheme; tone
         borderLeftWidth: 3,
         borderLeftColor: color,
         backgroundColor: theme.colors.surface1,
+        minWidth: 0,
+        overflow: "hidden",
       }}
     >
       <Icon name={tone === "danger" ? "CircleAlert" : tone === "warning" ? "TriangleAlert" : "Info"} size={15} color={color} />
-      <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>{text}</Text>
-      {action}
+      <Text
+        numberOfLines={numberOfLines}
+        ellipsizeMode={numberOfLines ? "tail" : undefined}
+        style={{ color: theme.colors.foreground, fontSize: 12, flex: 1, minWidth: 0 }}
+      >
+        {text}
+      </Text>
+      {action ? <View style={{ flexShrink: 0 }}>{action}</View> : null}
     </View>
   );
 }
@@ -324,8 +351,10 @@ export function Select<V extends string>({
         : anchor.y + anchor.height + 4;
   const menuBottom = anchor && !tightViewport && flipAbove ? Math.max(8, winHeight - anchor.y + 4) : undefined;
 
+  const triggerMaxWidth = Math.min(260, Math.max(140, winWidth - 24));
+
   return (
-    <View ref={triggerRef} collapsable={false}>
+    <View ref={triggerRef} collapsable={false} style={{ maxWidth: "100%" }}>
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`${label}: ${shownText}`}
@@ -342,11 +371,14 @@ export function Select<V extends string>({
           borderColor: open || highlighted ? accent : c.border,
           backgroundColor: open || highlighted ? c.surface2 : c.surface1,
           opacity: pressed ? 0.75 : 1,
-          maxWidth: 260,
+          maxWidth: triggerMaxWidth,
+          overflow: "hidden",
         })}
       >
-        <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{label}</Text>
-        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600", flexShrink: 0 }}>
+          {label}
+        </Text>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1, minWidth: 0 }}>
           {shownText}
         </Text>
         <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? accent : c.foregroundMuted} />
@@ -396,7 +428,7 @@ export function Select<V extends string>({
                   placeholderTextColor={c.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
-                  style={{ flex: 1, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
+                  style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
                 />
                 {filter ? (
                   <Pressable accessibilityRole="button" onPress={() => setFilter("")} hitSlop={6}>
@@ -429,14 +461,16 @@ export function Select<V extends string>({
                       paddingVertical: 7,
                       borderRadius: 4,
                       backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
+                      minWidth: 0,
+                      overflow: "hidden",
                     })}
                   >
-                    <View style={{ flex: 1, gap: 1 }}>
-                      <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12.5, fontWeight: active ? "700" : "400" }}>
+                    <View style={{ flex: 1, minWidth: 0, overflow: "hidden", gap: 1 }}>
+                      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12.5, fontWeight: active ? "700" : "400" }}>
                         {option.label}
                       </Text>
                       {option.hint ? (
-                        <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
                           {option.hint}
                         </Text>
                       ) : null}
@@ -455,12 +489,16 @@ export function Select<V extends string>({
 
 export function SectionHeader({ theme, title, right }: { theme: PluginTheme; title: string; right?: string }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.7, textTransform: "uppercase" }}>
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.7, textTransform: "uppercase", flexShrink: 1, minWidth: 0 }}
+      >
         {title}
       </Text>
       {right ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{right}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>{right}</Text>
       ) : null}
     </View>
   );
@@ -480,10 +518,13 @@ export function MetricCard({ theme, label, value, tone }: { theme: PluginTheme; 
         borderColor: c.border,
         backgroundColor: c.surface1,
         gap: 3,
+        overflow: "hidden",
       }}
     >
-      <Text style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>{label}</Text>
-      <Text numberOfLines={1} style={{ color: tone ? toneColor(theme, tone) : c.foreground, fontSize: 13, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>
+        {label}
+      </Text>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: tone ? toneColor(theme, tone) : c.foreground, fontSize: 13, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
         {value}
       </Text>
     </View>
@@ -492,10 +533,12 @@ export function MetricCard({ theme, label, value, tone }: { theme: PluginTheme; 
 
 export function Field({ theme, label, children, value, mono }: { theme: PluginTheme; label: string; value?: string; mono?: boolean; children?: ReactNode }) {
   return (
-    <View style={{ gap: 2 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.5, textTransform: "uppercase" }}>{label}</Text>
+    <View style={{ gap: 2, minWidth: 0 }}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.5, textTransform: "uppercase" }}>
+        {label}
+      </Text>
       {value !== undefined ? (
-        <Text selectable style={[{ color: theme.colors.foreground, fontSize: 12.5 }, mono ? ({ fontFamily: "monospace", fontSize: 11.5 } as TextStyle) : null]}>
+        <Text selectable style={[{ color: theme.colors.foreground, fontSize: 12.5, flexShrink: 1 }, mono ? ({ fontFamily: "monospace", fontSize: 11.5 } as TextStyle) : null]}>
           {value || "—"}
         </Text>
       ) : null}
@@ -647,7 +690,7 @@ export const SearchBox = memo(function SearchBox({
     <View
       style={{
         flex: compact ? undefined : 1,
-        minWidth: compact ? undefined : 220,
+        minWidth: compact ? 0 : 180,
         flexDirection: "row",
         alignItems: "center",
         gap: 8,
@@ -657,6 +700,7 @@ export const SearchBox = memo(function SearchBox({
         borderWidth: 1,
         borderColor: draft ? accent : c.border,
         backgroundColor: c.surface1,
+        overflow: "hidden",
       }}
     >
       <Icon name="Search" size={14} color={c.foregroundMuted} />
@@ -669,7 +713,7 @@ export const SearchBox = memo(function SearchBox({
         autoCapitalize="none"
         autoCorrect={false}
         returnKeyType="search"
-        style={{ flex: 1, color: c.foreground, fontSize: 13, paddingVertical: 6 }}
+        style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, paddingVertical: 6 }}
       />
       {draft ? (
         <Pressable accessibilityRole="button" accessibilityLabel={clearLabel} hitSlop={8} onPress={() => setDraft("")}>
@@ -698,7 +742,7 @@ export const ProviderBar = memo(function ProviderBar({
   const c = theme.colors;
   const allActive = value === "all";
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ alignItems: "center" }}>
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }} contentContainerStyle={{ alignItems: "center" }}>
       <View
         accessibilityRole="tablist"
         style={{

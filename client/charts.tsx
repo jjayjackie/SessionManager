@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import { PROVIDERS, type ProviderId } from "../shared/schema";
 import type { SpeedPoint } from "../shared/usage-schema";
 import { formatPercentValue, formatTimeSeconds } from "./format";
@@ -163,22 +163,54 @@ export const SpeedSparkline = memo(function SpeedSparkline({
 }) {
   const c = theme.colors;
   const sparkAccent = accentColor ?? c.accent;
-  const visible = useMemo(() => points.slice(-36), [points]);
-  const defaultIdx = useMemo(() => {
-    if (visible.length === 0) return -1;
-    let peakIdx = 0;
+  const visible = useMemo(() => {
+    const slice = points.slice(-36);
+    const seenIds = new Map<string, number>();
+    const seenTimestamps = new Map<string, number>();
+    return slice.map((pt) => {
+      const explicitId = pt.id?.trim();
+      if (explicitId) {
+        const occ = seenIds.get(explicitId) ?? 0;
+        seenIds.set(explicitId, occ + 1);
+        return { pt, stableKey: occ === 0 ? `id:${explicitId}` : `id:${explicitId}#${occ}` };
+      }
+      const ts = pt.timestamp ?? "";
+      const occ = seenTimestamps.get(ts) ?? 0;
+      seenTimestamps.set(ts, occ + 1);
+      return { pt, stableKey: `ts:${ts}#${occ}` };
+    });
+  }, [points]);
+
+  const defaultKey = useMemo(() => {
+    if (visible.length === 0) return null;
+    let peak = visible[0];
     for (let i = 1; i < visible.length; i += 1) {
-      if (visible[i].tokensPerSec >= visible[peakIdx].tokensPerSec) peakIdx = i;
+      if (visible[i].pt.tokensPerSec >= peak.pt.tokensPerSec) peak = visible[i];
     }
-    return peakIdx;
+    return peak.stableKey;
   }, [visible]);
 
-  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const activeIdx = selectedIdx !== null && selectedIdx >= 0 && selectedIdx < visible.length ? selectedIdx : defaultIdx;
-  const activePoint = activeIdx >= 0 ? visible[activeIdx] : null;
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [inspectedKey, setInspectedKey] = useState<string | null>(null);
+
+  const activeEntry = useMemo(() => {
+    if (visible.length === 0) return null;
+    if (inspectedKey) {
+      const inspected = visible.find((entry) => entry.stableKey === inspectedKey);
+      if (inspected) return inspected;
+    }
+    if (selectedKey) {
+      const pinned = visible.find((entry) => entry.stableKey === selectedKey);
+      if (pinned) return pinned;
+    }
+    return visible.find((entry) => entry.stableKey === defaultKey) ?? visible[0];
+  }, [defaultKey, inspectedKey, selectedKey, visible]);
+
+  const activeKey = activeEntry?.stableKey ?? null;
+  const activePoint = activeEntry?.pt ?? null;
   const maxVal = useMemo(() => {
     let best = 0;
-    for (const pt of visible) if (pt.tokensPerSec > best) best = pt.tokensPerSec;
+    for (const { pt } of visible) if (pt.tokensPerSec > best) best = pt.tokensPerSec;
     return best || 1;
   }, [visible]);
 
@@ -201,6 +233,7 @@ export const SpeedSparkline = memo(function SpeedSparkline({
   }
 
   const plotHeight = 52;
+  const maxBarHeight = plotHeight - 8;
 
   return (
     <View
@@ -232,7 +265,7 @@ export const SpeedSparkline = memo(function SpeedSparkline({
 
       <View
         style={{
-          height: plotHeight + 10,
+          height: plotHeight + 7,
           flexDirection: "row",
           alignItems: "flex-end",
           gap: visible.length > 24 ? 2 : 3,
@@ -242,25 +275,31 @@ export const SpeedSparkline = memo(function SpeedSparkline({
           borderBottomColor: c.border,
         }}
       >
-        {visible.map((pt, idx) => {
-          const isSelected = idx === activeIdx;
-          const barH = Math.max(4, Math.min(plotHeight - 8, Math.round((pt.tokensPerSec / maxVal) * (plotHeight - 8))));
+        {visible.map(({ pt, stableKey }) => {
+          const isSelected = stableKey === activeKey;
+          const barH = Math.max(4, Math.min(maxBarHeight, Math.round((pt.tokensPerSec / maxVal) * maxBarHeight)));
           return (
             <Pressable
-              key={`${pt.index}-${pt.timestamp ?? idx}`}
+              key={stableKey}
               accessibilityRole="button"
               accessibilityLabel={`#${pt.index} ${pt.tokensPerSec.toFixed(1)} tok/s`}
-              onPress={() => setSelectedIdx(idx)}
+              onPress={() => setSelectedKey(stableKey)}
+              onHoverIn={() => setInspectedKey(stableKey)}
+              onHoverOut={() => setInspectedKey((cur) => (cur === stableKey ? null : cur))}
+              onFocus={() => setInspectedKey(stableKey)}
+              onBlur={() => setInspectedKey((cur) => (cur === stableKey ? null : cur))}
               style={{
                 flex: 1,
                 minWidth: 4,
-                height: plotHeight + 4,
+                height: plotHeight,
+                justifyContent: "flex-end",
+                alignItems: "center",
               }}
             >
               <View
                 style={{
                   width: "100%",
-                  height: plotHeight + 4,
+                  height: plotHeight,
                   justifyContent: "flex-end",
                   alignItems: "center",
                   overflow: "hidden",
@@ -331,6 +370,8 @@ export const BarTrendChart = memo(function BarTrendChart({
   const c = theme.colors;
   const barAccent = accentColor ?? c.accent;
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [inspectedKey, setInspectedKey] = useState<string | null>(null);
+  const [plotViewportW, setPlotViewportW] = useState(0);
 
   const { maxVal, hasAnyData } = useMemo(() => {
     let best = 0;
@@ -342,21 +383,28 @@ export const BarTrendChart = memo(function BarTrendChart({
     return { maxVal: best, hasAnyData: occupied };
   }, [items]);
 
-  const activeItem = useMemo(() => {
-    if (items.length === 0) return null;
-    if (selectedKey) {
-      const found = items.find((item) => item.key === selectedKey);
-      if (found) return found;
+  const maxLabelChars = useMemo(() => {
+    let best = 4;
+    for (const item of items) {
+      if (item.axisLabel.length > best) best = item.axisLabel.length;
     }
+    return best;
+  }, [items]);
+
+  const { activeItem, hasExplicitSelection } = useMemo(() => {
+    if (items.length === 0) return { activeItem: null, hasExplicitSelection: false };
+    const inspected = inspectedKey ? (items.find((item) => item.key === inspectedKey) ?? null) : null;
+    const pinned = selectedKey ? (items.find((item) => item.key === selectedKey) ?? null) : null;
+    if (inspected) return { activeItem: inspected, hasExplicitSelection: true };
+    if (pinned) return { activeItem: pinned, hasExplicitSelection: true };
     let peak: TrendBarItem | null = null;
     let firstOccupied: TrendBarItem | null = null;
     for (const item of items) {
       if (!firstOccupied && (item.hasData ?? item.value > 0)) firstOccupied = item;
       if (!peak || item.value > peak.value) peak = item;
     }
-    if (peak && peak.value > 0) return peak;
-    return firstOccupied;
-  }, [items, selectedKey]);
+    return { activeItem: peak && peak.value > 0 ? peak : firstOccupied, hasExplicitSelection: false };
+  }, [inspectedKey, items, selectedKey]);
 
   if (items.length === 0 || !hasAnyData) {
     return (
@@ -378,11 +426,20 @@ export const BarTrendChart = memo(function BarTrendChart({
   }
 
   const plotHeight = compact ? 136 : 164;
+  const innerPlotHeight = plotHeight - 2;
   const scaleMax = maxVal > 0 ? maxVal : 1;
   const yTicks = maxVal > 0 ? [maxVal, maxVal / 2, 0] : [0];
-  const labelStride = items.length <= 10 ? 1 : items.length <= 20 ? 2 : items.length <= 36 ? 3 : Math.ceil(items.length / 10);
   const needsHorizontalScroll = items.length > (compact ? 14 : 32);
-  const slotWidth = compact ? 22 : 28;
+  const slotGap = items.length > 24 ? 3 : 5;
+  const estimatedLabelWidth = Math.ceil(maxLabelChars * 6.4) + 10;
+  const slotWidth = Math.max(compact ? 32 : 38, Math.min(72, Math.ceil(estimatedLabelWidth * 0.6)));
+  const measuredPlotW = plotViewportW > 0 ? plotViewportW : compact ? 240 : 580;
+  const effectiveSlotStep = needsHorizontalScroll
+    ? slotWidth + slotGap
+    : Math.max(14, (measuredPlotW - 8) / Math.max(1, items.length));
+  const labelStride = Math.max(1, Math.ceil(estimatedLabelWidth / effectiveSlotStep));
+  const lastIdx = items.length - 1;
+  const labelHalfSpread = Math.ceil(estimatedLabelWidth / 2);
 
   const barsRow = (
     <View
@@ -390,42 +447,51 @@ export const BarTrendChart = memo(function BarTrendChart({
         flexDirection: "row",
         alignItems: "flex-end",
         height: plotHeight,
-        gap: items.length > 24 ? 3 : 5,
+        flexShrink: 0,
+        paddingTop: 1,
+        paddingBottom: 1,
+        gap: slotGap,
         paddingHorizontal: 4,
         overflow: "hidden",
-        minWidth: needsHorizontalScroll ? items.length * slotWidth : undefined,
-        flex: needsHorizontalScroll ? undefined : 1,
+        width: needsHorizontalScroll ? undefined : "100%",
       }}
     >
       {items.map((item) => {
         const active = activeItem?.key === item.key;
-        const maxBarH = plotHeight - 6;
+        const maxBarH = innerPlotHeight;
         const totalH = item.value > 0 ? Math.max(3, Math.min(maxBarH, Math.round((item.value / scaleMax) * maxBarH))) : 0;
         const showStacked = stacked && item.providerValues && item.value > 0;
         const occupied = item.hasData ?? item.value > 0;
         const stackedParts = showStacked
           ? PROVIDERS.map((prov) => ({ prov, part: item.providerValues?.[prov] ?? 0 })).filter((entry) => entry.part > 0)
           : [];
-        const stackedSum = stackedParts.reduce((sum, entry) => sum + entry.part, 0) || item.value;
+        const minStackedH = stackedParts.length * 2;
+        const stackedBarH = showStacked && stackedParts.length > 0 ? Math.min(maxBarH, Math.max(totalH, minStackedH)) : totalH;
+        const segMinH = stackedBarH >= minStackedH ? 2 : 1;
         return (
           <Pressable
             key={item.key}
             accessibilityRole="button"
             accessibilityLabel={`${item.fullLabel}: ${item.valueText}`}
             onPress={() => setSelectedKey(item.key)}
+            onHoverIn={() => setInspectedKey(item.key)}
+            onHoverOut={() => setInspectedKey((cur) => (cur === item.key ? null : cur))}
+            onFocus={() => setInspectedKey(item.key)}
+            onBlur={() => setInspectedKey((cur) => (cur === item.key ? null : cur))}
             style={{
               flex: needsHorizontalScroll ? undefined : 1,
-              width: needsHorizontalScroll ? slotWidth - 4 : undefined,
-              height: plotHeight,
+              width: needsHorizontalScroll ? slotWidth : undefined,
+              height: innerPlotHeight,
+              justifyContent: "flex-end",
+              alignItems: "center",
             }}
           >
             <View
               style={{
                 width: "100%",
-                height: plotHeight,
+                height: innerPlotHeight,
                 justifyContent: "flex-end",
                 alignItems: "center",
-                overflow: "hidden",
               }}
             >
               {totalH > 0 ? (
@@ -435,18 +501,18 @@ export const BarTrendChart = memo(function BarTrendChart({
                       width: "82%",
                       maxWidth: 32,
                       minWidth: 6,
-                      borderTopLeftRadius: 3,
-                      borderTopRightRadius: 3,
-                      borderWidth: active ? 1 : 0,
-                      borderColor: c.foreground,
-                      opacity: selectedKey && !active ? 0.6 : 1,
-                      overflow: "hidden",
+                      height: stackedBarH,
+                      position: "relative",
                     }}
                   >
                     <View
                       style={{
                         width: "100%",
-                        height: Math.min(maxBarH - (active ? 2 : 0), Math.max(totalH, stackedParts.length)),
+                        height: "100%",
+                        borderTopLeftRadius: 3,
+                        borderTopRightRadius: 3,
+                        opacity: hasExplicitSelection && !active ? 0.6 : 1,
+                        overflow: "hidden",
                         justifyContent: "flex-end",
                       }}
                     >
@@ -455,13 +521,30 @@ export const BarTrendChart = memo(function BarTrendChart({
                           key={prov}
                           style={{
                             width: "100%",
-                            flexGrow: part / stackedSum,
-                            minHeight: 1,
+                            flexGrow: part,
+                            flexBasis: 0,
+                            minHeight: segMinH,
                             backgroundColor: providerBrandColor(prov),
                           }}
                         />
                       ))}
                     </View>
+                    {active ? (
+                      <View
+                        pointerEvents="none"
+                        style={{
+                          position: "absolute",
+                          top: -1,
+                          right: -1,
+                          bottom: -1,
+                          left: -1,
+                          borderWidth: 1,
+                          borderColor: c.foreground,
+                          borderTopLeftRadius: 4,
+                          borderTopRightRadius: 4,
+                        }}
+                      />
+                    ) : null}
                   </View>
                 ) : (
                   <View
@@ -470,14 +553,36 @@ export const BarTrendChart = memo(function BarTrendChart({
                       maxWidth: 32,
                       minWidth: 6,
                       height: totalH,
-                      borderTopLeftRadius: 3,
-                      borderTopRightRadius: 3,
-                      backgroundColor: barAccent,
-                      opacity: selectedKey && !active ? 0.5 : 1,
-                      borderWidth: active ? 1 : 0,
-                      borderColor: c.foreground,
+                      position: "relative",
                     }}
-                  />
+                  >
+                    <View
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        borderTopLeftRadius: 3,
+                        borderTopRightRadius: 3,
+                        backgroundColor: barAccent,
+                        opacity: hasExplicitSelection && !active ? 0.5 : 1,
+                      }}
+                    />
+                    {active ? (
+                      <View
+                        pointerEvents="none"
+                        style={{
+                          position: "absolute",
+                          top: -1,
+                          right: -1,
+                          bottom: -1,
+                          left: -1,
+                          borderWidth: 1,
+                          borderColor: c.foreground,
+                          borderTopLeftRadius: 4,
+                          borderTopRightRadius: 4,
+                        }}
+                      />
+                    ) : null}
+                  </View>
                 )
               ) : occupied ? (
                 <View
@@ -505,37 +610,66 @@ export const BarTrendChart = memo(function BarTrendChart({
     <View
       style={{
         flexDirection: "row",
-        gap: items.length > 24 ? 3 : 5,
+        flexShrink: 0,
+        gap: slotGap,
         paddingHorizontal: 4,
-        paddingTop: 5,
-        minWidth: needsHorizontalScroll ? items.length * slotWidth : undefined,
-        flex: needsHorizontalScroll ? undefined : 1,
+        paddingTop: 6,
+        width: needsHorizontalScroll ? undefined : "100%",
       }}
     >
       {items.map((item, idx) => {
-        const showLabel = idx % labelStride === 0 || idx === items.length - 1;
+        const showLabel =
+          idx === 0 ||
+          (idx === lastIdx && lastIdx >= labelStride) ||
+          (idx % labelStride === 0 && lastIdx - idx >= labelStride);
+        const pinEdge = labelStride > 1 && lastIdx > 0;
         const active = activeItem?.key === item.key;
+        const textStyle = {
+          color: active ? c.foreground : c.foregroundMuted,
+          fontSize: 10,
+          lineHeight: 14,
+          fontWeight: active ? ("700" as const) : ("400" as const),
+          fontFamily: "monospace",
+          fontVariant: ["tabular-nums" as const],
+        };
         return (
           <View
             key={item.key}
             style={{
               flex: needsHorizontalScroll ? undefined : 1,
-              width: needsHorizontalScroll ? slotWidth - 4 : undefined,
+              width: needsHorizontalScroll ? slotWidth : undefined,
+              height: 15,
+              position: "relative",
+              overflow: "visible",
               alignItems: "center",
             }}
           >
-            <Text
-              numberOfLines={1}
-              style={{
-                color: active ? c.foreground : c.foregroundMuted,
-                fontSize: 10,
-                fontWeight: active ? "700" : "400",
-                fontFamily: "monospace",
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {showLabel ? item.axisLabel : ""}
-            </Text>
+            {showLabel ? (
+              pinEdge && idx === 0 ? (
+                <Text numberOfLines={1} style={[textStyle, { position: "absolute", left: 0, top: 0 }]}>
+                  {item.axisLabel}
+                </Text>
+              ) : pinEdge && idx === lastIdx ? (
+                <Text numberOfLines={1} style={[textStyle, { position: "absolute", right: 0, top: 0 }]}>
+                  {item.axisLabel}
+                </Text>
+              ) : (
+                <View
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    left: -labelHalfSpread,
+                    right: -labelHalfSpread,
+                    top: 0,
+                    alignItems: "center",
+                  }}
+                >
+                  <Text numberOfLines={1} style={textStyle}>
+                    {item.axisLabel}
+                  </Text>
+                </View>
+              )
+            ) : null}
           </View>
         );
       })}
@@ -577,22 +711,28 @@ export const BarTrendChart = memo(function BarTrendChart({
       </View>
 
       {/* Plot Area with Y-Axis + Gridlines */}
-      <View style={{ flexDirection: "row", alignItems: "stretch", gap: 8 }}>
-        <View style={{ width: 50, height: plotHeight, justifyContent: maxVal > 0 ? "space-between" : "flex-end", alignItems: "flex-end", paddingBottom: 2 }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        <View style={{ width: 50, height: plotHeight, justifyContent: maxVal > 0 ? "space-between" : "flex-end", alignItems: "flex-end" }}>
           {yTicks.map((tick, idx) => (
             <Text
               key={idx}
               numberOfLines={1}
-              style={{ color: c.foregroundMuted, fontSize: 10, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+              style={{ color: c.foregroundMuted, fontSize: 10, lineHeight: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
             >
               {formatAxis(tick)}
             </Text>
           ))}
         </View>
 
-        <View style={{ flex: 1, minWidth: 0 }}>
+        <View
+          style={{ flex: 1, minWidth: 0 }}
+          onLayout={(event) => {
+            const width = Math.floor(event.nativeEvent.layout.width);
+            if (width > 0 && width !== plotViewportW) setPlotViewportW(width);
+          }}
+        >
           <View style={{ position: "relative" }}>
-            {/* Horizontal hairline gridlines */}
+            {/* Horizontal hairline gridlines aligned 1:1 with plotHeight (100% / 50% / 0% baseline) */}
             <View
               pointerEvents="none"
               style={{
@@ -617,7 +757,7 @@ export const BarTrendChart = memo(function BarTrendChart({
                 </View>
               </ScrollView>
             ) : (
-              <View>
+              <View style={{ width: "100%" }}>
                 {barsRow}
                 {axisRow}
               </View>
@@ -674,19 +814,30 @@ export const DistributionBars = memo(function DistributionBars({
               borderWidth: 1,
               borderColor: item.active ? barColor : c.border,
               backgroundColor: item.active ? c.surface2 : c.surface1,
+              minWidth: 0,
+              overflow: "hidden",
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
               {item.provider ? <ProviderLogo provider={item.provider} size={12} /> : null}
-              <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12, fontWeight: item.active ? "700" : "600" }}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, fontWeight: item.active ? "700" : "600" }}
+              >
                 {item.label}
               </Text>
-              <Text style={{ color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              <Text
+                numberOfLines={1}
+                style={{ flexShrink: 0, color: c.foreground, fontSize: 11.5, fontWeight: "600", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+              >
                 {item.valueText}
               </Text>
               <Text
+                numberOfLines={1}
                 style={{
                   width: 42,
+                  flexShrink: 0,
                   textAlign: "right",
                   color: c.foregroundMuted,
                   fontSize: 11,
@@ -699,12 +850,20 @@ export const DistributionBars = memo(function DistributionBars({
             </View>
             <ProgressMeter theme={theme} percent={item.sharePercent} color={barColor} height={5} />
             {item.secondaryText || item.sublabel ? (
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text numberOfLines={1} style={{ flex: 1, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={{ flex: 1, minWidth: 0, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}
+                >
                   {item.sublabel ?? ""}
                 </Text>
                 {item.secondaryText ? (
-                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={{ flexShrink: 1, minWidth: 0, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+                  >
                     {item.secondaryText}
                   </Text>
                 ) : null}
@@ -725,6 +884,690 @@ export const DistributionBars = memo(function DistributionBars({
           </Pressable>
         );
       })}
+    </View>
+  );
+});
+
+export interface HeatmapDayItem {
+  /** Local calendar date key in `YYYY-MM-DD` format (matches daily `UsageBucket.label`). */
+  date: string;
+  /** Display label for the selected-day readout (defaults to `date`). */
+  fullLabel?: string;
+  /** Numeric intensity value for the currently active KPI metric. */
+  value: number;
+  /** Formatted primary metric value (e.g. "12.4M", "$4.20", "93.6%"). */
+  valueText: string;
+  /** Formatted secondary breakdown (requests · tokens · cost · cache hit). */
+  detailText: string;
+  /** True when the active KPI metric has a concrete measurement for this day (used for intensity scaling). */
+  hasData?: boolean;
+  /** True when the day has any recorded requests, even if the active KPI metric is unavailable/unpriced. */
+  hasActivity?: boolean;
+}
+
+export interface UsageHeatmapProps {
+  theme: PluginTheme;
+  items: readonly HeatmapDayItem[];
+  locale: string;
+  emptyLabel: string;
+  lessLabel: string;
+  moreLabel: string;
+  noActivityLabel: string;
+  /** Optional static fallback active-days label; prefer `formatActiveDays` so multi-year views stay exact. */
+  activeDaysLabel?: string;
+  /** Formats the active-day count for the currently displayed heatmap window/year. */
+  formatActiveDays?: (count: number) => string;
+  compact: boolean;
+  accentColor?: string;
+  /** Optional inclusive local end date (`YYYY-MM-DD`) anchoring the right edge (defaults to local today). */
+  endDate?: string;
+}
+
+const HEATMAP_DAY_MS = 86_400_000;
+const HEATMAP_TIERS = [0, 1, 2, 3, 4] as const;
+const HEATMAP_TIER_OPACITY: Record<0 | 1 | 2 | 3 | 4, number> = {
+  0: 0,
+  1: 0.24,
+  2: 0.46,
+  3: 0.72,
+  4: 1,
+};
+
+function parseIsoDateKey(key: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utc = Date.UTC(year, month - 1, day);
+  const check = new Date(utc);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
+  return utc;
+}
+
+function formatUtcDateKey(utcMs: number): string {
+  const d = new Date(utcMs);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function localTodayUtcMs(): number {
+  const now = new Date();
+  return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function formatUtcMonthShort(year: number, monthIndex: number, locale: string): string {
+  try {
+    return new Intl.DateTimeFormat(locale, { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(year, monthIndex, 15)));
+  } catch {
+    return locale.toLowerCase().startsWith("zh") ? `${monthIndex + 1}月` : String(monthIndex + 1);
+  }
+}
+
+interface HeatmapCell {
+  dateKey: string;
+  item: HeatmapDayItem | null;
+  level: 0 | 1 | 2 | 3 | 4;
+  hasActivity: boolean;
+  hasMetric: boolean;
+  isOutsideWindow: boolean;
+}
+
+interface HeatmapWeek {
+  key: string;
+  days: HeatmapCell[];
+}
+
+/** GitHub-contribution-style daily activity heatmap using pure Paseo theme tokens and accent opacity tiers. */
+export const UsageHeatmap = memo(function UsageHeatmap({
+  theme,
+  items,
+  locale,
+  emptyLabel,
+  lessLabel,
+  moreLabel,
+  noActivityLabel,
+  activeDaysLabel,
+  formatActiveDays,
+  compact,
+  accentColor,
+  endDate,
+}: UsageHeatmapProps) {
+  const c = theme.colors;
+  const heatAccent = accentColor ?? c.accent;
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [selectedYear, setSelectedYear] = useState<number | null>(null);
+  const [scrollViewportW, setScrollViewportW] = useState(0);
+  const [measuredContent, setMeasuredContent] = useState<{ gridKey: string; width: number } | null>(null);
+  const scrollRef = useRef<NativeScrollView | null>(null);
+  const scrollXRef = useRef<number>(0);
+  const hasObservedScrollRef = useRef<boolean>(false);
+  const awaitingContentForGridKeyRef = useRef<string>("");
+  const prevLayoutRef = useRef<{ viewportW: number; colStep: number; contentW: number }>({
+    viewportW: 0,
+    colStep: 0,
+    contentW: 0,
+  });
+  const scrolledSigRef = useRef<string>("");
+  const prevDefaultDateRef = useRef<string>("");
+
+  const parsed = useMemo(() => {
+    const byDate = new Map<string, HeatmapDayItem>();
+    const activeYearsSet = new Set<number>();
+    let hasAnyActivity = false;
+    let earliestActiveUtc: number | null = null;
+    let latestItemUtc: number | null = null;
+
+    for (const item of items) {
+      const utc = parseIsoDateKey(item.date);
+      if (utc === null) continue;
+      const dateKey = formatUtcDateKey(utc);
+      byDate.set(dateKey, item);
+      if (latestItemUtc === null || utc > latestItemUtc) latestItemUtc = utc;
+      const isActive = item.hasActivity ?? item.hasData ?? item.value > 0;
+      if (isActive) {
+        hasAnyActivity = true;
+        activeYearsSet.add(new Date(utc).getUTCFullYear());
+        if (earliestActiveUtc === null || utc < earliestActiveUtc) earliestActiveUtc = utc;
+      }
+    }
+
+    const parsedEnd = endDate ? parseIsoDateKey(endDate) : null;
+    let endUtc = parsedEnd ?? localTodayUtcMs();
+    if (latestItemUtc !== null && latestItemUtc > endUtc) endUtc = latestItemUtc;
+
+    const endDow = new Date(endUtc).getUTCDay();
+    const endWeekSunday = endUtc - endDow * HEATMAP_DAY_MS;
+    const trailing52Start = endWeekSunday - 51 * 7 * HEATMAP_DAY_MS;
+    const needsYearTabs = earliestActiveUtc !== null && earliestActiveUtc < trailing52Start;
+    const availableYears = [...activeYearsSet].sort((a, b) => b - a);
+
+    return {
+      byDate,
+      hasAnyActivity,
+      endUtc,
+      endWeekSunday,
+      trailing52Start,
+      needsYearTabs,
+      availableYears,
+    };
+  }, [endDate, items]);
+
+  const activeYear = parsed.needsYearTabs
+    ? selectedYear !== null && parsed.availableYears.includes(selectedYear)
+      ? selectedYear
+      : (parsed.availableYears[0] ?? new Date(parsed.endUtc).getUTCFullYear())
+    : null;
+
+  const grid = useMemo(() => {
+    const endYear = new Date(parsed.endUtc).getUTCFullYear();
+    const windowStartUtc = activeYear !== null ? Date.UTC(activeYear, 0, 1) : parsed.trailing52Start;
+    const windowEndUtc =
+      activeYear !== null
+        ? activeYear === endYear
+          ? Math.min(Date.UTC(activeYear, 11, 31), parsed.endUtc)
+          : Date.UTC(activeYear, 11, 31)
+        : parsed.endUtc;
+    const gridStartUtc = windowStartUtc - new Date(windowStartUtc).getUTCDay() * HEATMAP_DAY_MS;
+    const gridEndWeekSunday = windowEndUtc - new Date(windowEndUtc).getUTCDay() * HEATMAP_DAY_MS;
+
+    // Compute scale from metric-bearing days only, while deriving activity counts and default selection from request presence.
+    let windowMaxVal = 0;
+    let activeDayCount = 0;
+    let latestMetricKey: string | null = null;
+    let latestMetricUtc = -Infinity;
+    let latestActiveKey: string | null = null;
+    let latestActiveUtc = -Infinity;
+
+    for (let dayUtc = windowStartUtc; dayUtc <= windowEndUtc; dayUtc += HEATMAP_DAY_MS) {
+      const dateKey = formatUtcDateKey(dayUtc);
+      const item = parsed.byDate.get(dateKey);
+      if (!item) continue;
+      const isActive = item.hasActivity ?? item.hasData ?? item.value > 0;
+      const hasMetric = item.hasData ?? item.value > 0;
+      if (isActive) {
+        activeDayCount += 1;
+        if (dayUtc >= latestActiveUtc) {
+          latestActiveUtc = dayUtc;
+          latestActiveKey = dateKey;
+        }
+      }
+      if (hasMetric) {
+        if (item.value > windowMaxVal) windowMaxVal = item.value;
+        if (dayUtc >= latestMetricUtc) {
+          latestMetricUtc = dayUtc;
+          latestMetricKey = dateKey;
+        }
+      }
+    }
+
+    const weeks: HeatmapWeek[] = [];
+    const monthLabels: Array<{ weekIdx: number; label: string }> = [];
+    let lastLabeledWeek = -10;
+    let prevMonthKey = "";
+
+    for (let weekSunday = gridStartUtc, weekIdx = 0; weekSunday <= gridEndWeekSunday; weekSunday += 7 * HEATMAP_DAY_MS, weekIdx += 1) {
+      const days: HeatmapCell[] = [];
+      let firstOfMonth: { year: number; month: number } | null = null;
+      let firstInWindowDate: Date | null = null;
+      for (let dow = 0; dow < 7; dow += 1) {
+        const dayUtc = weekSunday + dow * HEATMAP_DAY_MS;
+        const isOutsideWindow = dayUtc < windowStartUtc || dayUtc > windowEndUtc;
+        const dateKey = formatUtcDateKey(dayUtc);
+        const item = isOutsideWindow ? null : (parsed.byDate.get(dateKey) ?? null);
+        const hasActivity = item ? (item.hasActivity ?? item.hasData ?? item.value > 0) : false;
+        const hasMetric = item ? (item.hasData ?? item.value > 0) : false;
+        let level: 0 | 1 | 2 | 3 | 4 = 0;
+        if (hasMetric && item) {
+          if (item.value <= 0 || windowMaxVal <= 0) {
+            level = 1;
+          } else {
+            const ratio = Math.sqrt(Math.max(0, item.value) / windowMaxVal);
+            level = ratio <= 0.28 ? 1 : ratio <= 0.55 ? 2 : ratio <= 0.8 ? 3 : 4;
+          }
+        }
+        days.push({ dateKey, item, level, hasActivity, hasMetric, isOutsideWindow });
+        if (!isOutsideWindow) {
+          const d = new Date(dayUtc);
+          if (!firstInWindowDate) firstInWindowDate = d;
+          if (!firstOfMonth && d.getUTCDate() === 1) {
+            firstOfMonth = { year: d.getUTCFullYear(), month: d.getUTCMonth() };
+          }
+        }
+      }
+      const monthMarker =
+        firstOfMonth ??
+        (weekIdx === 0 && firstInWindowDate && firstInWindowDate.getUTCDate() <= 15
+          ? { year: firstInWindowDate.getUTCFullYear(), month: firstInWindowDate.getUTCMonth() }
+          : null);
+      if (monthMarker) {
+        const mk = `${monthMarker.year}-${monthMarker.month}`;
+        if (mk !== prevMonthKey && weekIdx - lastLabeledWeek >= 2) {
+          monthLabels.push({ weekIdx, label: formatUtcMonthShort(monthMarker.year, monthMarker.month, locale) });
+          lastLabeledWeek = weekIdx;
+          prevMonthKey = mk;
+        }
+      }
+      weeks.push({ key: formatUtcDateKey(weekSunday), days });
+    }
+
+    const firstDateKey = formatUtcDateKey(windowStartUtc);
+    const endDateKey = formatUtcDateKey(windowEndUtc);
+    const defaultDate = latestMetricKey ?? latestActiveKey ?? endDateKey;
+    const defaultWeekIdx = Math.max(
+      0,
+      weeks.findIndex((week) => week.days.some((cell) => !cell.isOutsideWindow && cell.dateKey === defaultDate)),
+    );
+    return {
+      weeks,
+      monthLabels,
+      firstDateKey,
+      endDateKey,
+      activeDayCount,
+      defaultDate,
+      defaultWeekIdx,
+    };
+  }, [activeYear, locale, parsed]);
+
+  const weekdayLabels = useMemo(() => {
+    const zh = locale.toLowerCase().startsWith("zh");
+    const baseSunday = Date.UTC(2026, 0, 4); // Sunday, 2026-01-04
+    const fallback = zh ? ["日", "一", "二", "三", "四", "五", "六"] : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    return [0, 1, 2, 3, 4, 5, 6].map((dow) => {
+      if (dow !== 1 && dow !== 3 && dow !== 5) return "";
+      try {
+        return new Intl.DateTimeFormat(locale, { weekday: zh ? "narrow" : "short", timeZone: "UTC" }).format(
+          new Date(baseSunday + dow * HEATMAP_DAY_MS),
+        );
+      } catch {
+        return fallback[dow];
+      }
+    });
+  }, [locale]);
+
+  const hasValidSelection = Boolean(selectedDate && selectedDate >= grid.firstDateKey && selectedDate <= grid.endDateKey);
+  const activeDate = hasValidSelection && selectedDate ? selectedDate : grid.defaultDate;
+  const activeWeekIdx = useMemo(() => {
+    const idx = grid.weeks.findIndex((week) => week.days.some((cell) => !cell.isOutsideWindow && cell.dateKey === activeDate));
+    return idx >= 0 ? idx : grid.defaultWeekIdx;
+  }, [activeDate, grid.defaultWeekIdx, grid.weeks]);
+
+  const cellSize = compact ? 10 : 12;
+  const cellGap = compact ? 2 : 3;
+  const colStep = cellSize + cellGap;
+  const monthHeaderHeight = 16;
+  const gridWidth = Math.max(cellSize, grid.weeks.length * colStep - cellGap);
+  const gridKey = `${activeYear ?? "recent"}:${grid.firstDateKey}:${grid.endDateKey}:${grid.weeks.length}:${colStep}`;
+  const scrollSig = `${activeYear ?? "recent"}:${grid.firstDateKey}:${grid.endDateKey}:${grid.weeks.length}`;
+  const measuredContentW = measuredContent && measuredContent.gridKey === gridKey ? measuredContent.width : 0;
+
+  // Unified scroll decision: key initial/year-switch scrolling strictly by year/grid span (not defaultDate);
+  // keep explicit selections stationary across refreshes/metric switches, reveal changed defaultDate when
+  // no explicit selection is active, and on resizes keep the active/selected day visible.
+  useEffect(() => {
+    if (items.length === 0 || !parsed.hasAnyActivity) {
+      scrolledSigRef.current = "";
+      prevDefaultDateRef.current = "";
+      awaitingContentForGridKeyRef.current = "";
+      hasObservedScrollRef.current = false;
+      prevLayoutRef.current = { viewportW: 0, colStep: 0, contentW: 0 };
+      scrollXRef.current = 0;
+      return;
+    }
+    if (scrollViewportW <= 0) return;
+
+    const effectiveContentW = measuredContentW > 0 ? Math.max(gridWidth, measuredContentW) : gridWidth;
+    const maxScrollX = Math.max(0, effectiveContentW - scrollViewportW);
+    const targetXForWeek = (weekIdx: number) => {
+      const targetCenterX = weekIdx * colStep + cellSize / 2;
+      return Math.max(0, Math.min(maxScrollX, Math.round(targetCenterX - scrollViewportW * 0.8)));
+    };
+    const ensureWeekVisible = (weekIdx: number) => {
+      const cellLeft = weekIdx * colStep;
+      const cellRight = cellLeft + cellSize;
+      const visibleLeft = Math.max(0, Math.min(maxScrollX, scrollXRef.current));
+      const visibleRight = visibleLeft + scrollViewportW;
+      if (cellLeft < visibleLeft || cellRight > visibleRight) {
+        const nextX = targetXForWeek(weekIdx);
+        scrollXRef.current = nextX;
+        scrollRef.current?.scrollTo({ x: nextX, animated: false });
+      }
+    };
+
+    const sigChanged = scrolledSigRef.current !== scrollSig;
+    const defaultDateChanged = prevDefaultDateRef.current !== "" && prevDefaultDateRef.current !== grid.defaultDate;
+    prevDefaultDateRef.current = grid.defaultDate;
+    const layoutChanged =
+      prevLayoutRef.current.viewportW !== scrollViewportW ||
+      prevLayoutRef.current.colStep !== colStep ||
+      prevLayoutRef.current.contentW !== measuredContentW;
+    prevLayoutRef.current = { viewportW: scrollViewportW, colStep, contentW: measuredContentW };
+
+    if (sigChanged) {
+      const wasInitialized = scrolledSigRef.current !== "";
+      scrolledSigRef.current = scrollSig;
+      if (wasInitialized && hasValidSelection) {
+        ensureWeekVisible(activeWeekIdx);
+        return;
+      }
+      const defaultX = targetXForWeek(grid.defaultWeekIdx);
+      hasObservedScrollRef.current = false;
+      awaitingContentForGridKeyRef.current = measuredContentW > 0 ? "" : gridKey;
+      scrollXRef.current = defaultX;
+      scrollRef.current?.scrollTo({ x: defaultX, animated: false });
+      return;
+    }
+
+    if (awaitingContentForGridKeyRef.current === gridKey && measuredContentW > 0) {
+      awaitingContentForGridKeyRef.current = "";
+      if (!hasObservedScrollRef.current) {
+        const nextX = targetXForWeek(activeWeekIdx);
+        scrollXRef.current = nextX;
+        scrollRef.current?.scrollTo({ x: nextX, animated: false });
+        return;
+      }
+    }
+
+    if (layoutChanged || (!hasValidSelection && defaultDateChanged)) {
+      ensureWeekVisible(hasValidSelection ? activeWeekIdx : grid.defaultWeekIdx);
+    }
+  }, [
+    activeWeekIdx,
+    cellSize,
+    colStep,
+    grid.defaultDate,
+    grid.defaultWeekIdx,
+    gridKey,
+    gridWidth,
+    hasValidSelection,
+    items.length,
+    measuredContentW,
+    parsed.hasAnyActivity,
+    scrollSig,
+    scrollViewportW,
+  ]);
+
+  const activeItem = parsed.byDate.get(activeDate) ?? null;
+  const activeHasActivity = Boolean(activeItem && (activeItem.hasActivity ?? activeItem.hasData ?? activeItem.value > 0));
+  const activeHasMetric = Boolean(activeItem && (activeItem.hasData ?? activeItem.value > 0));
+  const resolvedActiveDaysLabel = formatActiveDays ? formatActiveDays(grid.activeDayCount) : activeDaysLabel;
+
+  if (items.length === 0 || !parsed.hasAnyActivity) {
+    return (
+      <View
+        style={{
+          height: 152,
+          alignItems: "center",
+          justifyContent: "center",
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface1,
+          padding: 16,
+        }}
+      >
+        <Text style={{ color: c.foregroundMuted, fontSize: 12.5, textAlign: "center" }}>{emptyLabel}</Text>
+      </View>
+    );
+  }
+
+  return (
+    <View style={{ gap: 10 }}>
+      {/* Selected Day Summary Readout + Optional Multi-Year Switcher */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, flexShrink: 1, minWidth: 0 }}>
+          <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            {activeItem?.fullLabel ?? activeDate}
+          </Text>
+          {activeHasActivity && activeItem ? (
+            <>
+              <Text
+                style={{
+                  color: activeHasMetric ? heatAccent : c.foregroundMuted,
+                  fontSize: 12,
+                  fontWeight: "700",
+                  fontFamily: "monospace",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {activeItem.valueText}
+              </Text>
+              {activeItem.detailText ? (
+                <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {activeItem.detailText}
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>{noActivityLabel}</Text>
+          )}
+        </View>
+
+        {parsed.needsYearTabs && parsed.availableYears.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0, flexShrink: 1, maxWidth: "100%" }}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+          >
+            {parsed.availableYears.map((yr) => {
+              const active = yr === activeYear;
+              return (
+                <Pressable
+                  key={yr}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => {
+                    setSelectedYear(yr);
+                    setSelectedDate(null);
+                  }}
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 3,
+                    borderRadius: 4,
+                    borderWidth: 1,
+                    borderColor: active ? heatAccent : c.border,
+                    backgroundColor: active ? c.surface2 : c.surface0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: active ? c.foreground : c.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: active ? "700" : "500",
+                      fontFamily: "monospace",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {yr}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
+      </View>
+
+      {/* Weekday Axis + Horizontally Scrollable 7xN Contribution Grid */}
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+        <View style={{ paddingTop: monthHeaderHeight + 4, gap: cellGap, width: compact ? 22 : 28, alignItems: "flex-end" }}>
+          {weekdayLabels.map((lbl, dow) => (
+            <View key={dow} style={{ height: cellSize, justifyContent: "center" }}>
+              {lbl ? (
+                <Text
+                  numberOfLines={1}
+                  style={{ color: c.foregroundMuted, fontSize: 9.5, lineHeight: cellSize, fontFamily: "monospace" }}
+                >
+                  {lbl}
+                </Text>
+              ) : null}
+            </View>
+          ))}
+        </View>
+
+        <ScrollView
+          ref={scrollRef}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          scrollEventThrottle={16}
+          style={{ flex: 1, minWidth: 0 }}
+          onScroll={(event) => {
+            scrollXRef.current = event.nativeEvent.contentOffset.x;
+            hasObservedScrollRef.current = true;
+            awaitingContentForGridKeyRef.current = "";
+          }}
+          onLayout={(event) => {
+            const width = Math.floor(event.nativeEvent.layout.width);
+            if (width > 0 && width !== scrollViewportW) setScrollViewportW(width);
+          }}
+          onContentSizeChange={(width) => {
+            const contentW = Math.floor(width);
+            if (contentW >= gridWidth - 2 && contentW <= gridWidth + 10) {
+              setMeasuredContent((cur) =>
+                cur && cur.gridKey === gridKey && cur.width === contentW ? cur : { gridKey, width: contentW },
+              );
+            }
+          }}
+        >
+          <View style={{ width: gridWidth, gap: 4, paddingBottom: 2 }}>
+            {/* Month Labels */}
+            <View style={{ position: "relative", height: monthHeaderHeight, width: gridWidth }}>
+              {grid.monthLabels.map((entry) => (
+                <Text
+                  key={`${entry.weekIdx}-${entry.label}`}
+                  numberOfLines={1}
+                  style={{
+                    position: "absolute",
+                    left: entry.weekIdx * colStep,
+                    top: 0,
+                    color: c.foregroundMuted,
+                    fontSize: 10,
+                    lineHeight: monthHeaderHeight,
+                    fontFamily: "monospace",
+                  }}
+                >
+                  {entry.label}
+                </Text>
+              ))}
+            </View>
+
+            {/* 7-Row Week Columns */}
+            <View style={{ flexDirection: "row", gap: cellGap }}>
+              {grid.weeks.map((week) => (
+                <View key={week.key} style={{ gap: cellGap }}>
+                  {week.days.map((cell) => {
+                    if (cell.isOutsideWindow) {
+                      return <View key={cell.dateKey} style={{ width: cellSize, height: cellSize }} />;
+                    }
+                    const isSelected = cell.dateKey === activeDate;
+                    const tierOpacity = HEATMAP_TIER_OPACITY[cell.level];
+                    const showUnavailableDot = cell.hasActivity && !cell.hasMetric;
+                    return (
+                      <Pressable
+                        key={cell.dateKey}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: isSelected }}
+                        accessibilityLabel={
+                          cell.item && cell.hasActivity
+                            ? `${cell.dateKey}: ${cell.item.valueText}`
+                            : `${cell.dateKey}: ${noActivityLabel}`
+                        }
+                        onPress={() => setSelectedDate(cell.dateKey)}
+                        style={{
+                          width: cellSize,
+                          height: cellSize,
+                          borderRadius: 2.5,
+                          backgroundColor: c.surface2,
+                          borderWidth: isSelected ? 1.5 : 1,
+                          borderColor: isSelected ? c.foreground : c.border,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          overflow: "hidden",
+                        }}
+                      >
+                        {tierOpacity > 0 ? (
+                          <View
+                            pointerEvents="none"
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              right: 0,
+                              bottom: 0,
+                              left: 0,
+                              backgroundColor: heatAccent,
+                              opacity: tierOpacity,
+                            }}
+                          />
+                        ) : showUnavailableDot ? (
+                          <View
+                            pointerEvents="none"
+                            style={{
+                              width: 4,
+                              height: 4,
+                              borderRadius: 2,
+                              backgroundColor: c.foregroundMuted,
+                              opacity: 0.72,
+                            }}
+                          />
+                        ) : null}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ))}
+            </View>
+          </View>
+        </ScrollView>
+      </View>
+
+      {/* Footer Legend (Active Days + Less □□□□□ More) */}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        {resolvedActiveDaysLabel ? (
+          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            {resolvedActiveDaysLabel}
+          </Text>
+        ) : (
+          <View />
+        )}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{lessLabel}</Text>
+          {HEATMAP_TIERS.map((tier) => {
+            const tierOpacity = HEATMAP_TIER_OPACITY[tier];
+            return (
+              <View
+                key={tier}
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: 2,
+                  backgroundColor: c.surface2,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                  overflow: "hidden",
+                }}
+              >
+                {tierOpacity > 0 ? (
+                  <View
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      right: 0,
+                      bottom: 0,
+                      left: 0,
+                      backgroundColor: heatAccent,
+                      opacity: tierOpacity,
+                    }}
+                  />
+                ) : null}
+              </View>
+            );
+          })}
+          <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{moreLabel}</Text>
+        </View>
+      </View>
     </View>
   );
 });

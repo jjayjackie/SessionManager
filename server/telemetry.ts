@@ -19,6 +19,7 @@ import {
   type TokenBreakdown,
   type UsageRequestLog,
 } from "../shared/usage-schema";
+import { antigravityExactModelRequestKey, normalizeAntigravityTokens } from "./antigravity-parser";
 import {
   allocateLargestRemainder,
   readAntigravityContextBreakdown,
@@ -39,8 +40,11 @@ type Request = Omit<UsageRequestLog, "provider" | "sessionKey" | "sessionTitle" 
   roleKind?: ContextRoleKind;
   contextWindow?: number | null;
   contextUsedOverride?: number | null;
+  /** Stable generation timing ID preserved even if a late `requestId` frame rekeys `requests`. */
+  timingId?: string;
 };
 interface Timing {
+  id: string;
   timestamp: string | null;
   model: string | null;
   output: number | null;
@@ -142,6 +146,7 @@ function computeSpeed(outputTokens: number | null, durationMs: number | null): n
 }
 
 function tokensFor(provider: ProviderId, usage: RecordValue): TokenBreakdown {
+  if (provider === "antigravity") return normalizeAntigravityTokens(usage);
   const nativeInput = count(usage.input_tokens);
   const output = count(usage.output_tokens);
   const reasoning = count(usage.reasoning_output_tokens ?? usage.thinking_tokens);
@@ -184,6 +189,7 @@ function request(
     generation?: AntigravityGeneration;
     durationMs?: number | null;
     ttftMs?: number | null;
+    timingId?: string;
   } = {},
 ): Request {
   const vendor = options.vendor || "session_log";
@@ -206,6 +212,7 @@ function request(
     roleKind: options.roleKind,
     contextWindow: options.contextWindow ?? null,
     contextUsedOverride: options.contextUsedOverride ?? null,
+    timingId: options.timingId,
   };
 }
 
@@ -235,7 +242,13 @@ interface ClaudeTimingTracker {
   lastFrameMs: number | null;
 }
 
-async function parseClaude(read: ReadRecords, sessionId: string, subagent: boolean, source: string): Promise<ParsedTelemetry> {
+async function parseClaude(
+  read: ReadRecords,
+  sessionId: string,
+  subagent: boolean,
+  source: string,
+  treatSidechainAsMain = false,
+): Promise<ParsedTelemetry> {
   const data = empty();
   const requests = new Map<string, Request>();
   const byMessage = new Map<string, string>();
@@ -320,7 +333,8 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
     const message = object(o.message);
     const rawModel = str(message.model);
     const model = rawModel === "<synthetic>" ? null : rawModel || null;
-    const sidechain = subagent || o.isSidechain === true;
+    const isSubagentRecord = subagent || o.isSidechain === true;
+    const sidechain = treatSidechainAsMain ? false : isSubagentRecord;
     const uuid = str(o.uuid);
 
     if (o.type === "user" && atMs !== null) {
@@ -377,12 +391,17 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       const priorId = messageId ? byMessage.get(messageId) : undefined;
       const prior = requests.get(id) ?? (priorId ? requests.get(priorId) : undefined);
       const currentId = requestId ? id : priorId ?? id;
+      // Preserve a stable generation timing ID derived from message.id (or first-seen ID) across late requestId rekeying.
+      const stableTimingId =
+        prior?.timingId ??
+        (messageId ? JSON.stringify([str(o.sessionId) || sessionId, "msg", messageId]) : currentId);
       const next = request("claude", currentId, prior?.timestamp ?? at, model ?? prior?.model ?? null,
         tokens.total === null && prior?.tokens.total != null ? prior.tokens : tokens, {
-          isSubagent: sidechain,
+          isSubagent: isSubagentRecord,
           statusCode: statusCode ?? prior?.statusCode,
-          role: sidechain ? "subagent" : "main",
-          roleKind: sidechain ? "subagent" : "main",
+          role: isSubagentRecord ? "subagent" : "main",
+          roleKind: isSubagentRecord ? "subagent" : "main",
+          timingId: stableTimingId,
         });
       if (prior && prior.id !== currentId) {
         requests.delete(prior.id);
@@ -496,7 +515,15 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       const models = new Set(rows.map((row) => row?.model ?? null));
       const turnModel = models.size === 1 ? rows[0]?.model ?? null : null;
       data.turns = (data.turns ?? 0) + 1;
-      turnTimings.push({ timestamp: at, model: turnModel, output, durationMs: duration, ttftMs: null, granularity: "turn" });
+      turnTimings.push({
+        id: uuid ? `claude-turn:${uuid}` : `claude-turn:${sessionId}:${line}`,
+        timestamp: at,
+        model: turnModel,
+        output,
+        durationMs: duration,
+        ttftMs: null,
+        granularity: "turn",
+      });
       data.timeline.push(event("turn_complete", at, turnModel, null, duration));
       turnRequests.clear();
     }
@@ -522,8 +549,9 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
       row.ttftMs = ttftMs;
       row.speedTokPerSec = computeSpeed(row.tokens.output, durationMs);
       row.speedGranularity = "generation";
-      if (!row.isSubagent) {
+      if (treatSidechainAsMain || !row.isSubagent) {
         genTimings.push({
+          id: `claude-gen:${row.timingId ?? row.id}`,
           timestamp: row.timestamp,
           model: row.model,
           output: row.tokens.output,
@@ -539,7 +567,7 @@ async function parseClaude(read: ReadRecords, sessionId: string, subagent: boole
   data.timings = genTimings.length > 0 ? genTimings : turnTimings;
   data.requests = [...requests.values()];
 
-  if (!subagent && frozenContextWeights && Object.keys(frozenContextWeights).length > 0) {
+  if ((treatSidechainAsMain || !subagent) && frozenContextWeights && Object.keys(frozenContextWeights).length > 0) {
     data.contextCategories = { weights: frozenContextWeights, exact: false };
   }
   return data;
@@ -1073,7 +1101,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   const turns = new Set<string>();
   const timedTurns = new Set<string>();
   const turnTimings: Timing[] = [];
-  for (const item of turnEvents.values()) {
+  for (const [eventKey, item] of turnEvents.entries()) {
     item.event.model = models.get(item.turn) ?? null;
     // Keep session timeline and lastOutcome scoped to main-thread lifecycle events so child completions cannot override an aborted parent.
     if (!item.isMainThread) continue;
@@ -1095,8 +1123,15 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
     }
     const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
     const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
-    turnTimings.push({ timestamp: item.event.timestamp, model: timingModel, output: output?.complete ? output.tokens : null,
-      durationMs: item.event.durationMs, ttftMs: item.event.ttftMs, granularity: "turn" });
+    turnTimings.push({
+      id: `codex-turn:${eventKey}`,
+      timestamp: item.event.timestamp,
+      model: timingModel,
+      output: output?.complete ? output.tokens : null,
+      durationMs: item.event.durationMs,
+      ttftMs: item.event.ttftMs,
+      granularity: "turn",
+    });
   }
   const turnToRoot = new Map<string, string>();
   for (const item of turnEvents.values()) {
@@ -1109,6 +1144,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   for (const row of data.requests) {
     if (!row.isSubagent && row.durationMs !== null) {
       genTimings.push({
+        id: `codex-gen:${row.id}`,
         timestamp: row.timestamp,
         model: row.model,
         output: row.tokens.output,
@@ -1129,7 +1165,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   if (genTimings.length > 0) {
     // Fall back to native task_complete TTFT once per resolved root turn when that root turn has no generation-level TTFT.
     const seenFallbackRoots = new Set<string>();
-    for (const item of turnEvents.values()) {
+    for (const [eventKey, item] of turnEvents.entries()) {
       if (!item.isMainThread || item.event.kind !== "turn_complete" || item.event.ttftMs === null) continue;
       const rk = (item.turn ? turnToRoot.get(item.turn) : undefined) || item.rootTurn || item.turn;
       if (rk && (rootTurnsWithGenTtft.has(rk) || seenFallbackRoots.has(rk))) continue;
@@ -1138,6 +1174,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
       const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
       genTimings.push({
+        id: `codex-turn-ttft:${eventKey}`,
         timestamp: item.event.timestamp,
         model: timingModel,
         output: null,
@@ -1189,10 +1226,33 @@ function readRecords(file: FileInfo): ReadRecords {
 async function fileInfo(path: string): Promise<FileInfo | null> {
   try {
     const info = await lstat(path);
-    return info.isFile() ? { path, size: info.size, mtimeMs: info.mtimeMs } : null;
+    return !info.isSymbolicLink() && info.isFile() ? { path, size: info.size, mtimeMs: info.mtimeMs } : null;
   } catch {
     return null;
   }
+}
+
+async function collectSubagentJsonlFiles(dir: string, depth = 0): Promise<FileInfo[]> {
+  if (depth > 4) return [];
+  try {
+    const dirStat = await lstat(dir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const out: FileInfo[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...(await collectSubagentJsonlFiles(full, depth + 1)));
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      const info = await fileInfo(full);
+      if (info) out.push(info);
+    }
+  }
+  return out;
 }
 
 function preferRequest(current: Request | undefined, candidate: Request): Request {
@@ -1216,6 +1276,7 @@ export class TelemetryReader {
     const paths = new Map<string, Promise<string>>();
     const results = new Map<string, ParsedTelemetry>();
     await mapConcurrent(sessions, 8, async (session) => {
+      if (session.embedded) return;
       const { data } = await this.readCatalogSession(session, paths, seen);
       if (data) results.set(session.key, data);
     });
@@ -1257,33 +1318,54 @@ export class TelemetryReader {
     const id = session.sessionId;
     let data: ParsedTelemetry | null;
     if (session.provider === "claude") {
-      const main = await read(await currentFile(session.transcript), ["main"], (records) => parseClaude(records, id, false, "main"));
-      const dir = join(session.sessionDir ?? join(session.projectPath, id), "subagents");
-      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-      const files = await Promise.all(session.legacyAgents.map(currentFile));
-      for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-        files.push(await fileInfo(join(dir, entry.name)));
+      if (session.embedded || session.parsed.relation === "subagent") {
+        data = await read(await currentFile(session.transcript), ["embedded-subagent"], async (records) => {
+          const parsed = await parseClaude(records, id, true, session.transcript.path, true);
+          parsed.timeline = [
+            ...parsed.timeline,
+            ...parsed.requests.filter((row) => row.isError).map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode)),
+          ];
+          return parsed;
+        });
+      } else {
+        const main = await read(await currentFile(session.transcript), ["main"], (records) => parseClaude(records, id, false, "main"));
+        const legacyFiles = (await Promise.all(session.legacyAgents.map(currentFile))).filter((file): file is FileInfo => Boolean(file));
+        const subDirFiles =
+          seen && session.claudeSubagentFiles !== undefined
+            ? session.claudeSubagentFiles
+            : await collectSubagentJsonlFiles(join(session.sessionDir ?? join(session.projectPath, id), "subagents"));
+        const seenSubPaths = new Set<string>();
+        const files: FileInfo[] = [];
+        for (const file of [...legacyFiles, ...subDirFiles]) {
+          if (seenSubPaths.has(file.path)) continue;
+          seenSubPaths.add(file.path);
+          files.push(file);
+        }
+        const requests = new Map(main?.requests.map((row) => [row.id, row]));
+        data = main ? { ...main } : empty();
+        for (const file of files) {
+          const child = await read(file, ["subagent"], (records) => parseClaude(records, id, true, file.path));
+          if (!child) continue;
+          for (const row of child.requests) requests.set(row.id, preferRequest(requests.get(row.id), row));
+          if (child.toolTimeMs !== null) data.toolTimeMs = (data.toolTimeMs ?? 0) + child.toolTimeMs;
+        }
+        data.requests = [...requests.values()];
+        data.timeline = [...data.timeline, ...data.requests.filter((row) => row.isError)
+          .map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode))];
       }
-      const requests = new Map(main?.requests.map((row) => [row.id, row]));
-      data = main ? { ...main } : empty();
-      for (const file of files) {
-        if (!file) continue;
-        const child = await read(file, ["subagent"], (records) => parseClaude(records, id, true, file.path));
-        if (!child) continue;
-        for (const row of child.requests) requests.set(row.id, preferRequest(requests.get(row.id), row));
-        if (child.toolTimeMs !== null) data.toolTimeMs = (data.toolTimeMs ?? 0) + child.toolTimeMs;
-      }
-      data.requests = [...requests.values()];
-      data.timeline = [...data.timeline, ...data.requests.filter((row) => row.isError)
-        .map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode))];
     } else if (session.provider === "codex") {
       const vendor = session.codexVendor ?? "";
       data = await read(await currentFile(session.transcript), ["codex", vendor], (records) => parseCodex(records, id, vendor));
     } else {
-      const transcriptPath = session.antigravityTranscriptPath ?? (seen ? null :
-        join(session.sessionDir ?? join(session.root.real, "brain", id), ".system_generated", "logs", "transcript.jsonl"));
-      const transcript = transcriptPath ? await fileInfo(transcriptPath) : null;
+      let transcript: FileInfo | null = null;
+      if (session.antigravityTranscriptPath) {
+        transcript = await fileInfo(session.antigravityTranscriptPath);
+      }
+      if ((!transcript || transcript.size === 0) && !seen) {
+        const logsDir = join(session.sessionDir ?? join(session.root.real, "brain", id), ".system_generated", "logs");
+        const compactTx = await fileInfo(join(logsDir, "transcript.jsonl"));
+        transcript = compactTx && compactTx.size > 0 ? compactTx : (await fileInfo(join(logsDir, "transcript_full.jsonl"))) ?? compactTx;
+      }
       const candidateDb = session.antigravityDatabase ? await currentFile(session.antigravityDatabase) :
         seen ? null : await fileInfo(join(session.root.real, "conversations", `${id}.db`));
       const db = candidateDb && await assertContained(session.root.real, candidateDb.path, session.provider, paths)
@@ -1584,8 +1666,7 @@ async function parseAntigravity(
     if (!isError && o.status !== "DONE") return;
     const statusCode = count(o.status_code);
     const tokens = tokensFor("antigravity", o);
-    const id = JSON.stringify([sessionId, step ?? line, at, rawModel, o.status, statusCode,
-      tokens.input, tokens.cacheRead, tokens.cacheWrite, tokens.output, tokens.reasoning, tokens.total]);
+    const id = antigravityExactModelRequestKey(o, line, sessionId);
     if (rows.has(id)) return;
     const role = str(o.role) || str(o.agent_role) || rawModel || "planner";
     rows.set(id, { request: request("antigravity", id, at, rawModel, tokens, { role, rawModel, isError, statusCode }), step });
@@ -1616,8 +1697,17 @@ async function parseAntigravity(
     });
     data.requests.push(enriched);
     data.timeline.push(event("turn_complete", row.timestamp, model, "generation", native?.durationMs, native?.ttftMs));
-    if (native) data.timings.push({ timestamp: row.timestamp, model, output: row.tokens.output,
-      durationMs: native.durationMs, ttftMs: native.ttftMs, granularity: "generation" });
+    if (native) {
+      data.timings.push({
+        id: native.genRef != null ? `agy-gen:${sessionId}:${native.genRef}` : `agy-req:${row.id}`,
+        timestamp: row.timestamp,
+        model,
+        output: row.tokens.output,
+        durationMs: native.durationMs,
+        ttftMs: native.ttftMs,
+        granularity: "generation",
+      });
+    }
     if ((transcriptInput !== null || nativeFallback !== null) && (!data.context.request || timeOrder(enriched, data.context.request) >= 0)) {
       data.context = { request: enriched, model, window: null, postTokens: nativeFallback };
       selectedGeneration = native;

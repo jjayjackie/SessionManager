@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { ProviderId, ScanWarning } from "../shared/schema";
 import {
   fallbackAntigravityPreview,
@@ -15,9 +16,9 @@ import {
 } from "./antigravity-parser";
 import { extractCodexSessionId, parseCodexRollout, readCodexMetadata, type CodexThreadMeta } from "./codex-parser";
 import { codexLockMtime } from "./live";
-import { firstSessionId, parseTranscript, type ParsedTranscript, type PreviewMessage } from "./parser";
+import { firstSessionId, MAX_SEARCH_TEXT, parseTranscript, readClaudeSubagentMeta, type ParsedTranscript, type PreviewMessage } from "./parser";
 import type { AgentRoot } from "./roots";
-import { SAFE_SEGMENT, toRelative, treeSize } from "./safety";
+import { assertContained, SAFE_SEGMENT, toRelative, treeSize } from "./safety";
 
 /**
  * Builds the unified catalog of sessions across Claude Code, Codex, and Antigravity:
@@ -63,8 +64,10 @@ export interface CatalogSession {
   sessionId: string;
   /** Primary file (Claude .jsonl, Codex rollout .jsonl, or Antigravity .db / transcript.jsonl). */
   transcript: FileInfo;
-  /** Antigravity brain transcript.jsonl path when present, used for preview streaming. */
+  /** Authoritative Antigravity brain transcript path used for telemetry streaming. */
   antigravityTranscriptPath: string | null;
+  /** Optional richer Antigravity transcript path (e.g. `transcript_full.jsonl`) used only for conversation preview. */
+  antigravityPreviewPath?: string | null;
   antigravityDatabase?: FileInfo;
   antigravityStatus?: { steps: number; state: "running" | "idle" | "unknown"; updatedAt: string | null };
   codexVendor?: string;
@@ -73,6 +76,12 @@ export interface CatalogSession {
   antigravityFallbackPreview?: PreviewMessage[];
   /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
   isShell: boolean;
+  /** True for embedded child files inside a parent session folder (e.g. Claude subagents). */
+  embedded: boolean;
+  /** Exact parent catalog key hint for embedded child sessions (disambiguates duplicate parent IDs). */
+  parentKeyHint?: string;
+  /** Optional sibling metadata file (e.g. Claude `agent-*.meta.json`). */
+  metaFile?: FileInfo;
   /** Claude `<project dir>/<session id>/` or Antigravity `brain/<id>/`, when present. */
   sessionDir: string | null;
   sessionDirBytes: number;
@@ -82,6 +91,8 @@ export interface CatalogSession {
   extraNewestMs: number;
   subagentCount: number;
   legacyAgents: FileInfo[];
+  /** Validated recursive Claude subagent JSONL files under `<sessionId>/subagents/` owned by this parent session. */
+  claudeSubagentFiles?: FileInfo[];
   parsed: ParsedTranscript;
 }
 
@@ -119,6 +130,12 @@ export function normalizeCwd(cwd: string): string {
 
 async function countJsonl(directory: string, depth = 0): Promise<number> {
   if (depth > 8) return 0;
+  try {
+    const dirInfo = await lstat(directory);
+    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return 0;
+  } catch {
+    return 0;
+  }
   let count = 0;
   let list: Dirent[];
   try {
@@ -127,6 +144,7 @@ async function countJsonl(directory: string, depth = 0): Promise<number> {
     return 0;
   }
   for (const entry of list) {
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) count += await countJsonl(join(directory, entry.name), depth + 1);
     else if (entry.isFile() && entry.name.endsWith(".jsonl")) count += 1;
   }
@@ -162,6 +180,25 @@ interface PendingClaude {
   transcript: FileInfo;
   hasDir: boolean;
   legacy: FileInfo[];
+  subagentFiles: FileInfo[];
+  /** Deterministic signature of validated subagent files (path/size/mtime) for dir-size cache invalidation. */
+  subagentSignature: string;
+}
+
+interface PendingClaudeSubagent {
+  kind: "claude-subagent";
+  root: AgentRoot;
+  projectDir: string;
+  projectPath: string;
+  parentSessionId: string;
+  parentKeyHint: string | null;
+  subagentId: string;
+  /** Unambiguous forward-slash path relative to `subagents/` (or basename for legacy files). */
+  relSubPath: string;
+  subagentKind: "subagent" | "legacy-subagent";
+  transcript: FileInfo;
+  metaFile: FileInfo | null;
+  embedded: boolean;
 }
 
 interface PendingCodex {
@@ -181,6 +218,7 @@ interface PendingAntigravity {
   dbFile: FileInfo | null;
   brainDir: string | null;
   transcriptFile: FileInfo | null;
+  fullTranscriptFile: FileInfo | null;
   annotationFile: FileInfo | null;
   presenceFile: FileInfo | null;
   meta?: AntigravityMeta;
@@ -188,7 +226,7 @@ interface PendingAntigravity {
   isShell: boolean;
 }
 
-type PendingItem = PendingClaude | PendingCodex | PendingAntigravity;
+type PendingItem = PendingClaude | PendingClaudeSubagent | PendingCodex | PendingAntigravity;
 
 interface DirSizeCacheEntry {
   signature: string;
@@ -197,8 +235,104 @@ interface DirSizeCacheEntry {
   subagentCount: number;
 }
 
+function claudeSubagentKey(item: PendingClaudeSubagent): string {
+  const parentSeg = item.parentSessionId || "orphan";
+  const isNested = item.subagentKind === "subagent" && item.relSubPath.includes("/");
+  let key: string;
+  if (isNested) {
+    const hash = createHash("sha256").update(item.relSubPath).digest("hex").slice(0, 16);
+    const stem = basename(item.relSubPath, ".jsonl").slice(0, 80);
+    key = `${item.root.id}/${item.projectDir}/${parentSeg}/subagent-nested/${hash}/${stem}`;
+  } else {
+    key = `${item.root.id}/${item.projectDir}/${parentSeg}/${item.subagentKind}/${item.subagentId}`;
+  }
+  if (key.length <= 560) return key;
+  const fullHash = createHash("sha256")
+    .update(`${item.projectDir}\0${parentSeg}\0${item.subagentKind}\0${item.relSubPath}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `${item.root.id}/${item.projectDir.slice(0, 120)}/subagent-hash/${fullHash}`;
+}
+
+function coversMultiset(superset: readonly string[], subset: readonly string[]): boolean {
+  if (subset.length === 0) return true;
+  const counts = new Map<string, number>();
+  for (const key of superset) counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (const key of subset) {
+    const remaining = counts.get(key) ?? 0;
+    if (remaining <= 0) return false;
+    counts.set(key, remaining - 1);
+  }
+  return true;
+}
+
+function mergeAntigravityMissing(base: ParsedTranscript, supplemental: ParsedTranscript): ParsedTranscript {
+  const preferSuppParent =
+    Boolean(supplemental.parentSessionId) &&
+    (!base.parentSessionId || (!base.parentExplicit && supplemental.parentExplicit));
+  const nextParent = preferSuppParent ? supplemental.parentSessionId : base.parentSessionId;
+  const nextParentExplicit = preferSuppParent ? supplemental.parentExplicit : base.parentExplicit;
+  const nextRole = preferSuppParent
+    ? supplemental.agentRole || base.agentRole
+    : base.agentRole || supplemental.agentRole;
+  const nextSwarmId = preferSuppParent
+    ? supplemental.swarmId || base.swarmId
+    : base.swarmId || supplemental.swarmId;
+  const nextRelation = preferSuppParent
+    ? supplemental.relation ?? (nextSwarmId ? "swarm" : "subagent")
+    : base.relation ?? (nextParent ? (supplemental.relation ?? (nextSwarmId ? "swarm" : "subagent")) : null);
+  const nextDepth = Math.max(base.nestingDepth, supplemental.nestingDepth, nextParent ? 1 : 0);
+  const nextFirstPrompt = base.firstPrompt || supplemental.firstPrompt;
+  const nextLastPrompt = base.lastPrompt || supplemental.lastPrompt;
+  const nextAiTitle = base.aiTitle || supplemental.aiTitle;
+  const nextSummary = base.summary || supplemental.summary;
+  const nextCwd = base.cwd || supplemental.cwd;
+  const nextModels = [...new Set([...base.models, ...supplemental.models])].sort();
+  const nextStartedAt =
+    base.startedAt && supplemental.startedAt
+      ? base.startedAt < supplemental.startedAt
+        ? base.startedAt
+        : supplemental.startedAt
+      : base.startedAt ?? supplemental.startedAt;
+  const nextEndedAt =
+    base.endedAt && supplemental.endedAt
+      ? base.endedAt > supplemental.endedAt
+        ? base.endedAt
+        : supplemental.endedAt
+      : base.endedAt ?? supplemental.endedAt;
+  const extraSearch = [nextFirstPrompt, nextRole, nextSwarmId, nextAiTitle, nextSummary]
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && !base.searchText.includes(s));
+  const nextSearchText = extraSearch.length
+    ? `${base.searchText}${base.searchText ? "\n" : ""}${extraSearch.join("\n")}`.slice(0, MAX_SEARCH_TEXT)
+    : base.searchText;
+  return {
+    ...base,
+    cwd: nextCwd,
+    models: nextModels,
+    firstPrompt: nextFirstPrompt,
+    lastPrompt: nextLastPrompt,
+    aiTitle: nextAiTitle,
+    summary: nextSummary,
+    userMessages: Math.max(base.userMessages, supplemental.userMessages),
+    assistantMessages: Math.max(base.assistantMessages, supplemental.assistantMessages),
+    startedAt: nextStartedAt,
+    endedAt: nextEndedAt,
+    parentSessionId: nextParent,
+    parentExplicit: nextParentExplicit,
+    agentRole: nextRole,
+    swarmId: nextSwarmId,
+    relation: nextRelation,
+    nestingDepth: nextDepth,
+    searchText: nextSearchText,
+  };
+}
+
 export class Scanner {
-  private parsed = new Map<string, { size: number; mtimeMs: number; metaHash: string; value: ParsedTranscript; subagentCount: number }>();
+  private parsed = new Map<
+    string,
+    { size: number; mtimeMs: number; metaHash: string; value: ParsedTranscript; subagentCount: number; requestIds: string[]; nonModelErrorIds: string[] }
+  >();
   private legacy = new Map<string, { size: number; mtimeMs: number; sessionId: string }>();
   private dirSizes = new Map<string, DirSizeCacheEntry>();
 
@@ -252,6 +386,15 @@ export class Scanner {
     const pending: PendingItem[] = [];
     const seenPaths = new Set<string>();
     const seenDirs = new Set<string>();
+    const realpathCache = new Map<string, Promise<string>>();
+    const contained = async (root: AgentRoot, target: string): Promise<boolean> => {
+      try {
+        await assertContained(root.real, target, root.provider, realpathCache);
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
     const walkCodexRollouts = async (root: AgentRoot, dir: string, metaMap: Map<string, CodexThreadMeta>, depth = 0): Promise<void> => {
       if (depth > 8) return;
@@ -285,6 +428,45 @@ export class Scanner {
       if (!root.available) continue;
 
       if (root.provider === "claude") {
+        const collectSubagentFiles = async (
+          dir: string,
+          relPrefix = "",
+          depth = 0,
+        ): Promise<Array<{ id: string; relSubPath: string; file: FileInfo; metaFile: FileInfo | null }>> => {
+          if (depth > 4) return [];
+          try {
+            const dirStat = await lstat(dir);
+            if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+          } catch {
+            return [];
+          }
+          const out: Array<{ id: string; relSubPath: string; file: FileInfo; metaFile: FileInfo | null }> = [];
+          for (const entry of await list(dir)) {
+            if (entry.isSymbolicLink()) continue;
+            const full = join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (!SAFE_SEGMENT.test(entry.name)) continue;
+              const nextPrefix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+              const nested = await collectSubagentFiles(full, nextPrefix, depth + 1);
+              out.push(...nested);
+              continue;
+            }
+            if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+            const stem = entry.name.slice(0, -6);
+            if (!SAFE_SEGMENT.test(stem)) continue;
+            const file = await info(full);
+            if (!file) continue;
+            if (!(await contained(root, file.path))) continue;
+            const rawMeta = await info(join(dir, `${stem}.meta.json`), false);
+            const metaFile = rawMeta && (await contained(root, rawMeta.path)) ? rawMeta : null;
+            const relSubPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            const id = relPrefix
+              ? `${stem.slice(0, 80)}-${createHash("sha256").update(relSubPath).digest("hex").slice(0, 10)}`
+              : stem;
+            out.push({ id, relSubPath, file, metaFile });
+          }
+          return out;
+        };
         const projectsPath = join(root.real, "projects");
         for (const projectEntry of await list(projectsPath)) {
           if (!projectEntry.isDirectory() || !PROJECT_DIR.test(projectEntry.name)) continue;
@@ -292,11 +474,13 @@ export class Scanner {
           const transcripts = new Map<string, FileInfo>();
           const directories = new Set<string>();
           const legacyBySession = new Map<string, FileInfo[]>();
+          const orphanLegacy: Array<{ sessionId: string; file: FileInfo }> = [];
           const projectEntries = await list(projectPath);
           const fileCandidates: Dirent[] = [];
           for (const entry of projectEntries) {
+            if (entry.isSymbolicLink()) continue;
             if (entry.isDirectory()) {
-              if (!RESERVED_DIRS.has(entry.name)) directories.add(entry.name);
+              if (!RESERVED_DIRS.has(entry.name) && SAFE_SEGMENT.test(entry.name)) directories.add(entry.name);
               continue;
             }
             if (entry.isFile()) fileCandidates.push(entry);
@@ -305,7 +489,7 @@ export class Scanner {
             const path = join(projectPath, entry.name);
             if (LEGACY_AGENT_FILE.test(entry.name)) {
               const file = await info(path);
-              if (!file) return;
+              if (!file || !(await contained(root, file.path))) return;
               seenPaths.add(path);
               const cached = this.legacy.get(path);
               let sessionId = cached && cached.size === file.size && cached.mtimeMs === file.mtimeMs ? cached.sessionId : null;
@@ -319,15 +503,27 @@ export class Scanner {
                 this.legacy.set(path, { size: file.size, mtimeMs: file.mtimeMs, sessionId });
               }
               if (sessionId) legacyBySession.set(sessionId, [...(legacyBySession.get(sessionId) ?? []), file]);
+              else orphanLegacy.push({ sessionId: "", file });
               return;
             }
             const match = SESSION_FILE.exec(entry.name);
             if (!match) return;
             const file = await info(path);
-            if (file) transcripts.set(match[1], file);
+            if (file && (await contained(root, file.path))) transcripts.set(match[1], file);
           });
           for (const [sessionId, transcript] of transcripts) {
             seenPaths.add(transcript.path);
+            const hasDir = directories.has(sessionId);
+            const legacy = legacyBySession.get(sessionId) ?? [];
+            const parentKeyHint = sessionKey(root.id, projectEntry.name, sessionId, "claude");
+            const subFiles = hasDir ? await collectSubagentFiles(join(projectPath, sessionId, "subagents")) : [];
+            const subagentSignature = subFiles
+              .flatMap((sub) => [
+                `${sub.relSubPath}:${sub.file.size}:${sub.file.mtimeMs}`,
+                ...(sub.metaFile ? [`${sub.relSubPath}.meta:${sub.metaFile.size}:${sub.metaFile.mtimeMs}`] : []),
+              ])
+              .sort()
+              .join("|");
             pending.push({
               kind: "claude",
               root,
@@ -335,8 +531,88 @@ export class Scanner {
               projectPath,
               sessionId,
               transcript,
-              hasDir: directories.has(sessionId),
-              legacy: legacyBySession.get(sessionId) ?? [],
+              hasDir,
+              legacy,
+              subagentFiles: subFiles.map((sub) => sub.file),
+              subagentSignature,
+            });
+            for (const sub of subFiles) {
+              seenPaths.add(sub.file.path);
+              pending.push({
+                kind: "claude-subagent",
+                root,
+                projectDir: projectEntry.name,
+                projectPath,
+                parentSessionId: sessionId,
+                parentKeyHint,
+                subagentId: sub.id,
+                relSubPath: sub.relSubPath,
+                subagentKind: "subagent",
+                transcript: sub.file,
+                metaFile: sub.metaFile,
+                embedded: true,
+              });
+            }
+            for (const legacyFile of legacy) {
+              const stem = basename(legacyFile.path, ".jsonl");
+              pending.push({
+                kind: "claude-subagent",
+                root,
+                projectDir: projectEntry.name,
+                projectPath,
+                parentSessionId: sessionId,
+                parentKeyHint,
+                subagentId: stem,
+                relSubPath: basename(legacyFile.path),
+                subagentKind: "legacy-subagent",
+                transcript: legacyFile,
+                metaFile: null,
+                embedded: true,
+              });
+            }
+          }
+          // Preserve modern orphan subagents under `<sessionId>/subagents/` whose parent `<sessionId>.jsonl` is missing.
+          for (const dirName of directories) {
+            if (transcripts.has(dirName)) continue;
+            const orphanSubs = await collectSubagentFiles(join(projectPath, dirName, "subagents"));
+            for (const sub of orphanSubs) {
+              seenPaths.add(sub.file.path);
+              pending.push({
+                kind: "claude-subagent",
+                root,
+                projectDir: projectEntry.name,
+                projectPath,
+                parentSessionId: dirName,
+                parentKeyHint: null,
+                subagentId: sub.id,
+                relSubPath: sub.relSubPath,
+                subagentKind: "subagent",
+                transcript: sub.file,
+                metaFile: sub.metaFile,
+                embedded: false,
+              });
+            }
+          }
+          // Preserve orphan legacy agent-*.jsonl files whose parent transcript no longer exists.
+          for (const [parentId, files] of legacyBySession) {
+            if (transcripts.has(parentId)) continue;
+            for (const file of files) orphanLegacy.push({ sessionId: parentId, file });
+          }
+          for (const orphan of orphanLegacy) {
+            const stem = basename(orphan.file.path, ".jsonl");
+            pending.push({
+              kind: "claude-subagent",
+              root,
+              projectDir: projectEntry.name,
+              projectPath,
+              parentSessionId: orphan.sessionId,
+              parentKeyHint: null,
+              subagentId: stem,
+              relSubPath: basename(orphan.file.path),
+              subagentKind: "legacy-subagent",
+              transcript: orphan.file,
+              metaFile: null,
+              embedded: false,
             });
           }
         }
@@ -402,24 +678,38 @@ export class Scanner {
         const brainDir = brainDirs.get(sessionId) ?? null;
         const annotationName = `${sessionId}.pbtxt`;
         const presenceName = `${sessionId}.lock`;
-        const [transcriptFile, annotationFile, presenceFile] = await Promise.all([
+        const [rawCompactTx, rawFullTx, annotationFile, presenceFile] = await Promise.all([
           brainDir ? info(join(brainDir, ".system_generated", "logs", "transcript.jsonl"), false) : Promise.resolve(null),
+          brainDir ? info(join(brainDir, ".system_generated", "logs", "transcript_full.jsonl"), false) : Promise.resolve(null),
           annotationFiles.has(annotationName) ? info(join(root.real, "annotations", annotationName), false) : Promise.resolve(null),
           presenceFiles.has(presenceName) ? info(join(root.real, "presence", presenceName), false) : Promise.resolve(null),
         ]);
+        const compactTx = rawCompactTx && (await contained(root, rawCompactTx.path)) ? rawCompactTx : null;
+        const fullTx = rawFullTx && (await contained(root, rawFullTx.path)) ? rawFullTx : null;
+        // Prefer transcript.jsonl when non-empty; fall back to transcript_full.jsonl when absent or empty.
+        const transcriptFile = compactTx && compactTx.size > 0 ? compactTx : fullTx && fullTx.size > 0 ? fullTx : compactTx ?? fullTx;
         // Treat a conversation as active when any transcript, annotation, history prompt (e.g.
-        // failed/region-blocked first turn), summary/FTS metadata, or non-empty steps table exists.
+        // failed/region-blocked first turn), summary/FTS metadata, parent/worker linkage, running
+        // status, or non-empty steps table exists.
         let hasActivity = Boolean(
           transcriptFile ||
             annotationFile ||
             history ||
-            (meta && (meta.numSteps > 0 || meta.title || meta.preview || meta.ftsUserBody)),
+            (meta &&
+              (meta.numSteps > 0 ||
+                meta.title ||
+                meta.preview ||
+                meta.ftsUserBody ||
+                meta.parentConversationId ||
+                meta.agentName ||
+                meta.running)),
         );
         if (!dbFile && !brainDir && !annotationFile && !presenceFile) return;
         if (!hasActivity && dbFile && dbFile.size > 400_000 && (!meta || summariesDbFailed)) {
           if ((await probeAntigravityDbSteps(dbFile.path)) > 0) hasActivity = true;
         }
         if (transcriptFile) seenPaths.add(transcriptFile.path);
+        if (fullTx) seenPaths.add(fullTx.path);
         pending.push({
           kind: "antigravity",
           root,
@@ -427,6 +717,7 @@ export class Scanner {
           dbFile,
           brainDir,
           transcriptFile,
+          fullTranscriptFile: fullTx,
           annotationFile,
           presenceFile,
           meta,
@@ -438,7 +729,15 @@ export class Scanner {
 
     let done = 0;
     onProgress?.(0, pending.length);
-    const parsedMap = new Map<PendingItem, { parsed: ParsedTranscript; extraSubagents: number }>();
+    const parsedMap = new Map<
+      PendingItem,
+      {
+        parsed: ParsedTranscript;
+        extraSubagents: number;
+        authoritativeTx?: FileInfo | null;
+        previewTx?: FileInfo | null;
+      }
+    >();
 
     await mapLimit(pending, PARSE_CONCURRENCY, async (item) => {
       if (item.kind === "claude") {
@@ -452,13 +751,47 @@ export class Scanner {
             warn("unreadable_file", path);
             value = null;
           }
-          if (value) this.parsed.set(path, { size, mtimeMs, metaHash: "", value, subagentCount: 0 });
+          if (value) this.parsed.set(path, { size, mtimeMs, metaHash: "", value, subagentCount: 0, requestIds: [], nonModelErrorIds: [] });
+        }
+        if (value) parsedMap.set(item, { parsed: value, extraSubagents: 0 });
+      } else if (item.kind === "claude-subagent") {
+        const { path, size, mtimeMs } = item.transcript;
+        const metaHash = `${item.parentSessionId}|${item.relSubPath}|${item.subagentId}|${item.metaFile ? `${item.metaFile.size}:${item.metaFile.mtimeMs}` : ""}`;
+        const cached = this.parsed.get(path);
+        let value = cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.metaHash === metaHash ? cached.value : null;
+        if (!value) {
+          try {
+            const meta = item.metaFile ? await readClaudeSubagentMeta(path) : null;
+            value = await parseTranscript(path, {
+              parentSessionId: item.parentSessionId,
+              fallbackAgentId: item.subagentId,
+              meta,
+            });
+          } catch {
+            warn("unreadable_file", path);
+            value = null;
+          }
+          if (value) this.parsed.set(path, { size, mtimeMs, metaHash, value, subagentCount: 0, requestIds: [], nonModelErrorIds: [] });
         }
         if (value) parsedMap.set(item, { parsed: value, extraSubagents: 0 });
       } else if (item.kind === "codex") {
         const { path, size, mtimeMs } = item.transcript;
         const m = item.meta;
-        const metaHash = m ? `${m.title}|${m.cwd}|${m.gitBranch}|${m.model}|${m.cliVersion}` : "";
+        const metaHash = m
+          ? [
+              m.title,
+              m.cwd,
+              m.gitBranch,
+              m.model,
+              m.cliVersion,
+              m.parentThreadId ?? "",
+              m.forkedFromId ?? "",
+              m.agentNickname ?? "",
+              m.agentRole ?? "",
+              m.agentPath ?? "",
+              m.isSubagent ? "1" : "",
+            ].join("|")
+          : "";
         const cached = this.parsed.get(path);
         let value = cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.metaHash === metaHash ? cached.value : null;
         if (!value) {
@@ -468,7 +801,7 @@ export class Scanner {
             warn("unreadable_file", path);
             value = null;
           }
-          if (value) this.parsed.set(path, { size, mtimeMs, metaHash, value, subagentCount: 0 });
+          if (value) this.parsed.set(path, { size, mtimeMs, metaHash, value, subagentCount: 0, requestIds: [], nonModelErrorIds: [] });
         }
         if (value) parsedMap.set(item, { parsed: value, extraSubagents: 0 });
       } else {
@@ -477,28 +810,142 @@ export class Scanner {
           item.meta?.cwd ?? "",
           item.meta?.updatedAt ?? "",
           item.meta?.ftsUserBody ?? "",
+          item.meta?.parentConversationId ?? "",
+          item.meta?.agentName ?? "",
+          item.meta?.groupId ?? "",
+          String(item.meta?.nestingDepth ?? 0),
           item.history?.firstPrompt ?? "",
           item.history?.endedAt ?? "",
         ].join("|");
         let result: ParsedAntigravityTranscript | null = null;
-        if (item.transcriptFile && !item.isShell) {
-          const { path, size, mtimeMs } = item.transcriptFile;
+        let authoritativeTx: FileInfo | null = item.transcriptFile;
+        let previewTx: FileInfo | null = item.transcriptFile;
+        const parseTx = async (tx: FileInfo): Promise<ParsedAntigravityTranscript | null> => {
+          const { path, size, mtimeMs } = tx;
           const cached = this.parsed.get(path);
           if (cached && cached.size === size && cached.mtimeMs === mtimeMs && cached.metaHash === metaHash) {
-            result = { parsed: cached.value, subagentCount: cached.subagentCount };
-          } else {
-            try {
-              result = await parseAntigravityTranscript(path, item.sessionId, item.meta, item.history);
-              this.parsed.set(path, { size, mtimeMs, metaHash, value: result.parsed, subagentCount: result.subagentCount });
-            } catch {
-              warn("unreadable_file", path);
-              result = metadataOnlyTranscript(item.sessionId, item.meta, item.history);
+            return {
+              parsed: cached.value,
+              subagentCount: cached.subagentCount,
+              requestIds: cached.requestIds,
+              nonModelErrorIds: cached.nonModelErrorIds,
+            };
+          }
+          try {
+            const parsedTx = await parseAntigravityTranscript(path, item.sessionId, item.meta, item.history);
+            this.parsed.set(path, {
+              size,
+              mtimeMs,
+              metaHash,
+              value: parsedTx.parsed,
+              subagentCount: parsedTx.subagentCount,
+              requestIds: parsedTx.requestIds,
+              nonModelErrorIds: parsedTx.nonModelErrorIds,
+            });
+            return parsedTx;
+          } catch {
+            warn("unreadable_file", path);
+            return null;
+          }
+        };
+        if (item.transcriptFile && !item.isShell) {
+          result = await parseTx(item.transcriptFile);
+          // Consult & cache transcript_full.jsonl whenever compact failed, is damaged, lacks model
+          // requests, lacks an explicit parent (`!p.parentExplicit`, so an inferred compact sender
+          // never masks an explicit full spawn), or is missing role/conversation fields.
+          let shouldCheckFull = !result;
+          if (result) {
+            const p = result.parsed;
+            shouldCheckFull =
+              p.badLines > 0 ||
+              result.requestIds.length === 0 ||
+              !p.parentExplicit ||
+              !p.agentRole ||
+              p.userMessages === 0 ||
+              p.assistantMessages === 0 ||
+              !p.firstPrompt;
+          }
+          if (
+            shouldCheckFull &&
+            item.fullTranscriptFile &&
+            item.fullTranscriptFile.path !== item.transcriptFile.path &&
+            item.fullTranscriptFile.size > 0
+          ) {
+            const fullResult = await parseTx(item.fullTranscriptFile);
+            if (fullResult) {
+              if (!result) {
+                result = fullResult;
+                authoritativeTx = item.fullTranscriptFile;
+                previewTx = item.fullTranscriptFile;
+              } else {
+                const cp = result.parsed;
+                const fp = fullResult.parsed;
+                const compactMsgs = cp.userMessages + cp.assistantMessages;
+                const fullMsgs = fp.userMessages + fp.assistantMessages;
+                // Require one-to-one multiset occurrence coverage so reused-step responses cannot be
+                // collapsed into a single Set entry when deciding whether full covers damaged compact.
+                const fullCoversCompact =
+                  coversMultiset(fullResult.requestIds, result.requestIds) &&
+                  coversMultiset(fullResult.nonModelErrorIds, result.nonModelErrorIds);
+                // Honor the single-authoritative-transcript telemetry contract (`server/usage.test.ts`):
+                // keep `transcript.jsonl` as the sole telemetry stream whenever it parses cleanly
+                // (`badLines === 0`) and already contains model requests. Switch telemetry to
+                // `transcript_full.jsonl` ONLY when compact has 0 model requests (e.g. USER_INPUT-only
+                // stub) or is damaged (`badLines > 0`) and full is cleaner while covering compact's
+                // requests/errors. `transcript_full.jsonl` still enriches missing hierarchy/role/prompt
+                // metadata and conversation preview without altering telemetry.
+                const switchTelemetryToFull =
+                  (result.requestIds.length === 0 && fullResult.requestIds.length > 0) ||
+                  (cp.badLines > 0 && fp.badLines < cp.badLines && fullCoversCompact);
+                if (switchTelemetryToFull) {
+                  authoritativeTx = item.fullTranscriptFile;
+                  previewTx = item.fullTranscriptFile;
+                } else if (fullMsgs > compactMsgs || (cp.userMessages === 0 && fp.userMessages > 0)) {
+                  previewTx = item.fullTranscriptFile;
+                }
+                const fullGainsHierarchy =
+                  (!cp.parentSessionId && Boolean(fp.parentSessionId)) ||
+                  (!cp.parentExplicit && fp.parentExplicit && Boolean(fp.parentSessionId)) ||
+                  (!cp.agentRole && Boolean(fp.agentRole)) ||
+                  (!cp.swarmId && Boolean(fp.swarmId));
+                const fullGainsConversation =
+                  fullMsgs > compactMsgs ||
+                  (cp.userMessages === 0 && fp.userMessages > 0) ||
+                  (cp.assistantMessages === 0 && fp.assistantMessages > 0) ||
+                  (!cp.firstPrompt && Boolean(fp.firstPrompt)) ||
+                  (!cp.aiTitle && Boolean(fp.aiTitle)) ||
+                  (!cp.summary && Boolean(fp.summary)) ||
+                  (!cp.cwd && Boolean(fp.cwd));
+                if (switchTelemetryToFull) {
+                  result = {
+                    parsed: mergeAntigravityMissing(fp, cp),
+                    subagentCount: Math.max(result.subagentCount, fullResult.subagentCount),
+                    requestIds: fullResult.requestIds,
+                    nonModelErrorIds: fullResult.nonModelErrorIds,
+                  };
+                } else if (fullGainsHierarchy || fullGainsConversation) {
+                  result = {
+                    parsed: mergeAntigravityMissing(cp, fp),
+                    subagentCount: Math.max(result.subagentCount, fullResult.subagentCount),
+                    requestIds: result.requestIds,
+                    nonModelErrorIds: result.nonModelErrorIds,
+                  };
+                }
+              }
             }
           }
+          if (!result) result = metadataOnlyTranscript(item.sessionId, item.meta, item.history);
         } else {
           result = metadataOnlyTranscript(item.sessionId, item.meta, item.history);
         }
-        if (result) parsedMap.set(item, { parsed: result.parsed, extraSubagents: result.subagentCount });
+        if (result) {
+          parsedMap.set(item, {
+            parsed: result.parsed,
+            extraSubagents: result.subagentCount,
+            authoritativeTx,
+            previewTx,
+          });
+        }
       }
       done += 1;
       onProgress?.(done, pending.length);
@@ -511,10 +958,11 @@ export class Scanner {
       if (item.kind === "claude" && item.hasDir) {
         const sessionDir = join(item.projectPath, item.sessionId);
         seenDirs.add(sessionDir);
-        dirMeasureJobs.push({ dir: sessionDir, anchor: `${item.transcript.size}:${item.transcript.mtimeMs}`, countSubagents: true });
+        const anchor = `${item.transcript.size}:${item.transcript.mtimeMs}|${item.subagentSignature}`;
+        dirMeasureJobs.push({ dir: sessionDir, anchor, countSubagents: true });
       } else if (item.kind === "antigravity" && item.brainDir && !item.isShell) {
         seenDirs.add(item.brainDir);
-        const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}`;
+        const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}:${item.fullTranscriptFile?.size ?? 0}:${item.fullTranscriptFile?.mtimeMs ?? 0}`;
         dirMeasureJobs.push({ dir: item.brainDir, anchor, countSubagents: false });
       }
     }
@@ -567,6 +1015,7 @@ export class Scanner {
           transcript: item.transcript,
           antigravityTranscriptPath: null,
           isShell: false,
+          embedded: false,
           sessionDir,
           sessionDirBytes,
           sessionDirNewestMs,
@@ -574,12 +1023,46 @@ export class Scanner {
           extraNewestMs: 0,
           subagentCount: subagentCount + item.legacy.length,
           legacyAgents: item.legacy,
+          claudeSubagentFiles: item.subagentFiles,
           parsed,
         };
         claudeRaw.push(catalogSession);
         sessions.set(key, catalogSession);
         const lookup = sessionIdLookupKey("claude", item.sessionId);
         bySessionId.set(lookup, [...(bySessionId.get(lookup) ?? []), key]);
+      } else if (item.kind === "claude-subagent") {
+        const key = claudeSubagentKey(item);
+        const normalized = normalizeCwd(parsed.cwd);
+        const catalogSession: CatalogSession = {
+          key,
+          provider: "claude",
+          root: item.root,
+          projectDir: item.projectDir,
+          projectKey: normalized ? `cwd:${normalized}` : `dir:claude/${item.root.id}/${item.projectDir}`,
+          projectLabel: normalized || item.projectDir,
+          projectPath: item.projectPath,
+          sessionId: item.subagentId,
+          transcript: item.transcript,
+          antigravityTranscriptPath: null,
+          isShell: false,
+          embedded: item.embedded,
+          parentKeyHint: item.parentKeyHint ?? undefined,
+          metaFile: item.metaFile ?? undefined,
+          sessionDir: null,
+          sessionDirBytes: 0,
+          sessionDirNewestMs: 0,
+          extraBytes: item.metaFile?.size ?? 0,
+          extraNewestMs: item.metaFile?.mtimeMs ?? 0,
+          subagentCount: 0,
+          legacyAgents: [],
+          parsed,
+        };
+        claudeRaw.push(catalogSession);
+        sessions.set(key, catalogSession);
+        if (!item.embedded) {
+          const lookup = sessionIdLookupKey("claude", item.subagentId);
+          bySessionId.set(lookup, [...(bySessionId.get(lookup) ?? []), key]);
+        }
       } else if (item.kind === "codex") {
         const canonicalId = parsed.sessionIds[0] && SAFE_SEGMENT.test(parsed.sessionIds[0]) ? parsed.sessionIds[0] : item.sessionId;
         let key = sessionKey(item.root.id, item.relDir, canonicalId, "codex");
@@ -601,6 +1084,7 @@ export class Scanner {
           transcript: item.transcript,
           antigravityTranscriptPath: null,
           isShell: false,
+          embedded: false,
           sessionDir: null,
           sessionDirBytes: 0,
           sessionDirNewestMs: 0,
@@ -624,10 +1108,25 @@ export class Scanner {
             brainNewestMs = measured.newestMs;
           }
         }
+        const authoritativeTx = entry.authoritativeTx ?? item.transcriptFile;
+        const previewTx = entry.previewTx ?? authoritativeTx;
+        // Never double-count transcript bytes that are already measured inside brainDir (sessionDirBytes).
         const primary: FileInfo =
-          item.dbFile ?? item.transcriptFile ?? { path: item.brainDir ?? join(item.root.real, "conversations", `${item.sessionId}.db`), size: 0, mtimeMs: brainNewestMs };
+          item.dbFile ??
+          (item.brainDir
+            ? {
+                path: authoritativeTx?.path ?? item.brainDir,
+                size: 0,
+                mtimeMs: Math.max(brainNewestMs, authoritativeTx?.mtimeMs ?? 0, previewTx?.mtimeMs ?? 0),
+              }
+            : { path: join(item.root.real, "conversations", `${item.sessionId}.db`), size: 0, mtimeMs: 0 });
         const extraBytes = (item.annotationFile?.size ?? 0) + (item.presenceFile?.size ?? 0);
-        const extraNewestMs = Math.max(item.annotationFile?.mtimeMs ?? 0, item.presenceFile?.mtimeMs ?? 0, item.transcriptFile?.mtimeMs ?? 0);
+        const extraNewestMs = Math.max(
+          item.annotationFile?.mtimeMs ?? 0,
+          item.presenceFile?.mtimeMs ?? 0,
+          authoritativeTx?.mtimeMs ?? 0,
+          previewTx?.mtimeMs ?? 0,
+        );
         const normalized = normalizeCwd(parsed.cwd);
         const fallbackLabel = item.meta?.projectId || "antigravity";
         const catalogSession: CatalogSession = {
@@ -640,13 +1139,15 @@ export class Scanner {
           projectPath: join(item.root.real, "conversations"),
           sessionId: item.sessionId,
           transcript: primary,
-          antigravityTranscriptPath: item.transcriptFile?.path ?? null,
+          antigravityTranscriptPath: authoritativeTx?.path ?? null,
+          antigravityPreviewPath: previewTx && previewTx.path !== authoritativeTx?.path ? previewTx.path : null,
           antigravityDatabase: item.dbFile ?? undefined,
           antigravityStatus: item.meta?.nativeStatus
             ? { steps: item.meta.numSteps, ...item.meta.nativeStatus }
             : undefined,
-          antigravityFallbackPreview: item.transcriptFile ? undefined : fallbackAntigravityPreview(item.history, item.meta),
+          antigravityFallbackPreview: authoritativeTx ? undefined : fallbackAntigravityPreview(item.history, item.meta),
           isShell: item.isShell,
+          embedded: false,
           sessionDir: item.brainDir,
           sessionDirBytes: brainBytes,
           sessionDirNewestMs: brainNewestMs,

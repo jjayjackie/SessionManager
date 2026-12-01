@@ -1,11 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { formatBytes } from "../shared/format";
 import type { OperationOutput } from "../shared/schema";
-import { useDeletePreview, useDeleteSessions } from "./data";
+import { ChunkedDeleteError, useDeletePreview, useDeleteSessions } from "./data";
 import { errorText } from "./format";
 import { messages } from "./messages";
 import { Banner, Button, ProviderTag } from "./ui";
@@ -15,7 +15,7 @@ interface Props {
   hostId: string;
   keys: string[] | null;
   onClose(): void;
-  onDeleted(result: OperationOutput): void;
+  onDeleted(result: OperationOutput, nextKeys?: string[] | null): void;
 }
 
 /**
@@ -26,23 +26,77 @@ interface Props {
 export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props) {
   const { t } = useTranslation(messages);
   const toast = useToast();
-  const preview = useDeletePreview(hostId, keys);
+  const [committing, setCommitting] = useState(false);
+  const [recoveryTrashIds, setRecoveryTrashIds] = useState<string[]>([]);
+  const [finalRecovery, setFinalRecovery] = useState(false);
+  const [chunkNotice, setChunkNotice] = useState<{ committed: number; remaining: number; message: string } | null>(null);
   const remove = useDeleteSessions(hostId);
+  const showingFinalRecovery = finalRecovery && recoveryTrashIds.length > 0;
+  const preview = useDeletePreview(hostId, keys, !committing && !remove.isPending && !showingFinalRecovery);
   const c = theme.colors;
   const data = preview.data;
   const deletable = useMemo(() => data?.items.filter((item) => !item.blocked) ?? [], [data?.items]);
   const blocked = useMemo(() => data?.items.filter((item) => item.blocked) ?? [], [data?.items]);
 
+  useEffect(() => {
+    setCommitting(false);
+    if (!keys) {
+      setRecoveryTrashIds([]);
+      setFinalRecovery(false);
+      setChunkNotice(null);
+    }
+  }, [keys]);
+
   async function confirm() {
+    setCommitting(true);
+    setFinalRecovery(false);
+    setChunkNotice(null);
     try {
       const result = await remove.mutateAsync(deletable.map((item) => ({ key: item.key, fingerprint: item.fingerprint })));
       const ok = result.results.filter((item) => item.ok).length;
       const failed = result.results.length - ok;
+      const partialTrashIds = result.results
+        .filter((item) => !item.ok && item.trashId)
+        .map((item) => item.trashId)
+        .filter((id): id is string => Boolean(id));
+      const mergedRecovery = [...new Set([...recoveryTrashIds, ...partialTrashIds])];
+      if (partialTrashIds.length > 0) {
+        setRecoveryTrashIds(mergedRecovery);
+        setFinalRecovery(true);
+        setCommitting(false);
+        toast.show(t("delete.partialTrashNotice", { ids: mergedRecovery.join(", ") }), { variant: "warning" });
+        onDeleted(result, keys);
+        return;
+      }
       if (!ok) toast.error(t("delete.failed"));
       else if (failed) toast.show(t("delete.partial", { ok, failed }), { variant: "warning" });
       else toast.show(t("delete.done", { count: ok }), { variant: "success" });
-      onDeleted(result);
+      if (mergedRecovery.length > 0) {
+        setFinalRecovery(true);
+        setCommitting(false);
+        onDeleted(result, keys);
+        return;
+      }
+      onDeleted(result, null);
     } catch (error) {
+      if (error instanceof ChunkedDeleteError) {
+        const committedOk = error.committed.filter((item) => item.ok).length;
+        const partialTrashIds = error.committed
+          .filter((item) => !item.ok && item.trashId)
+          .map((item) => item.trashId)
+          .filter((id): id is string => Boolean(id));
+        const remainingKeys = error.remainingKeys;
+        const message = errorText(error.causeError);
+        setChunkNotice({ committed: committedOk, remaining: remainingKeys.length, message });
+        if (partialTrashIds.length > 0) {
+          setRecoveryTrashIds((current) => [...new Set([...current, ...partialTrashIds])]);
+        }
+        setCommitting(false);
+        toast.show(t("delete.chunkInterrupted", { committed: committedOk, remaining: remainingKeys.length }), { variant: "warning" });
+        onDeleted({ results: error.committed }, remainingKeys.length > 0 ? remainingKeys : null);
+        return;
+      }
+      setCommitting(false);
       toast.error(errorText(error));
     }
   }
@@ -57,15 +111,43 @@ export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props)
       }}
     >
       <Modal.Content>
-        {preview.isPending ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <ActivityIndicator color={c.foregroundMuted} />
-            <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("delete.checking")}</Text>
+        {recoveryTrashIds.length > 0 ? (
+          <Banner theme={theme} tone="warning" text={t("delete.partialTrashNotice", { ids: recoveryTrashIds.join(", ") })} />
+        ) : null}
+        {showingFinalRecovery ? null : preview.isPending ? (
+          <View style={{ gap: 10 }}>
+            {chunkNotice ? (
+              <Banner
+                theme={theme}
+                tone="warning"
+                text={`${t("delete.chunkInterrupted", { committed: chunkNotice.committed, remaining: chunkNotice.remaining })} (${chunkNotice.message})`}
+              />
+            ) : null}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <ActivityIndicator color={c.foregroundMuted} />
+              <Text style={{ color: c.foregroundMuted, fontSize: 13 }}>{t("delete.checking")}</Text>
+            </View>
           </View>
         ) : preview.isError || !data ? (
-          <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(preview.error) })} />
+          <View style={{ gap: 10 }}>
+            {chunkNotice ? (
+              <Banner
+                theme={theme}
+                tone="warning"
+                text={`${t("delete.chunkInterrupted", { committed: chunkNotice.committed, remaining: chunkNotice.remaining })} (${chunkNotice.message})`}
+              />
+            ) : null}
+            <Banner theme={theme} tone="danger" text={t("status.error", { message: errorText(preview.error) })} />
+          </View>
         ) : (
           <View style={{ gap: 12 }}>
+            {chunkNotice ? (
+              <Banner
+                theme={theme}
+                tone="warning"
+                text={`${t("delete.chunkInterrupted", { committed: chunkNotice.committed, remaining: chunkNotice.remaining })} (${chunkNotice.message})`}
+              />
+            ) : null}
             {deletable.length ? (
               <Text style={{ color: c.foreground, fontSize: 13.5, fontWeight: "600" }}>
                 {t("delete.summary", { count: data.deletable, files: data.files, size: formatBytes(data.bytes) })}
@@ -90,7 +172,7 @@ export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props)
                     }}
                   >
                     <ProviderTag theme={theme} provider={item.provider} />
-                    <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12 }}>
+                    <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12 }}>
                       {item.title || t("list.untitled")}
                     </Text>
                     <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{formatBytes(item.bytes)}</Text>
@@ -115,9 +197,9 @@ export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props)
                         borderBottomColor: c.border,
                       }}
                     >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <ProviderTag theme={theme} provider={item.provider} />
-                        <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 12, fontWeight: "600" }}>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, fontWeight: "600" }}>
                           {item.title || item.key}
                         </Text>
                       </View>
@@ -130,16 +212,22 @@ export function DeleteDialog({ theme, hostId, keys, onClose, onDeleted }: Props)
           </View>
         )}
         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
-          <Button theme={theme} label={t("delete.cancel")} onPress={onClose} disabled={remove.isPending} />
-          <Button
-            theme={theme}
-            variant="danger"
-            icon="Trash2"
-            label={t("delete.confirm", { count: deletable.length })}
-            disabled={!deletable.length || preview.isPending}
-            busy={remove.isPending}
-            onPress={() => void confirm()}
-          />
+          {showingFinalRecovery ? (
+            <Button theme={theme} variant="primary" label={t("delete.close")} onPress={onClose} disabled={remove.isPending} />
+          ) : (
+            <>
+              <Button theme={theme} label={t("delete.cancel")} onPress={onClose} disabled={remove.isPending} />
+              <Button
+                theme={theme}
+                variant="danger"
+                icon="Trash2"
+                label={t("delete.confirm", { count: deletable.length })}
+                disabled={!deletable.length || preview.isPending || preview.isFetching}
+                busy={remove.isPending}
+                onPress={() => void confirm()}
+              />
+            </>
+          )}
         </View>
       </Modal.Content>
     </Modal>

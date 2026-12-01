@@ -1,7 +1,8 @@
 import { createReadStream } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat, open, readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { clip } from "../shared/format";
+import type { SessionRelation } from "../shared/schema";
 
 /**
  * Reads one Claude Code JSONL transcript in a single streaming pass. Unknown record types are
@@ -35,6 +36,25 @@ export interface ParsedTranscript {
   duplicateUuids: number;
   /** Lowercased title, prompts, and assistant replies, capped at MAX_SEARCH_TEXT. */
   searchText: string;
+  /** Parent session ID (same provider) when this transcript belongs to a child/swarm/subagent/fork. */
+  parentSessionId: string;
+  /** True when `parentSessionId` came from explicit provider metadata or an explicit assignment header (false for weak transcript heuristics). */
+  parentExplicit: boolean;
+  /** Relationship to the parent session when linked. */
+  relation: SessionRelation | null;
+  /** Subagent or swarm worker role/nickname. */
+  agentRole: string;
+  /** Swarm or group identifier when recorded. */
+  swarmId: string;
+  /** Nesting depth (0 for top-level sessions, 1+ for child sessions). */
+  nestingDepth: number;
+}
+
+export interface ClaudeSubagentMeta {
+  agentType: string;
+  description: string;
+  model: string;
+  spawnDepth: number;
 }
 
 function str(value: unknown): string {
@@ -88,7 +108,34 @@ export function emptyTranscript(): ParsedTranscript {
     sessionIds: [], cwd: "", gitBranch: "", version: "", models: [], customTitle: "", aiTitle: "", summary: "",
     lastPrompt: "", firstPrompt: "", userMessages: 0, assistantMessages: 0, startedAt: null, endedAt: null,
     badLines: 0, lines: 0, sidechainOnly: false, uuids: new Set(), duplicateUuids: 0, searchText: "",
+    parentSessionId: "", parentExplicit: false, relation: null, agentRole: "", swarmId: "", nestingDepth: 0,
   };
+}
+
+/** Reads optional sibling `agent-<id>.meta.json` emitted by Claude Code for subagents. */
+export async function readClaudeSubagentMeta(jsonlPath: string): Promise<ClaudeSubagentMeta | null> {
+  if (!jsonlPath.endsWith(".jsonl")) return null;
+  const metaPath = `${jsonlPath.slice(0, -6)}.meta.json`;
+  try {
+    const stat = await lstat(metaPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const raw: unknown = JSON.parse(await readFile(metaPath, "utf8"));
+    const o = object(raw);
+    const agentType = str(o.agentType).trim();
+    const description = str(o.description).trim();
+    const model = str(o.pickedEffortModel).trim() || str(o.model).trim();
+    const spawnDepth = typeof o.spawnDepth === "number" && Number.isInteger(o.spawnDepth) && o.spawnDepth > 0 ? o.spawnDepth : 1;
+    if (!agentType && !description && !model) return null;
+    return { agentType, description, model, spawnDepth };
+  } catch {
+    return null;
+  }
+}
+
+export interface SubagentFinishOptions {
+  parentSessionId?: string;
+  fallbackAgentId?: string;
+  meta?: ClaudeSubagentMeta | null;
 }
 
 /** Feeds one parsed JSON record into the accumulator. Exported for tests. */
@@ -99,6 +146,9 @@ export class TranscriptAccumulator {
   private readonly search = new SearchBuffer();
   private messages = 0;
   private sidechainMessages = 0;
+  private sidechainFirstPrompt = "";
+  private agentId = "";
+  private slug = "";
 
   line(raw: string): void {
     if (!raw.trim()) return;
@@ -120,6 +170,8 @@ export class TranscriptAccumulator {
     const type = str(o.type);
     const sessionId = str(o.sessionId);
     if (sessionId) this.sessionIds.add(sessionId);
+    if (!this.agentId && str(o.agentId)) this.agentId = str(o.agentId);
+    if (!this.slug && str(o.slug)) this.slug = str(o.slug);
     if (!r.cwd && str(o.cwd)) r.cwd = str(o.cwd);
     if (str(o.gitBranch)) r.gitBranch = str(o.gitBranch);
     if (str(o.version)) r.version = str(o.version);
@@ -163,6 +215,7 @@ export class TranscriptAccumulator {
       r.userMessages += 1;
       if (!isSyntheticPrompt(text)) {
         if (!r.firstPrompt && o.isSidechain !== true) r.firstPrompt = clip(text, MAX_PROMPT);
+        else if (!this.sidechainFirstPrompt && o.isSidechain === true) this.sidechainFirstPrompt = clip(text, MAX_PROMPT);
         this.search.add(text);
       }
       return;
@@ -173,18 +226,31 @@ export class TranscriptAccumulator {
     this.search.add(text);
   }
 
-  finish(): ParsedTranscript {
+  finish(subagent?: SubagentFinishOptions): ParsedTranscript {
     const r = this.result;
     r.sessionIds = [...this.sessionIds];
     r.models = [...this.models].sort();
     r.sidechainOnly = this.messages > 0 && this.sidechainMessages === this.messages;
+    if (subagent) {
+      if (!r.firstPrompt && this.sidechainFirstPrompt) r.firstPrompt = this.sidechainFirstPrompt;
+      r.parentSessionId = subagent.parentSessionId || r.sessionIds[0] || "";
+      r.parentExplicit = Boolean(r.parentSessionId);
+      r.relation = "subagent";
+      r.nestingDepth = subagent.meta?.spawnDepth && subagent.meta.spawnDepth > 0 ? subagent.meta.spawnDepth : 1;
+      if (subagent.meta?.description && !r.summary) r.summary = clip(subagent.meta.description, MAX_PROMPT);
+      r.agentRole = subagent.meta?.agentType || this.slug || this.agentId || subagent.fallbackAgentId || "";
+      if (subagent.meta?.model && r.models.length === 0) r.models = [subagent.meta.model];
+      this.search.add([r.agentRole, this.agentId, this.slug, subagent.fallbackAgentId ?? "", subagent.meta?.description ?? ""].filter(Boolean).join("\n"));
+    } else if (r.sidechainOnly && !r.firstPrompt && this.sidechainFirstPrompt) {
+      r.firstPrompt = this.sidechainFirstPrompt;
+    }
     this.search.add([r.customTitle, r.aiTitle, r.summary, r.lastPrompt].filter(Boolean).join("\n"));
     r.searchText = this.search.toString();
     return r;
   }
 }
 
-export async function parseTranscript(path: string): Promise<ParsedTranscript> {
+export async function parseTranscript(path: string, subagent?: SubagentFinishOptions): Promise<ParsedTranscript> {
   const accumulator = new TranscriptAccumulator();
   const stream = createReadStream(path, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
@@ -194,7 +260,7 @@ export async function parseTranscript(path: string): Promise<ParsedTranscript> {
     lines.close();
     stream.destroy();
   }
-  return accumulator.finish();
+  return accumulator.finish(subagent);
 }
 
 /** The `sessionId` of the first record that has one; used to attach legacy `agent-*.jsonl` files. */
@@ -224,7 +290,7 @@ export interface PreviewMessage {
 }
 
 /** The first and last few conversational messages, for the details pane. */
-export async function readPreview(path: string, head = 4, tail = 4, max = 600): Promise<PreviewMessage[]> {
+export async function readPreview(path: string, head = 4, tail = 4, max = 600, includeSidechain = false): Promise<PreviewMessage[]> {
   const first: PreviewMessage[] = [];
   const last: PreviewMessage[] = [];
   const stream = createReadStream(path, { encoding: "utf8" });
@@ -239,7 +305,7 @@ export async function readPreview(path: string, head = 4, tail = 4, max = 600): 
       } catch {
         continue;
       }
-      if ((o.type !== "user" && o.type !== "assistant") || o.isMeta === true || o.isSidechain === true) continue;
+      if ((o.type !== "user" && o.type !== "assistant") || o.isMeta === true || (!includeSidechain && o.isSidechain === true)) continue;
       const text = messageText(object(o.message).content);
       if (!text || (o.type === "user" && isSyntheticPrompt(text))) continue;
       const role: PreviewMessage["role"] = o.type === "user" ? "user" : "assistant";
