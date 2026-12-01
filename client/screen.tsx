@@ -15,6 +15,7 @@ import {
   type OriginFilter,
   type ProjectSummary,
   type ProviderFilter,
+  type ProviderId,
   type SortKey,
   type StateFilter,
 } from "../shared/schema";
@@ -170,6 +171,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [usageSessionKey, setUsageSessionKey] = useState<string | null>(null);
   const [usageSessionTitle, setUsageSessionTitle] = useState<string | null>(null);
+  const [usageSessionProvider, setUsageSessionProvider] = useState<ProviderId | null>(null);
   const [deleteKeys, setDeleteKeys] = useState<string[] | null>(null);
   const [width, setWidth] = useState(0);
 
@@ -178,6 +180,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
       if (paramTab === "usage") {
         setUsageSessionKey(null);
         setUsageSessionTitle(null);
+        setUsageSessionProvider(null);
       }
       setTab(paramTab);
     }
@@ -280,17 +283,20 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     if (next === "usage") {
       setUsageSessionKey(null);
       setUsageSessionTitle(null);
+      setUsageSessionProvider(null);
     }
     setTab(next);
   }, []);
-  const openUsageForSession = useCallback((sessionKey: string, sessionTitle?: string) => {
+  const openUsageForSession = useCallback((sessionKey: string, sessionTitle?: string, sessionProvider?: ProviderId) => {
     setUsageSessionKey(sessionKey);
     setUsageSessionTitle(sessionTitle?.trim() || null);
+    setUsageSessionProvider(sessionProvider ?? null);
     setTab("usage");
   }, []);
   const clearUsageSession = useCallback(() => {
     setUsageSessionKey(null);
     setUsageSessionTitle(null);
+    setUsageSessionProvider(null);
   }, []);
   const openSessionFromUsage = useCallback((sessionKey: string) => {
     setActiveKey(sessionKey);
@@ -693,6 +699,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           mode={mode}
           sessionFilterKey={usageSessionKey}
           sessionFilterTitle={usageSessionTitle}
+          sessionFilterProvider={usageSessionProvider}
           onClearSessionFilter={clearUsageSession}
           onOpenSession={openSessionFromUsage}
         />

@@ -3,7 +3,7 @@ import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Modal as NativeModal, Pressable, Text, View, useWindowDimensions, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
-import { ALL_PROVIDERS_ACCENT, PROVIDER_BRAND } from "./icons/brands";
+import { PROVIDER_BRAND } from "./icons/brands";
 
 /**
  * Clean industrial React Native primitives styled with Paseo theme tokens and official provider
@@ -31,9 +31,151 @@ export function providerBrandColor(provider: ProviderId): string {
   return PROVIDER_BRAND[provider].color;
 }
 
-/** Returns the active provider's brand color when scoped to one agent, or the distinct unified accent for "all". */
-export function activeAccentColor(_theme: PluginTheme, provider: ProviderFilter): string {
-  return provider === "all" ? ALL_PROVIDERS_ACCENT : providerBrandColor(provider);
+interface RgbaColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+function parseRgbaColor(color: string): RgbaColor | null {
+  const trimmed = color.trim();
+  const hex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.exec(trimmed);
+  if (hex) {
+    const raw = hex[1];
+    if (raw.length === 3 || raw.length === 4) {
+      const a = raw.length === 4 ? parseInt(raw[3] + raw[3], 16) / 255 : 1;
+      return {
+        r: parseInt(raw[0] + raw[0], 16),
+        g: parseInt(raw[1] + raw[1], 16),
+        b: parseInt(raw[2] + raw[2], 16),
+        a,
+      };
+    }
+    const a = raw.length === 8 ? parseInt(raw.slice(6, 8), 16) / 255 : 1;
+    return {
+      r: parseInt(raw.slice(0, 2), 16),
+      g: parseInt(raw.slice(2, 4), 16),
+      b: parseInt(raw.slice(4, 6), 16),
+      a,
+    };
+  }
+  const rgb =
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*(?:\.\d+)?)(%?))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (rgb) {
+    const r = Number(rgb[1]);
+    const g = Number(rgb[2]);
+    const b = Number(rgb[3]);
+    let a = 1;
+    if (rgb[4] !== undefined && rgb[4] !== "") {
+      const rawA = Number(rgb[4]);
+      if (!Number.isFinite(rawA)) return null;
+      a = rgb[5] === "%" ? rawA / 100 : rawA;
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) return null;
+    return {
+      r: Math.max(0, Math.min(255, r)),
+      g: Math.max(0, Math.min(255, g)),
+      b: Math.max(0, Math.min(255, b)),
+      a: Math.max(0, Math.min(1, a)),
+    };
+  }
+  return null;
+}
+
+function compositeOver(fg: RgbaColor, bg: RgbaColor): [number, number, number] {
+  const alpha = Math.max(0, Math.min(1, fg.a));
+  return [
+    fg.r * alpha + bg.r * (1 - alpha),
+    fg.g * alpha + bg.g * (1 - alpha),
+    fg.b * alpha + bg.b * (1 - alpha),
+  ];
+}
+
+function relativeLuminance(rgb: [number, number, number]): number {
+  const lin = (channel: number) => {
+    const s = Math.max(0, Math.min(255, channel)) / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+}
+
+function contrastRatio(a: [number, number, number], b: [number, number, number]): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+const WCAG_AA_TEXT_RATIO = 4.5;
+
+function bestInkForOpaqueFill(theme: PluginTheme, fill: string): { color: string; ratio: number } | null {
+  const fillRgba = parseRgbaColor(fill);
+  if (!fillRgba || fillRgba.a < 0.999) return null;
+  const fillRgb: [number, number, number] = [fillRgba.r, fillRgba.g, fillRgba.b];
+  const c = theme.colors;
+  const candidates = [c.surface0, c.foreground, c.accentForeground];
+  let bestColor: string | null = null;
+  let bestRatio = -1;
+  for (const candidate of candidates) {
+    const parsed = parseRgbaColor(candidate);
+    if (!parsed) continue;
+    const effectiveRgb = parsed.a < 0.999 ? compositeOver(parsed, fillRgba) : ([parsed.r, parsed.g, parsed.b] as [number, number, number]);
+    const score = contrastRatio(fillRgb, effectiveRgb);
+    if (score > bestRatio) {
+      bestRatio = score;
+      bestColor = candidate;
+    }
+  }
+  return bestColor ? { color: bestColor, ratio: bestRatio } : null;
+}
+
+/**
+ * Resolves a WCAG AA (>= 4.5:1) solid fill + foreground ink pair for buttons, checkboxes, and
+ * selected calendar endpoints. When a theme preset cannot achieve 4.5:1 on a brand fill (e.g.,
+ * mid-dark surface0 presets), falls back to a passing high-contrast theme fill while preserving
+ * `preferredFill` as `borderColor`.
+ */
+export function accessibleFillPair(
+  theme: PluginTheme,
+  preferredFill: string,
+): { backgroundColor: string; inkColor: string; borderColor: string } {
+  const c = theme.colors;
+  const primary = bestInkForOpaqueFill(theme, preferredFill);
+  if (primary && primary.ratio >= WCAG_AA_TEXT_RATIO) {
+    return { backgroundColor: preferredFill, inkColor: primary.color, borderColor: preferredFill };
+  }
+  for (const fallbackFill of [c.foreground, c.accent, c.surface2]) {
+    const res = bestInkForOpaqueFill(theme, fallbackFill);
+    if (res && res.ratio >= WCAG_AA_TEXT_RATIO) {
+      return { backgroundColor: fallbackFill, inkColor: res.color, borderColor: preferredFill };
+    }
+  }
+  return {
+    backgroundColor: preferredFill,
+    inkColor: primary?.color ?? (preferredFill === c.foreground ? c.surface0 : c.accentForeground),
+    borderColor: preferredFill,
+  };
+}
+
+/** Picks the highest-contrast Paseo theme ink against `fill`. */
+export function contrastInkForFill(theme: PluginTheme, fill: string): string {
+  return accessibleFillPair(theme, fill).inkColor;
+}
+
+/**
+ * Returns the active provider's official brand color when scoped to one agent, or calm
+ * architectural monochrome (`theme.colors.foreground`) in the unified "All" view so multi-agent
+ * chrome never collides with a provider hue or introduces a competing fourth accent color.
+ */
+export function activeAccentColor(theme: PluginTheme, provider: ProviderFilter): string {
+  return provider === "all" ? theme.colors.foreground : providerBrandColor(provider);
+}
+
+/** High-contrast ink color paired with filled controls colored by `activeAccentColor`. */
+export function activeAccentForeground(theme: PluginTheme, provider: ProviderFilter): string {
+  return accessibleFillPair(theme, activeAccentColor(theme, provider)).inkColor;
 }
 
 /** Renders the official SVG brand logo for Claude Code, Codex, or Antigravity. */
@@ -381,7 +523,7 @@ export function Select<V extends string>({
         <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1, minWidth: 0 }}>
           {shownText}
         </Text>
-        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? accent : c.foregroundMuted} />
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? c.foreground : c.foregroundMuted} />
       </Pressable>
       <NativeModal visible={open} transparent animationType="none" onRequestClose={() => setOpen(false)}>
         <View style={{ flex: 1 }}>
@@ -460,6 +602,8 @@ export function Select<V extends string>({
                       paddingHorizontal: 9,
                       paddingVertical: 7,
                       borderRadius: 4,
+                      borderLeftWidth: 2.5,
+                      borderLeftColor: active ? accent : "transparent",
                       backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
                       minWidth: 0,
                       overflow: "hidden",
@@ -475,7 +619,7 @@ export function Select<V extends string>({
                         </Text>
                       ) : null}
                     </View>
-                    {active ? <Icon name="Check" size={14} color={accent} /> : null}
+                    {active ? <Icon name="Check" size={14} color={c.foreground} /> : null}
                   </Pressable>
                 );
               })}
@@ -772,10 +916,29 @@ export const ProviderBar = memo(function ProviderBar({
             borderWidth: 1,
             borderColor: allActive ? c.border : "transparent",
             borderBottomWidth: allActive ? 2 : 1,
-            borderBottomColor: allActive ? ALL_PROVIDERS_ACCENT : "transparent",
+            borderBottomColor: allActive ? c.foreground : "transparent",
           })}
         >
-          <Icon name="Layers" size={13} color={allActive ? ALL_PROVIDERS_ACCENT : c.foregroundMuted} />
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 2.5,
+              opacity: allActive ? 1 : 0.72,
+            }}
+          >
+            {PROVIDERS.map((p) => (
+              <View
+                key={p}
+                style={{
+                  width: 4.5,
+                  height: 4.5,
+                  borderRadius: 2.25,
+                  backgroundColor: providerBrandColor(p),
+                }}
+              />
+            ))}
+          </View>
           <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: allActive ? "700" : "500" }}>{labels.all}</Text>
           <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{total}</Text>
         </Pressable>

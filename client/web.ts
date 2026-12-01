@@ -1,12 +1,69 @@
+import { Platform, type PressableProps, type ViewProps, type ViewStyle } from "react-native";
+
 /**
- * Guarded browser-storage adapter for web and desktop Paseo clients. On React Native mobile
- * where `localStorage` is absent, every helper degrades cleanly to a no-op while in-memory Maps
- * still preserve state across screen switches.
+ * Guarded browser-storage and WAI-ARIA web-accessibility adapters for web and desktop Paseo
+ * clients. On React Native mobile where browser globals or web ARIA props are absent, every
+ * helper degrades cleanly without runtime warnings.
  */
 
 interface WebStorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+}
+
+export interface WebKeyEvent {
+  key?: string;
+  preventDefault?: () => void;
+}
+
+export function webTabProps(opts: {
+  id: string;
+  controls: string;
+  selected: boolean;
+  onKeyDown: (event: WebKeyEvent) => void;
+}): Partial<PressableProps> {
+  if (Platform.OS !== "web") {
+    return { id: opts.id };
+  }
+  return {
+    id: opts.id,
+    tabIndex: opts.selected ? 0 : -1,
+    "aria-selected": opts.selected,
+    "aria-controls": opts.controls,
+    onKeyDown: opts.onKeyDown,
+  } as unknown as Partial<PressableProps>;
+}
+
+export function webTabPanelProps(opts: { id: string; labelledBy: string }): Partial<ViewProps> {
+  if (Platform.OS !== "web") {
+    return { id: opts.id };
+  }
+  return {
+    id: opts.id,
+    role: "tabpanel",
+    "aria-labelledby": opts.labelledBy,
+    tabIndex: 0,
+  } as unknown as Partial<ViewProps>;
+}
+
+export function webScrollRegionProps(label?: string): Partial<ViewProps> {
+  if (Platform.OS !== "web") {
+    return {};
+  }
+  return {
+    tabIndex: 0,
+    ...(label ? { role: "region", "aria-label": label } : {}),
+  } as unknown as Partial<ViewProps>;
+}
+
+/** Reserves a stable horizontal scrollbar gutter on Web/Desktop so hover readout changes never shift plots. */
+export const webHorizontalScrollStyle: ViewStyle =
+  Platform.OS === "web" ? ({ overflowX: "scroll" } as unknown as ViewStyle) : {};
+
+export function focusElement(node: unknown): void {
+  if (node && typeof (node as { focus?: () => void }).focus === "function") {
+    (node as { focus: () => void }).focus();
+  }
 }
 
 function getStorage(): WebStorageLike | null {
