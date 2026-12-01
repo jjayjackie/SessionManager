@@ -4,7 +4,7 @@
 
 # SessionManager
 
-**Manage native Claude Code, Codex, and Antigravity sessions, usage analytics, live `/context` & `/status` telemetry, Skills, MCP servers, and agent plugins from [Paseo](https://paseo.sh).**
+**Manage native Claude Code, Codex, and Antigravity sessions, subagent & swarm trees, usage analytics & heatmaps, live `/context` & `/status` telemetry, Skills, MCP servers, and agent plugins from [Paseo](https://paseo.sh).**
 
 English · [简体中文](./README.zh-CN.md)
 
@@ -15,32 +15,46 @@ English · [简体中文](./README.zh-CN.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/screenshots/sessions-en-dark.png">
-  <img alt="SessionManager industrial workbench: projects on the left, multi-agent sessions in the middle, technical inspector on the right" src="./assets/screenshots/sessions-en-light.png" width="100%">
+  <img alt="SessionManager workbench: unified projects, expandable parent-child swarm/subagent session trees, and live /context & /status inspector" src="./assets/screenshots/sessions-en-light.png" width="100%">
 </picture>
 
-<sub>Preview with sample data.</sub>
+<sub>Sessions workbench with expandable parent–subagent trees and live <code>/context</code> &amp; <code>/status</code> telemetry (sample data).</sub>
 
 </div>
 
 ## Features
 
-- 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including sessions started outside Paseo and aborted zero-step Antigravity turns recovered from `history.jsonl`.
-- 📊 **Multi-agent Usage Analytics (`Usage`)**: aggregates deduplicated requests, tokens, cache hit rate, static reference API cost, interactive Bar / By-App Stacked trend charts, model & app distributions, and paginated `Request logs` / `Vendors` / `Models` / `Projects` drill-downs strictly from local session logs.
-- 🧭 **Live & Historical `/context` · `/status` Telemetry**: inspects context window composition, Antigravity multi-orchestrator model contexts, `tok/s` speed sparklines, TTFT & model/tool timing, local rate-limit snapshots, and compaction/status timelines without ever reading credentials or querying external billing APIs.
-- 🎛️ **Skills, MCP & Agent Plugin Manager**: toggle native **Skills**, **MCP servers**, and **agent Plugins** across Claude Code, Codex, and Antigravity (Paseo's own plugins remain Paseo-managed and are never touched), with automatic `0600` pre-write snapshots, one-click rollback, comment-preserving TOML editing, and strict server-side secret redaction.
-- 🗂️ **Unified project grouping**: merges sessions from all three agents that share the same working directory, with per-provider indicators and instant provider tabs (`All` · `Claude Code` · `Codex` · `Antigravity`).
-- 🔎 **Fast search & filtering**: full-text search across titles, prompts, replies, paths, branches, and session IDs; filter by status, health, origin, and optional unstarted Antigravity shells; sort and paginate.
-- 🏭 **Clean industrial UI**: built strictly with Paseo theme tokens (`surface0`/`1`/`2`, `border`, `accent`, status tones) in light and dark modes, with a telemetry bar, structured 2×2 metric cards, monospace spec sheet, and responsive desktop/mobile layouts.
+- 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including native CLI sessions started outside Paseo and aborted zero-step Antigravity turns recovered from `history.jsonl`.
+- 🌳 **Parent ↔ Subagent & Swarm Session Trees**: automatically nests Antigravity swarm workers, Claude Code subagents (`<sessionId>/subagents/` & legacy `agent-*.jsonl`), and Codex spawned/forked child threads under their parent coordinator sessions with expandable inline rows, search-match auto-expansion, orphan preservation, cycle protection, and zero double-counting of disk usage or telemetry.
+- 📊 **Multi-agent Usage Analytics & GitHub-Style Heatmap (`Usage`)**: aggregates deduplicated requests, tokens, cache hit rate, official static reference API pricing (Claude, Codex, Antigravity + custom gateways), and per-request TTFT / `tok/s` speed strictly from local logs — featuring an anchored **Date-Time Range Picker** (presets, calendar, DST-safe bounds, live `End follows current time`), smart automatic bucketing (`≤24h` hourly, `>24h` daily, `All time` → responsive full-width **Activity Heatmap** with multi-year tabs), aligned Bar / By-App Stacked trend charts, and bounded `Request logs` / `Vendors` / `Models` / `Projects` drill-downs.
+- 🧭 **Live & Historical `/context` · `/status` Telemetry**: inspects 10-category context window breakdowns, Antigravity multi-orchestrator contexts, `tok/s` speed sparklines with stable request identity, TTFT & model/tool timing, local rate-limit snapshots, and compaction/status timelines without ever reading credentials or querying external billing APIs.
+- 🎛️ **Skills, MCP & Agent Plugin Manager (`Extensions`)**: toggle native **Skills**, **MCP servers**, and **agent Plugins** across Claude Code, Codex, and Antigravity (Paseo's own plugins remain Paseo-managed and are never touched), with automatic `0600` pre-write snapshots, one-click rollback, comment-preserving TOML editing, and strict server-side secret redaction.
+- 🎨 **Distinct Four-Way Provider Theming**: crisp Paseo industrial UI in light and dark modes with non-colliding view accents — **All** (violet `#8B5CF6`), **Claude Code** (terracotta `#D97757`), **Codex** (emerald `#10A37F`), and **Antigravity** (cobalt `#4285F4`) — plus anchored dropdowns and bounded single-line truncation for long prompts.
+- 🗂️ **Unified project grouping & fast search**: merges sessions sharing a working directory across all three engines, inherits live ancestor project paths for workers, searches across titles, prompts, replies, roles, paths, branches, and IDs, and supports revision-checked bulk selection.
 - 📋 **One-tap resume**: copies the exact native CLI resume command (`claude --resume`, `codex resume`, or `agy --conversation`) with safe shell quoting and custom config directory env vars when needed.
-- 🗑️ **Safe recoverable delete**: two-step preview with SHA-256 file fingerprint verification, per-host trash with byte-identical restore, permanent purge, and automatic resume-index synchronization.
+- 🗑️ **Atomic recoverable Trash**: two-step preview with SHA-256 file fingerprint verification, per-host trash with atomic no-overwrite staging, `O_NOFOLLOW | O_NONBLOCK` integrity checks, byte-identical restore, partial-batch recovery notices, permanent purge, and resume-index synchronization.
 - 🛡️ **Live session protection**: skips sessions held by a live Claude Code PID, an open Antigravity SQLite WAL, a running Paseo agent, or writes within the last 90 s.
 - 🌐 **Multi-host native**: every scan, preview, delete, and restore executes on the selected Paseo host's daemon via official plugin RPC.
+
+## Visual Tour
+
+### Usage Analytics, Activity Heatmap & Date-Time Range Picker
+
+<img alt="SessionManager Usage tab: KPI cards, responsive GitHub-style all-time Activity Heatmap, anchored Date-Time Range Picker, aligned stacked trend chart, and bounded Request Logs" src="./assets/screenshots/usage-en-dark.png" width="100%">
+
+<sub>Unified <code>All</code> view with distinct violet accent, responsive full-width activity heatmap, interactive date-time range picker, aligned stacked trend chart, and bounded request logs (sample data).</sub>
+
+### Skills, MCP Servers & Native Agent Plugins
+
+<img alt="SessionManager Extensions tab: unified Skills, MCP servers, and agent plugins toggle workbench with redacted config inspector and 0600 pre-write snapshots" src="./assets/screenshots/extensions-en-dark.png" width="100%">
+
+<sub>Unified Skills, MCP, and Plugins manager with comment-preserving TOML editing, server-side secret redaction, and automatic <code>0600</code> snapshots (sample data).</sub>
 
 ## Supported agents
 
 | Agent | Discovered directories | Resume command | Moved to trash (Sessions) | Managed configs (Extensions) | Never touched |
 | --- | --- | --- | --- | --- | --- |
-| **Claude Code** | `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude.json`, Paseo provider profiles | `claude --resume <id>` | `projects/<dir>/<id>.jsonl`, `<id>/`, legacy `agent-*.jsonl`, per-ID `todos/`, `file-history/`, `session-env/`, `debug/`, `tasks/`¹ | `settings.json` / `.claude/settings*.json` (`enabledPlugins`, `disabledMcpjsonServers`, `permissions.deny`), `~/.claude.json` (`projects[cwd].disabledMcpServers`, reversible `0600` top-level MCP stash), reversible global skill stash | Credentials (`.credentials.json`), `history.jsonl`, `CLAUDE.md`, `memory/`, source code, Paseo plugins |
+| **Claude Code** | `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude.json`, Paseo provider profiles | `claude --resume <id>` | `projects/<dir>/<id>.jsonl`, `<id>/` (incl. `subagents/`), legacy `agent-*.jsonl`, per-ID `todos/`, `file-history/`, `session-env/`, `debug/`, `tasks/`¹ | `settings.json` / `.claude/settings*.json` (`enabledPlugins`, `disabledMcpjsonServers`, `permissions.deny`), `~/.claude.json` (`projects[cwd].disabledMcpServers`, reversible `0600` top-level MCP stash), reversible global skill stash | Credentials (`.credentials.json`), `history.jsonl`, `CLAUDE.md`, `memory/`, source code, Paseo plugins |
 | **Codex** | `$CODEX_HOME`, `~/.codex`, Paseo provider profiles | `codex resume <id>` | `sessions/.../rollout-...-<id>.jsonl`, `archived_sessions/rollout-...`, per-ID `tui-thread-reference-capabilities/`, `shell_snapshots/`¹ | Comment-preserving `config.toml` (`[[skills.config]]`, `[mcp_servers.<name>].enabled`, `[plugins."<id>"].enabled`) | `auth.json`, `history.jsonl`, `state_*.sqlite`, `models_cache.json`, source code, Paseo plugins |
 | **Antigravity** | `$ANTIGRAVITY_DATA_DIR`, `$ANTIGRAVITY_CLI_DIR`, `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`, `~/.gemini/config`, Paseo provider profiles | `agy --conversation <id>` | `conversations/<id>.db` (+ `-wal`/`-shm`), `brain/<id>/`, `annotations/<id>.pbtxt`, `presence/<id>.lock` | `~/.gemini/config/config.json` (`plugins.<dir>.enabled`), `mcp_config.json` (`disabled`), `skills.json` (`exclude`), reversible global skill stash | `settings.json`, `builtin/skills/`, `bin/`, `history.jsonl`, `conversation_summaries.db`, auth cache, source code, Paseo plugins |
 
@@ -62,9 +76,9 @@ Then open **SessionManager** in the sidebar, or press <kbd>⌘K</kbd> / <kbd>Ctr
 
 ```bash
 curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.2/session-manager-0.4.2.tar.gz
+curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.3/session-manager-0.4.3.tar.gz
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.2.tar.gz -C ~/paseo-plugins
+mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.3.tar.gz -C ~/paseo-plugins
 paseo plugin install ~/paseo-plugins/session-manager
 paseo plugin ls   # should report "running"
 ```
@@ -81,11 +95,11 @@ flowchart LR
   C -- no --> E[Confirm]
   E --> F{Changed since preview?}
   F -- yes --> D
-  F -- no --> G[Moved to trash<br/>resume index synced]
-  G --> H[Restore] & I[Delete permanently]
+  F -- no --> G[Atomic claim & move to trash<br/>resume index synced]
+  G --> H[Verified restore] & I[Delete permanently]
 ```
 
-The trash is stored on the same host in `$PASEO_HOME/plugin-data/session-manager/trash/`. Paths are checked against a fixed per-provider allowlist, symbolic links are never followed, and only one mutation runs at a time per host.
+The trash is stored on the same host in `$PASEO_HOME/plugin-data/session-manager/trash/`. Paths are checked against a fixed per-provider allowlist, symbolic links are never followed (`O_NOFOLLOW | O_NONBLOCK`), manifests publish atomically with inventory checksums, and only one mutation runs at a time per host.
 
 ## Multiple hosts
 
