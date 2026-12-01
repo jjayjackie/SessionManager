@@ -340,7 +340,7 @@ export function formatCompactRangeSummary(
   const fullDayPair =
     !hasExplicitOffset &&
     (!s.hasTime || (s.hour === 0 && s.minute === 0)) &&
-    (!e.hasTime || (e.hour === 23 && e.minute === 59));
+    !e.hasTime;
   const includeTime = hasExplicitOffset || (!fullDayPair && (s.hasTime || e.hasTime));
   return `${fmt(s, includeYear, includeTime)} ~ ${fmt(e, includeYear, includeTime)}`;
 }

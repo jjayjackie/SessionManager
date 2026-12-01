@@ -527,6 +527,13 @@
       "bar": "Bars",
       "stacked": "By app"
     },
+    "chart": {
+      "prevBucket": "Previous interval",
+      "nextBucket": "Next interval",
+      "omittedGaps": "Dashed dividers mark omitted inactive periods",
+      "gapBefore": "after an omitted inactive period",
+      "gapAfter": "followed by an omitted inactive period"
+    },
     "showBreakdown": "Show token & latency details",
     "hideBreakdown": "Hide details",
     "emptyChart": "No timestamped usage records in the selected time range.",

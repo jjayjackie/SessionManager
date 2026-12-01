@@ -148,7 +148,9 @@ function requestRange(query: UsageQuery, now: number, calendar: ReturnType<typeo
 function resolveAutoGranularity(range: UsageQuery["range"], start: number | null, end: number): UsageOutput["resolvedGranularity"] {
   if (range === "today" || range === "24h") return "hour";
   if (range === "custom") {
-    return start !== null && end - start <= DAY ? "hour" : "day";
+    if (start !== null && end - start <= DAY) return "hour";
+    if (start !== null && end - start > 995 * DAY) return "week";
+    return "day";
   }
   return "day";
 }

@@ -505,6 +505,13 @@
       "bar": "柱状",
       "stacked": "按应用堆叠"
     },
+    "chart": {
+      "prevBucket": "上一时段",
+      "nextBucket": "下一时段",
+      "omittedGaps": "虚线分隔处已省略无数据时段",
+      "gapBefore": "前有已省略的无数据时段",
+      "gapAfter": "后有已省略的无数据时段"
+    },
     "showBreakdown": "展开 Token 与延迟明细",
     "hideBreakdown": "收起明细",
     "emptyChart": "所选时间范围内暂无带时间戳的用量记录。",

@@ -745,12 +745,14 @@ export function UsageView({
     range === "custom"
       ? (dateRange.followNow ? Date.now() : Date.parse(dateRange.endIso)) - Date.parse(dateRange.startIso)
       : Number.NaN;
-  const fallbackGranularity: "hour" | "day" =
+  const fallbackGranularity: "hour" | "day" | "week" =
     range === "today" || range === "24h"
       ? "hour"
       : range === "custom" && Number.isFinite(customSpanMs) && customSpanMs <= 86_400_000
         ? "hour"
-        : "day";
+        : range === "custom" && Number.isFinite(customSpanMs) && customSpanMs > 995 * 86_400_000
+          ? "week"
+          : "day";
   const resolvedGranularity = scopedData?.resolvedGranularity ?? fallbackGranularity;
   const isMultiProviderScope = provider === "all" && !sessionFilterKey;
   const canStackMetric = metric === "cost" || metric === "requests" || metric === "tokens";
@@ -773,10 +775,30 @@ export function UsageView({
   }, [range, scopedData?.rangeEndIso, scopedData?.rangeStartIso]);
 
   const trendItems = useMemo<TrendBarItem[]>(() => {
-    if (!scopedData?.buckets.length) return [];
+    const buckets = scopedData?.buckets;
+    if (!buckets?.length) return [];
     const shortHour = resolvedGranularity === "hour" && (range === "today" || range === "24h" || (range === "custom" && !multiDayWindow));
-    return scopedData.buckets.map((b) => {
-      const axisLabel = shortHour ? b.label.slice(11, 16) : b.label.slice(5);
+    const spansMultipleYears =
+      resolvedGranularity !== "hour" &&
+      buckets.length > 1 &&
+      buckets[0].label.slice(0, 4) !== buckets[buckets.length - 1].label.slice(0, 4);
+    const rangeStartMs = scopedData?.rangeStartIso ? Date.parse(scopedData.rangeStartIso) : Number.NaN;
+    const rangeEndMs = scopedData?.rangeEndIso ? Date.parse(scopedData.rangeEndIso) : Number.NaN;
+    let prevYear = "";
+    return buckets.map((b, idx) => {
+      const year = b.label.slice(0, 4);
+      const isYearBoundary = spansMultipleYears && (idx === 0 || idx === buckets.length - 1 || (prevYear !== "" && year !== prevYear));
+      prevYear = year;
+      const prevEndMs = idx > 0 ? Date.parse(buckets[idx - 1].endIso) : Number.NaN;
+      const curStartMs = Date.parse(b.startIso);
+      const curEndMs = Date.parse(b.endIso);
+      const gapBefore =
+        idx === 0
+          ? Number.isFinite(rangeStartMs) && Number.isFinite(curStartMs) && curStartMs - rangeStartMs > 60_000
+          : Number.isFinite(prevEndMs) && Number.isFinite(curStartMs) && curStartMs - prevEndMs > 60_000;
+      const gapAfter =
+        idx === buckets.length - 1 && Number.isFinite(rangeEndMs) && Number.isFinite(curEndMs) && rangeEndMs - curEndMs > 60_000;
+      const axisLabel = shortHour ? b.label.slice(11, 16) : isYearBoundary ? b.label.slice(0, 10) : b.label.slice(5);
       let value = 0;
       let valueText = "—";
       let hasData = false;
@@ -822,9 +844,11 @@ export function UsageView({
         hasData,
         providerValues,
         partialCoverageLabel,
+        gapBefore,
+        gapAfter,
       };
     });
-  }, [locale, metric, multiDayWindow, range, resolvedGranularity, scopedData?.buckets, t]);
+  }, [locale, metric, multiDayWindow, range, resolvedGranularity, scopedData?.buckets, scopedData?.rangeEndIso, scopedData?.rangeStartIso, t]);
 
   const heatmapItems = useMemo<HeatmapDayItem[]>(() => {
     const buckets = scopedData?.buckets;
@@ -1433,6 +1457,11 @@ export function UsageView({
                 />
               ) : (
                 <BarTrendChart
+                  key={
+                    range === "custom"
+                      ? `custom:${dateRange.startIso}:${dateRange.followNow ? "now" : dateRange.endIso}`
+                      : range
+                  }
                   theme={theme}
                   items={trendItems}
                   stacked={effectiveStacked}
@@ -1442,6 +1471,16 @@ export function UsageView({
                   compact={compact}
                   providerLabels={effectiveStacked ? engineLabels : undefined}
                   accentColor={accentColor}
+                  scrollLabel={
+                    scopedData
+                      ? `${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`
+                      : t(`usage.metricTitle.${metric}`)
+                  }
+                  prevLabel={t("usage.chart.prevBucket")}
+                  nextLabel={t("usage.chart.nextBucket")}
+                  gapNoticeLabel={t("usage.chart.omittedGaps")}
+                  gapBeforeLabel={t("usage.chart.gapBefore")}
+                  gapAfterLabel={t("usage.chart.gapAfter")}
                 />
               )}
             </View>
