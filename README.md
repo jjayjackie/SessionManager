@@ -26,10 +26,10 @@ English · [简体中文](./README.zh-CN.md)
 
 - 🧩 **Multi-agent native support**: manages **Claude Code**, **Codex**, and **Antigravity** sessions in one unified workbench — including native CLI sessions started outside Paseo and aborted zero-step Antigravity turns recovered from `history.jsonl`.
 - 🌳 **Parent ↔ Subagent & Swarm Session Trees**: automatically nests Antigravity swarm workers, Claude Code subagents (`<sessionId>/subagents/` & legacy `agent-*.jsonl`), and Codex spawned/forked child threads under their parent coordinator sessions with expandable inline rows, search-match auto-expansion, orphan preservation, cycle protection, and zero double-counting of disk usage or telemetry.
-- 📊 **Multi-agent Usage Analytics & GitHub-Style Heatmap (`Usage`)**: aggregates deduplicated requests, tokens, cache hit rate, official static reference API pricing (Claude, Codex, Antigravity + custom gateways), and per-request TTFT / `tok/s` speed strictly from local logs — featuring an anchored **Date-Time Range Picker** (presets, calendar, DST-safe bounds, live `End follows current time`), smart automatic bucketing (`≤24h` hourly, `>24h` daily, `All time` → responsive full-width **Activity Heatmap** with multi-year tabs), aligned Bar / By-App Stacked trend charts, and bounded `Request logs` / `Vendors` / `Models` / `Projects` drill-downs.
+- 📊 **Multi-agent Usage Analytics & GitHub-Style Heatmap (`Usage`)**: aggregates deduplicated requests, tokens, cache hit rate, official static reference API pricing (Claude, Codex, Antigravity + custom gateways), and per-request TTFT / `tok/s` speed strictly from local logs — featuring an anchored **Date-Time Range Picker** (presets, calendar, DST-safe bounds, live `End follows current time`), smart automatic bucketing (`≤24h` hourly, `>24h` daily, `All time` → responsive full-width **Activity Heatmap** with inline 3-provider day breakdown and multi-year tabs), unified **By-App Stacked** charts under `All` (`Cost`, `Requests`, `Tokens`), pure brand-colored single-provider bars when scoped to one agent, and bounded `Request logs` / `Vendors` / `Models` / `Projects` drill-downs.
 - 🧭 **Live & Historical `/context` · `/status` Telemetry**: inspects 10-category context window breakdowns, Antigravity multi-orchestrator contexts, `tok/s` speed sparklines with stable request identity, TTFT & model/tool timing, local rate-limit snapshots, and compaction/status timelines without ever reading credentials or querying external billing APIs.
 - 🎛️ **Skills, MCP & Agent Plugin Manager (`Extensions`)**: toggle native **Skills**, **MCP servers**, and **agent Plugins** across Claude Code, Codex, and Antigravity (Paseo's own plugins remain Paseo-managed and are never touched), with automatic `0600` pre-write snapshots, one-click rollback, comment-preserving TOML editing, and strict server-side secret redaction.
-- 🎨 **Distinct Four-Way Provider Theming**: crisp Paseo industrial UI in light and dark modes with non-colliding view accents — **All** (violet `#8B5CF6`), **Claude Code** (terracotta `#D97757`), **Codex** (emerald `#10A37F`), and **Antigravity** (cobalt `#4285F4`) — plus anchored dropdowns and bounded single-line truncation for long prompts.
+- 🎨 **Architectural Monochrome `All` + Pure Brand Isolation**: crisp Paseo industrial UI in light and dark modes where **All** uses calm high-contrast monochrome ink with a subtle 3-dot brand spectrum mark (eliminating both Codex green collision and competing fourth neon colors) so only **Claude Code** (terracotta `#D97757`), **Codex** (emerald `#10A37F`), and **Antigravity** (cobalt `#4285F4`) carry chromatic signal — paired with anchored dropdowns and bounded single-line truncation for long prompts.
 - 🗂️ **Unified project grouping & fast search**: merges sessions sharing a working directory across all three engines, inherits live ancestor project paths for workers, searches across titles, prompts, replies, roles, paths, branches, and IDs, and supports revision-checked bulk selection.
 - 📋 **One-tap resume**: copies the exact native CLI resume command (`claude --resume`, `codex resume`, or `agy --conversation`) with safe shell quoting and custom config directory env vars when needed.
 - 🗑️ **Atomic recoverable Trash**: two-step preview with SHA-256 file fingerprint verification, per-host trash with atomic no-overwrite staging, `O_NOFOLLOW | O_NONBLOCK` integrity checks, byte-identical restore, partial-batch recovery notices, permanent purge, and resume-index synchronization.
@@ -40,9 +40,9 @@ English · [简体中文](./README.zh-CN.md)
 
 ### Usage Analytics, Activity Heatmap & Date-Time Range Picker
 
-<img alt="SessionManager Usage tab: KPI cards, responsive GitHub-style all-time Activity Heatmap, anchored Date-Time Range Picker, aligned stacked trend chart, and bounded Request Logs" src="./assets/screenshots/usage-en-dark.png" width="100%">
+<img alt="Composite showcase of SessionManager Usage views: KPI cards, responsive GitHub-style all-time Activity Heatmap with labeled provider shares, unified By-App stacked trend chart, anchored Date-Time Range Picker, and bounded Request Logs" src="./assets/screenshots/usage-en-dark.png" width="100%">
 
-<sub>Unified <code>All</code> view with distinct violet accent, responsive full-width activity heatmap, interactive date-time range picker, aligned stacked trend chart, and bounded request logs (sample data).</sub>
+<sub>Composite showcase of the Usage views (the live UI displays either the Activity Heatmap or the By-App Stacked trend chart at a time): architectural monochrome <code>All</code> view with 3-dot brand spectrum mark, responsive full-width heatmap with labeled per-day provider attribution, unified By-App stacked chart, interactive date-time range picker, and bounded request logs (sample data).</sub>
 
 ### Skills, MCP Servers & Native Agent Plugins
 
@@ -75,11 +75,12 @@ Then open **SessionManager** in the sidebar, or press <kbd>⌘K</kbd> / <kbd>Ctr
 <summary>Install from a release archive instead</summary>
 
 ```bash
-curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.3/session-manager-0.4.3.tar.gz
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.3.tar.gz -C ~/paseo-plugins
-paseo plugin install ~/paseo-plugins/session-manager
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/SHA256SUMS.txt && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/session-manager-0.4.4.tar.gz && \
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing && \
+mkdir -p ~/paseo-plugins && \
+tar -xzf session-manager-0.4.4.tar.gz -C ~/paseo-plugins && \
+paseo plugin install ~/paseo-plugins/session-manager && \
 paseo plugin ls   # should report "running"
 ```
 

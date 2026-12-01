@@ -6,6 +6,7 @@ import { PROVIDERS, type ProviderId } from "../shared/schema";
 import type { SpeedPoint } from "../shared/usage-schema";
 import { formatPercentValue, formatTimeSeconds } from "./format";
 import { ProviderLogo, activeAccentColor, providerBrandColor } from "./ui";
+import { webHorizontalScrollStyle, webScrollRegionProps } from "./web";
 
 /**
  * Zero-dependency cross-platform React Native visualization primitives styled strictly with
@@ -345,6 +346,8 @@ export interface TrendBarItem {
   detailText: string;
   hasData?: boolean;
   providerValues?: Record<ProviderId, number>;
+  /** Optional partial-pricing coverage note (e.g. "1/2 priced") shown alongside cost breakdowns. */
+  partialCoverageLabel?: string;
 }
 
 /** Interactive vertical column/stacked bar chart (inspired by 3.png) with Y-axis ticks and click-to-inspect callout. */
@@ -353,6 +356,7 @@ export const BarTrendChart = memo(function BarTrendChart({
   items,
   stacked,
   formatAxis,
+  formatProviderValue,
   emptyLabel,
   compact,
   providerLabels,
@@ -361,14 +365,17 @@ export const BarTrendChart = memo(function BarTrendChart({
   theme: PluginTheme;
   items: readonly TrendBarItem[];
   stacked: boolean;
-  formatAxis(value: number): string;
+  formatAxis(value: number, step?: number): string;
+  formatProviderValue?: (value: number) => string;
   emptyLabel: string;
   compact: boolean;
   providerLabels?: Record<ProviderId, string>;
   accentColor?: string;
 }) {
   const c = theme.colors;
-  const barAccent = accentColor ?? c.accent;
+  const barAccent = accentColor ?? activeAccentColor(theme, "all");
+  const isMonochromeBar = barAccent === c.foreground;
+  const formatPart = formatProviderValue ?? formatAxis;
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [inspectedKey, setInspectedKey] = useState<string | null>(null);
   const [plotViewportW, setPlotViewportW] = useState(0);
@@ -465,14 +472,18 @@ export const BarTrendChart = memo(function BarTrendChart({
         const stackedParts = showStacked
           ? PROVIDERS.map((prov) => ({ prov, part: item.providerValues?.[prov] ?? 0 })).filter((entry) => entry.part > 0)
           : [];
-        const minStackedH = stackedParts.length * 2;
-        const stackedBarH = showStacked && stackedParts.length > 0 ? Math.min(maxBarH, Math.max(totalH, minStackedH)) : totalH;
-        const segMinH = stackedBarH >= minStackedH ? 2 : 1;
+        const stackedTotal = stackedParts.reduce((sum, entry) => sum + entry.part, 0);
+        const stackedA11y =
+          showStacked && providerLabels && stackedParts.length > 0
+            ? ` (${stackedParts.map(({ prov, part }) => `${providerLabels[prov]} ${formatPart(part)}`).join(", ")}${item.partialCoverageLabel ? `; ${item.partialCoverageLabel}` : ""})`
+            : item.partialCoverageLabel
+              ? ` (${item.partialCoverageLabel})`
+              : "";
         return (
           <Pressable
             key={item.key}
             accessibilityRole="button"
-            accessibilityLabel={`${item.fullLabel}: ${item.valueText}`}
+            accessibilityLabel={`${item.fullLabel}: ${item.valueText}${stackedA11y}`}
             onPress={() => setSelectedKey(item.key)}
             onHoverIn={() => setInspectedKey(item.key)}
             onHoverOut={() => setInspectedKey((cur) => (cur === item.key ? null : cur))}
@@ -501,7 +512,7 @@ export const BarTrendChart = memo(function BarTrendChart({
                       width: "82%",
                       maxWidth: 32,
                       minWidth: 6,
-                      height: stackedBarH,
+                      height: totalH,
                       position: "relative",
                     }}
                   >
@@ -511,7 +522,6 @@ export const BarTrendChart = memo(function BarTrendChart({
                         height: "100%",
                         borderTopLeftRadius: 3,
                         borderTopRightRadius: 3,
-                        opacity: hasExplicitSelection && !active ? 0.6 : 1,
                         overflow: "hidden",
                         justifyContent: "flex-end",
                       }}
@@ -521,30 +531,42 @@ export const BarTrendChart = memo(function BarTrendChart({
                           key={prov}
                           style={{
                             width: "100%",
-                            flexGrow: part,
+                            flexGrow: stackedTotal > 0 ? (part / stackedTotal) * 1000 : 1,
                             flexBasis: 0,
-                            minHeight: segMinH,
                             backgroundColor: providerBrandColor(prov),
                           }}
                         />
                       ))}
                     </View>
-                    {active ? (
-                      <View
-                        pointerEvents="none"
-                        style={{
-                          position: "absolute",
-                          top: -1,
-                          right: -1,
-                          bottom: -1,
-                          left: -1,
-                          borderWidth: 1,
-                          borderColor: c.foreground,
-                          borderTopLeftRadius: 4,
-                          borderTopRightRadius: 4,
-                        }}
-                      />
-                    ) : null}
+                    <View
+                      pointerEvents="none"
+                      style={
+                        active
+                          ? {
+                              position: "absolute",
+                              top: -1.5,
+                              right: -1.5,
+                              bottom: -1,
+                              left: -1.5,
+                              borderWidth: 1.5,
+                              borderColor: c.foreground,
+                              borderTopLeftRadius: 4,
+                              borderTopRightRadius: 4,
+                            }
+                          : {
+                              position: "absolute",
+                              top: -1,
+                              right: -1,
+                              bottom: 0,
+                              left: -1,
+                              borderWidth: 1,
+                              borderBottomWidth: 0,
+                              borderColor: c.foregroundMuted,
+                              borderTopLeftRadius: 4,
+                              borderTopRightRadius: 4,
+                            }
+                      }
+                    />
                   </View>
                 ) : (
                   <View
@@ -563,23 +585,44 @@ export const BarTrendChart = memo(function BarTrendChart({
                         borderTopLeftRadius: 3,
                         borderTopRightRadius: 3,
                         backgroundColor: barAccent,
-                        opacity: hasExplicitSelection && !active ? 0.5 : 1,
+                        opacity: isMonochromeBar
+                          ? hasExplicitSelection
+                            ? active
+                              ? 0.96
+                              : 0.56
+                            : 0.78
+                          : 1,
                       }}
                     />
-                    {active ? (
+                    {active || !isMonochromeBar ? (
                       <View
                         pointerEvents="none"
-                        style={{
-                          position: "absolute",
-                          top: -1,
-                          right: -1,
-                          bottom: -1,
-                          left: -1,
-                          borderWidth: 1,
-                          borderColor: c.foreground,
-                          borderTopLeftRadius: 4,
-                          borderTopRightRadius: 4,
-                        }}
+                        style={
+                          active
+                            ? {
+                                position: "absolute",
+                                top: -1.5,
+                                right: -1.5,
+                                bottom: -1,
+                                left: -1.5,
+                                borderWidth: 1.5,
+                                borderColor: c.foreground,
+                                borderTopLeftRadius: 4,
+                                borderTopRightRadius: 4,
+                              }
+                            : {
+                                position: "absolute",
+                                top: -1,
+                                right: -1,
+                                bottom: 0,
+                                left: -1,
+                                borderWidth: 1,
+                                borderBottomWidth: 0,
+                                borderColor: c.foregroundMuted,
+                                borderTopLeftRadius: 4,
+                                borderTopRightRadius: 4,
+                              }
+                        }
                       />
                     ) : null}
                   </View>
@@ -591,11 +634,33 @@ export const BarTrendChart = memo(function BarTrendChart({
                     maxWidth: 32,
                     minWidth: 6,
                     height: 3,
-                    borderRadius: 1.5,
-                    backgroundColor: active ? barAccent : c.foregroundMuted,
-                    opacity: active ? 1 : 0.45,
+                    position: "relative",
                   }}
-                />
+                >
+                  <View
+                    style={{
+                      width: "100%",
+                      height: "100%",
+                      borderRadius: 1.5,
+                      backgroundColor: active ? c.foreground : c.foregroundMuted,
+                    }}
+                  />
+                  {active ? (
+                    <View
+                      pointerEvents="none"
+                      style={{
+                        position: "absolute",
+                        top: -1.5,
+                        right: -1.5,
+                        bottom: -1.5,
+                        left: -1.5,
+                        borderWidth: 1.5,
+                        borderColor: c.foreground,
+                        borderRadius: 3,
+                      }}
+                    />
+                  ) : null}
+                </View>
               ) : (
                 <View style={{ width: "60%", maxWidth: 20, height: 1, backgroundColor: c.border }} />
               )}
@@ -678,35 +743,90 @@ export const BarTrendChart = memo(function BarTrendChart({
 
   return (
     <View style={{ gap: 8 }}>
-      {/* Selected / Peak Bucket Readout */}
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-        {activeItem ? (
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {activeItem.fullLabel}
-            </Text>
-            <Text style={{ color: barAccent, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {activeItem.valueText}
-            </Text>
-            {activeItem.detailText ? (
-              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                {activeItem.detailText}
+      {/* Selected / Peak Bucket Readout (single-line scaled rows so hovering never shifts the plot or clips scaled text) */}
+      <View style={{ gap: 4 }}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
+          contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+          {...webScrollRegionProps()}
+        >
+          {activeItem ? (
+            <>
+              <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                {activeItem.fullLabel}
               </Text>
-            ) : null}
-          </View>
-        ) : (
-          <View />
-        )}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                {!stacked && !isMonochromeBar ? (
+                  <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: barAccent }} />
+                ) : null}
+                <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {activeItem.valueText}
+                </Text>
+              </View>
+              {activeItem.detailText ? (
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {activeItem.detailText}
+                </Text>
+              ) : null}
+              {!stacked && activeItem.partialCoverageLabel ? (
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {`(${activeItem.partialCoverageLabel})`}
+                </Text>
+              ) : null}
+            </>
+          ) : (
+            <Text
+              numberOfLines={1}
+              aria-hidden
+              importantForAccessibility="no-hide-descendants"
+              style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", opacity: 0 }}
+            >
+              {"\u00A0"}
+            </Text>
+          )}
+        </ScrollView>
 
         {stacked && providerLabels ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            {PROVIDERS.map((prov) => (
-              <View key={prov} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: providerBrandColor(prov) }} />
-                <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{providerLabels[prov]}</Text>
-              </View>
-            ))}
-          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator
+            style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 12 }}
+            {...webScrollRegionProps()}
+          >
+            {PROVIDERS.map((prov) => {
+              const part = activeItem?.providerValues?.[prov] ?? 0;
+              return (
+                <View key={prov} style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: providerBrandColor(prov) }} />
+                  <Text numberOfLines={1} style={{ color: part > 0 ? c.foreground : c.foregroundMuted, fontSize: 11 }}>
+                    {providerLabels[prov]}
+                  </Text>
+                  {part > 0 ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: c.foreground,
+                        fontSize: 11,
+                        fontWeight: "600",
+                        fontFamily: "monospace",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {formatPart(part)}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
+            {activeItem?.partialCoverageLabel ? (
+              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                {`· ${activeItem.partialCoverageLabel}`}
+              </Text>
+            ) : null}
+          </ScrollView>
         ) : null}
       </View>
 
@@ -719,7 +839,7 @@ export const BarTrendChart = memo(function BarTrendChart({
               numberOfLines={1}
               style={{ color: c.foregroundMuted, fontSize: 10, lineHeight: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
             >
-              {formatAxis(tick)}
+              {formatAxis(tick, maxVal > 0 ? maxVal / 2 : undefined)}
             </Text>
           ))}
         </View>
@@ -803,7 +923,8 @@ export const DistributionBars = memo(function DistributionBars({
   return (
     <View style={{ gap: 8 }}>
       {items.map((item) => {
-        const barColor = item.provider ? providerBrandColor(item.provider) : activeAccentColor(theme, "all");
+        const barColor = item.provider ? providerBrandColor(item.provider) : c.foregroundMuted;
+        const activeBorderColor = item.provider ? barColor : c.foreground;
         const inner = (
           <View
             style={{
@@ -812,7 +933,7 @@ export const DistributionBars = memo(function DistributionBars({
               paddingVertical: 6,
               borderRadius: 5,
               borderWidth: 1,
-              borderColor: item.active ? barColor : c.border,
+              borderColor: item.active ? activeBorderColor : c.border,
               backgroundColor: item.active ? c.surface2 : c.surface1,
               minWidth: 0,
               overflow: "hidden",
@@ -903,6 +1024,10 @@ export interface HeatmapDayItem {
   hasData?: boolean;
   /** True when the day has any recorded requests, even if the active KPI metric is unavailable/unpriced. */
   hasActivity?: boolean;
+  /** Optional per-provider breakdown for the active stackable metric, surfaced in the day readout bar. */
+  providerValues?: Record<ProviderId, number>;
+  /** Optional partial-pricing coverage note (e.g. "1/2 priced") shown alongside cost attribution shares. */
+  partialCoverageLabel?: string;
 }
 
 export interface UsageHeatmapProps {
@@ -919,6 +1044,8 @@ export interface UsageHeatmapProps {
   formatActiveDays?: (count: number) => string;
   compact: boolean;
   accentColor?: string;
+  /** Optional provider display labels for the inline multi-provider readout breakdown in "All" mode. */
+  providerLabels?: Record<ProviderId, string>;
   /** Optional inclusive local end date (`YYYY-MM-DD`) anchoring the right edge (defaults to local today). */
   endDate?: string;
 }
@@ -927,10 +1054,18 @@ const HEATMAP_DAY_MS = 86_400_000;
 const HEATMAP_TIERS = [0, 1, 2, 3, 4] as const;
 const HEATMAP_TIER_OPACITY: Record<0 | 1 | 2 | 3 | 4, number> = {
   0: 0,
-  1: 0.24,
-  2: 0.46,
-  3: 0.72,
+  1: 0.34,
+  2: 0.56,
+  3: 0.78,
   4: 1,
+};
+/** Monochrome luminance ramp for "All" heatmaps calibrated so even tier 1 exceeds 3:1 contrast against empty cells. */
+const HEATMAP_MONO_OPACITY: Record<0 | 1 | 2 | 3 | 4, number> = {
+  0: 0,
+  1: 0.5,
+  2: 0.66,
+  3: 0.82,
+  4: 0.96,
 };
 
 function parseIsoDateKey(key: string): number | null {
@@ -967,6 +1102,14 @@ function formatUtcMonthShort(year: number, monthIndex: number, locale: string): 
   }
 }
 
+/** Shared share formatter reserving `100%` strictly for sole contributors (e.g., 99.6% / 0.4% -> `>99%` / `<1%`). */
+function formatProviderShare(val: number, total: number, contributorCount: number): string {
+  const pct = (val / total) * 100;
+  if (pct > 0 && pct < 1) return "<1%";
+  if (contributorCount > 1 && pct > 99) return ">99%";
+  return `${Math.round(pct)}%`;
+}
+
 interface HeatmapCell {
   dateKey: string;
   item: HeatmapDayItem | null;
@@ -994,10 +1137,13 @@ export const UsageHeatmap = memo(function UsageHeatmap({
   formatActiveDays,
   compact,
   accentColor,
+  providerLabels,
   endDate,
 }: UsageHeatmapProps) {
   const c = theme.colors;
   const heatAccent = accentColor ?? activeAccentColor(theme, "all");
+  const isMonochrome = heatAccent === c.foreground;
+  const tierOpacities = isMonochrome ? HEATMAP_MONO_OPACITY : HEATMAP_TIER_OPACITY;
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [hoveredDate, setHoveredDate] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
@@ -1331,6 +1477,11 @@ export const UsageHeatmap = memo(function UsageHeatmap({
   const activeItem = parsed.byDate.get(displayedDate) ?? null;
   const activeHasActivity = Boolean(activeItem && (activeItem.hasActivity ?? activeItem.hasData ?? activeItem.value > 0));
   const activeHasMetric = Boolean(activeItem && (activeItem.hasData ?? activeItem.value > 0));
+  const activeBreakdown =
+    activeHasActivity && activeItem?.providerValues && providerLabels
+      ? PROVIDERS.map((prov) => ({ prov, val: activeItem.providerValues?.[prov] ?? 0 })).filter((entry) => entry.val > 0)
+      : [];
+  const activeBreakdownTotal = activeBreakdown.reduce((sum, entry) => sum + entry.val, 0);
   const resolvedActiveDaysLabel = formatActiveDays ? formatActiveDays(grid.activeDayCount) : activeDaysLabel;
 
   if (items.length === 0 || !parsed.hasAnyActivity) {
@@ -1354,93 +1505,183 @@ export const UsageHeatmap = memo(function UsageHeatmap({
 
   return (
     <View style={{ gap: 10 }}>
-      {/* Selected / Hovered Day Summary Readout + Optional Multi-Year Switcher */}
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 8,
-            flexShrink: 1,
-            minWidth: 0,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 5,
-            borderWidth: 1,
-            borderColor: c.border,
-            backgroundColor: c.surface0,
-          }}
+      {/* Optional Multi-Year Switcher on its own row so the day readout always gets 100% width without shifting the grid */}
+      {parsed.needsYearTabs && parsed.availableYears.length > 0 ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          style={{ flexGrow: 0, maxWidth: "100%" }}
+          contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+          {...webScrollRegionProps()}
         >
-          <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          {parsed.availableYears.map((yr) => {
+            const active = yr === activeYear;
+            return (
+              <Pressable
+                key={yr}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => {
+                  setSelectedYear(yr);
+                  setSelectedDate(null);
+                  setHoveredDate(null);
+                }}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 4,
+                  borderWidth: 1,
+                  borderColor: active ? heatAccent : c.border,
+                  backgroundColor: active ? c.surface2 : c.surface0,
+                }}
+              >
+                <Text
+                  style={{
+                    color: active ? c.foreground : c.foregroundMuted,
+                    fontSize: 11.5,
+                    fontWeight: active ? "700" : "500",
+                    fontFamily: "monospace",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {yr}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      ) : null}
+
+      {/* Selected / Hovered Day Summary Readout (full-width single-line rows with keyboard-accessible scroll) */}
+      <View
+        style={{
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 5,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface0,
+          gap: providerLabels ? 4 : 0,
+        }}
+      >
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator
+          style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
+          contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+          {...webScrollRegionProps()}
+        >
+          <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
             {activeItem?.fullLabel ?? displayedDate}
           </Text>
           {activeHasActivity && activeItem ? (
             <>
-              <Text
-                style={{
-                  color: activeHasMetric ? heatAccent : c.foregroundMuted,
-                  fontSize: 12.5,
-                  fontWeight: "700",
-                  fontFamily: "monospace",
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {activeItem.valueText}
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                {activeHasMetric && !isMonochrome ? (
+                  <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: heatAccent }} />
+                ) : null}
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: activeHasMetric ? c.foreground : c.foregroundMuted,
+                    fontSize: 12.5,
+                    fontWeight: "700",
+                    fontFamily: "monospace",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {activeItem.valueText}
+                </Text>
+              </View>
               {activeItem.detailText ? (
-                <Text style={{ color: c.foregroundMuted, fontSize: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
                   {activeItem.detailText}
+                </Text>
+              ) : null}
+              {!providerLabels && activeItem.partialCoverageLabel ? (
+                <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {`(${activeItem.partialCoverageLabel})`}
                 </Text>
               ) : null}
             </>
           ) : (
-            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{noActivityLabel}</Text>
+            <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 12 }}>
+              {noActivityLabel}
+            </Text>
           )}
-        </View>
+        </ScrollView>
 
-        {parsed.needsYearTabs && parsed.availableYears.length > 0 ? (
+        {providerLabels ? (
           <ScrollView
             horizontal
-            showsHorizontalScrollIndicator={false}
-            style={{ flexGrow: 0, flexShrink: 1, maxWidth: "100%" }}
-            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+            showsHorizontalScrollIndicator
+            style={[{ flexGrow: 0 }, webHorizontalScrollStyle]}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+            {...webScrollRegionProps()}
           >
-            {parsed.availableYears.map((yr) => {
-              const active = yr === activeYear;
-              return (
-                <Pressable
-                  key={yr}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => {
-                    setSelectedYear(yr);
-                    setSelectedDate(null);
-                    setHoveredDate(null);
-                  }}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 4,
-                    borderRadius: 4,
-                    borderWidth: 1,
-                    borderColor: active ? heatAccent : c.border,
-                    backgroundColor: active ? c.surface2 : c.surface0,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: active ? c.foreground : c.foregroundMuted,
-                      fontSize: 11.5,
-                      fontWeight: active ? "700" : "500",
-                      fontFamily: "monospace",
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {yr}
+            {activeBreakdownTotal > 0 || activeItem?.partialCoverageLabel ? (
+              <>
+                {activeBreakdownTotal > 0 ? (
+                  <>
+                    <View
+                      style={{
+                        width: 42,
+                        height: 6,
+                        borderRadius: 3,
+                        overflow: "hidden",
+                        flexDirection: "row",
+                        backgroundColor: c.surface2,
+                      }}
+                    >
+                      {activeBreakdown.map(({ prov, val }) => (
+                        <View
+                          key={prov}
+                          style={{
+                            flexGrow: (val / activeBreakdownTotal) * 1000,
+                            flexBasis: 0,
+                            height: "100%",
+                            backgroundColor: providerBrandColor(prov),
+                          }}
+                        />
+                      ))}
+                    </View>
+                    {activeBreakdown.map(({ prov, val }) => {
+                      const shareText = formatProviderShare(val, activeBreakdownTotal, activeBreakdown.length);
+                      return (
+                        <View key={prov} style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                          <View style={{ width: 6, height: 6, borderRadius: 2, backgroundColor: providerBrandColor(prov) }} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: c.foregroundMuted,
+                              fontSize: 11,
+                              fontFamily: "monospace",
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {`${providerLabels[prov]} ${shareText}`}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </>
+                ) : null}
+                {activeItem?.partialCoverageLabel ? (
+                  <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                    {activeBreakdownTotal > 0 ? `· ${activeItem.partialCoverageLabel}` : activeItem.partialCoverageLabel}
                   </Text>
-                </Pressable>
-              );
-            })}
+                ) : null}
+              </>
+            ) : (
+              <Text
+                numberOfLines={1}
+                aria-hidden
+                importantForAccessibility="no-hide-descendants"
+                style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", opacity: 0 }}
+              >
+                {"\u00A0"}
+              </Text>
+            )}
           </ScrollView>
         ) : null}
       </View>
@@ -1537,8 +1778,25 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                     }
                     const isSelected = cell.dateKey === activeDate;
                     const isHovered = hasValidHover && cell.dateKey === hoveredDate;
-                    const tierOpacity = HEATMAP_TIER_OPACITY[cell.level];
+                    const tierOpacity = tierOpacities[cell.level];
+                    const insetSelectedMono = isSelected && isMonochrome && cell.level >= 1;
                     const showUnavailableDot = cell.hasActivity && !cell.hasMetric;
+                    const cellParts =
+                      cell.item?.providerValues && providerLabels
+                        ? PROVIDERS.map((prov) => ({ prov, val: cell.item?.providerValues?.[prov] ?? 0 })).filter((entry) => entry.val > 0)
+                        : [];
+                    const cellPartsTotal = cellParts.reduce((sum, entry) => sum + entry.val, 0);
+                    const cellBreakdownA11y =
+                      cellPartsTotal > 0 && providerLabels
+                        ? ` (${cellParts
+                            .map(({ prov, val }) => {
+                              const shareText = formatProviderShare(val, cellPartsTotal, cellParts.length);
+                              return `${providerLabels[prov]} ${shareText}`;
+                            })
+                            .join(", ")}${cell.item?.partialCoverageLabel ? `; ${cell.item.partialCoverageLabel}` : ""})`
+                        : cell.item?.partialCoverageLabel
+                          ? ` (${cell.item.partialCoverageLabel})`
+                          : "";
                     return (
                       <Pressable
                         key={cell.dateKey}
@@ -1546,7 +1804,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                         accessibilityState={{ selected: isSelected }}
                         accessibilityLabel={
                           cell.item && cell.hasActivity
-                            ? `${cell.dateKey}: ${cell.item.valueText}`
+                            ? `${cell.dateKey}: ${cell.item.valueText}${cellBreakdownA11y}`
                             : `${cell.dateKey}: ${noActivityLabel}`
                         }
                         onPress={() => setSelectedDate(cell.dateKey)}
@@ -1556,9 +1814,15 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                           width: cellSize,
                           height: cellSize,
                           borderRadius: cellRadius,
-                          backgroundColor: c.surface2,
+                          backgroundColor: insetSelectedMono ? c.surface0 : c.surface2,
                           borderWidth: isSelected || isHovered ? 1.5 : 1,
-                          borderColor: isSelected ? c.foreground : isHovered ? heatAccent : c.border,
+                          borderColor: isSelected
+                            ? c.foreground
+                            : isHovered
+                              ? c.foreground
+                              : cell.level > 0
+                                ? c.foregroundMuted
+                                : c.border,
                           alignItems: "center",
                           justifyContent: "center",
                           overflow: "hidden",
@@ -1569,10 +1833,11 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                             pointerEvents="none"
                             style={{
                               position: "absolute",
-                              top: 0,
-                              right: 0,
-                              bottom: 0,
-                              left: 0,
+                              top: insetSelectedMono ? 1.5 : 0,
+                              right: insetSelectedMono ? 1.5 : 0,
+                              bottom: insetSelectedMono ? 1.5 : 0,
+                              left: insetSelectedMono ? 1.5 : 0,
+                              borderRadius: insetSelectedMono ? Math.max(1, cellRadius - 1.5) : 0,
                               backgroundColor: heatAccent,
                               opacity: tierOpacity,
                             }}
@@ -1611,7 +1876,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
           <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{lessLabel}</Text>
           {HEATMAP_TIERS.map((tier) => {
-            const tierOpacity = HEATMAP_TIER_OPACITY[tier];
+            const tierOpacity = tierOpacities[tier];
             return (
               <View
                 key={tier}
@@ -1621,7 +1886,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                   borderRadius: cellRadius >= 4 ? 3 : 2,
                   backgroundColor: c.surface2,
                   borderWidth: 1,
-                  borderColor: c.border,
+                  borderColor: tier > 0 ? c.foregroundMuted : c.border,
                   overflow: "hidden",
                 }}
               >

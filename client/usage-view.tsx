@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatSpeed, formatUsd } from "../shared/format";
 import { PROVIDERS, type ProviderFilter, type ProviderId } from "../shared/schema";
@@ -41,18 +41,25 @@ import {
   TelemetryItem,
   TelemetryStrip,
   activeAccentColor,
+  activeAccentForeground,
   providerBrandColor,
   type SelectOption,
 } from "./ui";
 import { useUsageQuery } from "./usage-data";
-import { readStoredJson, writeStoredJson } from "./web";
+import {
+  focusElement,
+  readStoredJson,
+  webTabPanelProps,
+  webTabProps,
+  writeStoredJson,
+  type WebKeyEvent,
+} from "./web";
 
 type RangeValue = UsageQuery["range"];
 type StatusFilter = UsageQuery["statusFilter"];
 type SortKey = UsageQuery["sort"];
 type KpiMetric = "cost" | "requests" | "tokens" | "cacheHit";
-type ChartMode = "bar" | "stacked";
-type AllChartView = "heatmap" | "bar";
+type AllChartView = "heatmap" | "trend";
 type DrillTab = "requests" | "vendors" | "models" | "projects";
 
 const USAGE_PAGE_SIZE = 50;
@@ -95,7 +102,6 @@ function requestTableMinWidth(multiDay: boolean): number {
 const VALID_RANGES = new Set<string>(["today", "24h", "7d", "14d", "30d", "month", "all", "custom"]);
 const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
 const VALID_METRICS = new Set<string>(["cost", "requests", "tokens", "cacheHit"]);
-const VALID_CHART_MODES = new Set<string>(["bar", "stacked"]);
 const VALID_DRILL_TABS = new Set<string>(["requests", "vendors", "models", "projects"]);
 
 interface RememberedUsageState {
@@ -106,7 +112,6 @@ interface RememberedUsageState {
   followNow: boolean;
   provider: ProviderFilter;
   metric: KpiMetric;
-  chartMode: ChartMode;
   drillTab: DrillTab;
 }
 
@@ -120,7 +125,6 @@ function defaultUsageState(): RememberedUsageState {
     followNow: false,
     provider: "all",
     metric: "tokens",
-    chartMode: "bar",
     drillTab: "requests",
   };
 }
@@ -166,10 +170,6 @@ function loadRememberedUsage(hostId: string): RememberedUsageState {
         ? (stored.provider as ProviderFilter)
         : fallback.provider,
     metric: stored && typeof stored.metric === "string" && VALID_METRICS.has(stored.metric) ? (stored.metric as KpiMetric) : fallback.metric,
-    chartMode:
-      stored && typeof stored.chartMode === "string" && VALID_CHART_MODES.has(stored.chartMode)
-        ? (stored.chartMode as ChartMode)
-        : fallback.chartMode,
     drillTab:
       stored && typeof stored.drillTab === "string" && VALID_DRILL_TABS.has(stored.drillTab)
         ? (stored.drillTab as DrillTab)
@@ -269,12 +269,49 @@ function formatModelLabel(model: string | null, unknownLabel: string): string {
   return !model || model === "unknown" ? unknownLabel : model;
 }
 
+/** Shared precision-preserving USD formatter for bucket totals and per-provider breakdowns. */
+function formatDetailedUsd(val: number, locale: string): string {
+  if (val > 0 && val < 0.000001) return `<${formatUsd(0.000001, locale)}`;
+  const clean = Math.round(val * 1_000_000_000) / 1_000_000_000;
+  return new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 9,
+  }).format(clean);
+}
+
+/** Compact step-aware currency tick formatter guaranteed to fit the 50px Y-axis without duplicates. */
+function formatCostAxisTick(val: number, step: number | undefined, locale: string): string {
+  if (val <= 0) return "$0";
+  if (val >= 1000) {
+    return new Intl.NumberFormat(locale, {
+      style: "currency",
+      currency: "USD",
+      notation: "compact",
+      maximumFractionDigits: 1,
+    }).format(val);
+  }
+  const effStep = step && step > 0 ? step : val;
+  if (effStep < 0.001) {
+    return `$${val.toExponential(1)}`;
+  }
+  const digits = effStep >= 1 ? 0 : Math.min(4, Math.max(2, Math.ceil(-Math.log10(effStep))));
+  return new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  }).format(val);
+}
+
 export function UsageView({
   theme,
   hostId,
   mode,
   sessionFilterKey,
   sessionFilterTitle,
+  sessionFilterProvider,
   onClearSessionFilter,
   onOpenSession,
 }: {
@@ -283,6 +320,7 @@ export function UsageView({
   mode: "compact" | "medium" | "wide";
   sessionFilterKey: string | null;
   sessionFilterTitle?: string | null;
+  sessionFilterProvider?: ProviderId | null;
   onClearSessionFilter(): void;
   onOpenSession(sessionKey: string): void;
 }) {
@@ -302,7 +340,9 @@ export function UsageView({
     buildActiveDateRange(saved, sessionFilterKey ? "all" : undefined),
   );
   const range = dateRange.range;
-  const [provider, setProvider] = useState<ProviderFilter>(saved.provider);
+  const [provider, setProvider] = useState<ProviderFilter>(() =>
+    sessionFilterKey ? (sessionFilterProvider ?? "all") : saved.provider,
+  );
   const [vendor, setVendor] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [projectKey, setProjectKey] = useState<string | null>(null);
@@ -313,24 +353,41 @@ export function UsageView({
   const [direction, setDirection] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState(0);
   const [metric, setMetric] = useState<KpiMetric>(saved.metric);
-  const [chartMode, setChartMode] = useState<ChartMode>(saved.chartMode);
   const [allChartView, setAllChartView] = useState<AllChartView>("heatmap");
   const [drillTab, setDrillTab] = useState<DrillTab>(saved.drillTab);
   const [kpiExpanded, setKpiExpanded] = useState(false);
   const [reqTableViewportW, setReqTableViewportW] = useState(0);
-  const prevSessionRef = useRef<string | null>(sessionFilterKey);
+  const [syncedSessionKey, setSyncedSessionKey] = useState<string | null>(sessionFilterKey);
+  const sessionTransitionPending = sessionFilterKey !== syncedSessionKey;
+  const chartTabsId = useId();
+  const heatmapTabId = `${chartTabsId}-heatmap`;
+  const trendTabId = `${chartTabsId}-trend`;
+  const chartPanelId = `${chartTabsId}-panel`;
+  const heatmapTabRef = useRef<View | null>(null);
+  const trendTabRef = useRef<View | null>(null);
+  const handleChartTabKeyDown = useCallback((current: AllChartView, event: WebKeyEvent) => {
+    const key = event.key;
+    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+    event.preventDefault?.();
+    const next: AllChartView =
+      key === "Home" ? "heatmap" : key === "End" ? "trend" : current === "heatmap" ? "trend" : "heatmap";
+    setAllChartView(next);
+    focusElement(next === "heatmap" ? heatmapTabRef.current : trendTabRef.current);
+  }, []);
 
-  // When deep-linked to a specific session, default to "all" range so historical sessions show data immediately;
-  // when exiting single-session scope, restore remembered general range, custom dates, and provider cleanly.
+  // Synchronize external sessionFilterKey changes (entering a session from DetailPane or clearing
+  // from host tabs) atomically while `sessionTransitionPending` suspends querying & rendering so
+  // no intermediate wrong-scope query ever fires or flashes cached data.
   useEffect(() => {
+    if (sessionFilterKey === syncedSessionKey) return;
     if (sessionFilterKey) {
       setDateRange((cur) => ({ ...cur, range: "all", followNow: false }));
-      setProvider("all");
+      setProvider(sessionFilterProvider ?? "all");
       setVendor(null);
       setModel(null);
       setProjectKey(null);
       setPage(0);
-    } else if (prevSessionRef.current) {
+    } else {
       const latestSaved = loadRememberedUsage(hostId);
       setDateRange(buildActiveDateRange(latestSaved));
       setProvider(latestSaved.provider);
@@ -342,11 +399,11 @@ export function UsageView({
       setSearchResetToken((token) => token + 1);
       setPage(0);
     }
-    prevSessionRef.current = sessionFilterKey;
-  }, [hostId, sessionFilterKey]);
+    setSyncedSessionKey(sessionFilterKey);
+  }, [hostId, sessionFilterKey, sessionFilterProvider, syncedSessionKey]);
 
   useEffect(() => {
-    if (!sessionFilterKey) {
+    if (!sessionFilterKey && !sessionTransitionPending) {
       saveRememberedUsage(hostId, {
         range: dateRange.range,
         customStart: dateRange.start,
@@ -355,11 +412,10 @@ export function UsageView({
         followNow: dateRange.followNow,
         provider,
         metric,
-        chartMode,
         drillTab,
       });
     }
-  }, [hostId, dateRange.range, dateRange.start, dateRange.end, dateRange.followNow, provider, metric, chartMode, drillTab, sessionFilterKey]);
+  }, [hostId, dateRange.range, dateRange.start, dateRange.end, dateRange.followNow, provider, metric, drillTab, sessionFilterKey, sessionTransitionPending]);
 
   const queryInput: UsageInput = useMemo(
     () => ({
@@ -401,12 +457,53 @@ export function UsageView({
     ],
   );
 
-  const query = useUsageQuery(hostId, queryInput, true);
+  const query = useUsageQuery(hostId, queryInput, !sessionTransitionPending);
   const data = query.data;
+  const inRangeScope = useMemo(
+    () =>
+      JSON.stringify([
+        hostId,
+        sessionFilterKey ?? null,
+        range,
+        range === "custom" ? dateRange.startIso : null,
+        range === "custom" ? (dateRange.followNow ? null : dateRange.endIso) : null,
+        statusFilter,
+        search,
+      ]),
+    [dateRange.endIso, dateRange.followNow, dateRange.startIso, hostId, range, search, sessionFilterKey, statusFilter],
+  );
+  const providerScope = useMemo(() => JSON.stringify([inRangeScope, provider]), [inRangeScope, provider]);
+  const filterScope = useMemo(
+    () => JSON.stringify([providerScope, vendor, model, projectKey]),
+    [model, projectKey, providerScope, vendor],
+  );
+  const [settledScopes, setSettledScopes] = useState<{
+    filter: string;
+    provider: string;
+    inRange: string;
+  } | null>(null);
+  useEffect(() => {
+    if (!sessionTransitionPending && !query.isPlaceholderData && data) {
+      setSettledScopes({ filter: filterScope, provider: providerScope, inRange: inRangeScope });
+    }
+  }, [data, filterScope, inRangeScope, providerScope, query.isPlaceholderData, sessionTransitionPending]);
+  const isScopePending = sessionTransitionPending || Boolean(query.isPlaceholderData && settledScopes?.filter !== filterScope);
+  const isFacetScopePending = sessionTransitionPending || Boolean(query.isPlaceholderData && settledScopes?.provider !== providerScope);
+  const isProviderBarPending = sessionTransitionPending || Boolean(query.isPlaceholderData && settledScopes?.inRange !== inRangeScope);
+  const scopedData = isScopePending ? undefined : data;
+  const facetData = isFacetScopePending ? undefined : data;
+  const providerFacetCounts = isProviderBarPending ? undefined : data?.facets.byProvider;
+
   const compact = mode === "compact";
   const wide = mode === "wide";
   const px = compact ? 12 : 16;
-  const accentColor = activeAccentColor(theme, provider);
+  const inferredSessionProvider = sessionFilterKey
+    ? (sessionFilterProvider ?? scopedData?.byApp[0]?.provider ?? scopedData?.requests[0]?.provider ?? null)
+    : null;
+  const accentProvider: ProviderFilter =
+    provider !== "all" ? provider : (inferredSessionProvider ?? "all");
+  const accentColor = activeAccentColor(theme, accentProvider);
+  const accentForeground = activeAccentForeground(theme, accentProvider);
 
   const commitSearch = useCallback((value: string) => {
     setSearch((cur) => {
@@ -416,13 +513,47 @@ export function UsageView({
     });
   }, []);
 
-  const changeProvider = useCallback((next: ProviderFilter) => {
-    setProvider(next);
-    setVendor(null);
-    setModel(null);
-    setProjectKey(null);
-    setPage(0);
-  }, []);
+  const exitSessionScope = useCallback(
+    (overrideProvider?: ProviderFilter) => {
+      const latestSaved = loadRememberedUsage(hostId);
+      setDateRange(buildActiveDateRange(latestSaved));
+      setProvider(overrideProvider ?? latestSaved.provider);
+      setVendor(null);
+      setModel(null);
+      setProjectKey(null);
+      setStatusFilter("all");
+      setSearch("");
+      setSearchResetToken((token) => token + 1);
+      setPage(0);
+      setSyncedSessionKey(null);
+      onClearSessionFilter();
+    },
+    [hostId, onClearSessionFilter],
+  );
+
+  const changeProvider = useCallback(
+    (next: ProviderFilter) => {
+      if (sessionFilterKey) {
+        if (next === provider) return;
+        if (inferredSessionProvider && next === inferredSessionProvider) {
+          setProvider(next);
+          setVendor(null);
+          setModel(null);
+          setProjectKey(null);
+          setPage(0);
+          return;
+        }
+        exitSessionScope(next);
+        return;
+      }
+      setProvider(next);
+      setVendor(null);
+      setModel(null);
+      setProjectKey(null);
+      setPage(0);
+    },
+    [exitSessionScope, inferredSessionProvider, provider, sessionFilterKey],
+  );
 
   const handleDateRangeChange = useCallback((next: DateRangeValue) => {
     if (next.range !== "custom") {
@@ -491,7 +622,7 @@ export function UsageView({
     setDirection("desc");
     setPage(0);
     if (sessionFilterKey) {
-      prevSessionRef.current = null;
+      setSyncedSessionKey(null);
       onClearSessionFilter();
     }
   }, [onClearSessionFilter, sessionFilterKey]);
@@ -539,7 +670,7 @@ export function UsageView({
   const unknownModelLabel = t("usage.unknownModel");
 
   const vendorOptions = useMemo<SelectOption<string>[]>(() => {
-    const facets = data?.facets.vendors ?? [];
+    const facets = facetData?.facets.vendors ?? [];
     const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
       ...facets.map((item) => ({
@@ -551,10 +682,10 @@ export function UsageView({
       options.push({ value: vendor, label: formatVendorLabel(vendor, sessionLogLabel) });
     }
     return options;
-  }, [data?.facets.vendors, sessionLogLabel, t, vendor]);
+  }, [facetData?.facets.vendors, sessionLogLabel, t, vendor]);
 
   const modelOptions = useMemo<SelectOption<string>[]>(() => {
-    const facets = data?.facets.models ?? [];
+    const facets = facetData?.facets.models ?? [];
     const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
       ...facets.map((item) => ({
@@ -566,10 +697,10 @@ export function UsageView({
       options.push({ value: model, label: formatModelLabel(model, unknownModelLabel) });
     }
     return options;
-  }, [data?.facets.models, model, t, unknownModelLabel]);
+  }, [facetData?.facets.models, model, t, unknownModelLabel]);
 
   const projectOptions = useMemo<SelectOption<string>[]>(() => {
-    const facets = data?.facets.projects ?? [];
+    const facets = facetData?.facets.projects ?? [];
     const options: SelectOption<string>[] = [
       { value: "", label: t("usage.filterAll") },
       ...facets.map((item) => ({
@@ -583,7 +714,7 @@ export function UsageView({
       options.push({ value: projectKey, label: baseName(cleanLabel), hint: cleanLabel });
     }
     return options;
-  }, [data?.facets.projects, projectKey, t]);
+  }, [facetData?.facets.projects, projectKey, t]);
 
   const statusOptions = useMemo<SelectOption<StatusFilter>[]>(
     () => [
@@ -606,21 +737,31 @@ export function UsageView({
   );
 
   const facetProviderTotal = useMemo(() => {
-    const counts = data?.facets.byProvider;
-    if (!counts) return 0;
-    return counts.claude + counts.codex + counts.antigravity;
-  }, [data?.facets.byProvider]);
+    if (!providerFacetCounts) return 0;
+    return providerFacetCounts.claude + providerFacetCounts.codex + providerFacetCounts.antigravity;
+  }, [providerFacetCounts]);
 
-  const resolvedGranularity = data?.resolvedGranularity ?? "hour";
-  const canStackMetric = metric === "tokens" || metric === "requests";
-  const effectiveStacked = chartMode === "stacked" && canStackMetric;
-  const showHeatmap = range === "all" && allChartView === "heatmap" && (!data || resolvedGranularity === "day");
+  const customSpanMs =
+    range === "custom"
+      ? (dateRange.followNow ? Date.now() : Date.parse(dateRange.endIso)) - Date.parse(dateRange.startIso)
+      : Number.NaN;
+  const fallbackGranularity: "hour" | "day" =
+    range === "today" || range === "24h"
+      ? "hour"
+      : range === "custom" && Number.isFinite(customSpanMs) && customSpanMs <= 86_400_000
+        ? "hour"
+        : "day";
+  const resolvedGranularity = scopedData?.resolvedGranularity ?? fallbackGranularity;
+  const isMultiProviderScope = provider === "all" && !sessionFilterKey;
+  const canStackMetric = metric === "cost" || metric === "requests" || metric === "tokens";
+  const effectiveStacked = isMultiProviderScope && canStackMetric;
+  const showHeatmap = range === "all" && allChartView === "heatmap" && (!scopedData || resolvedGranularity === "day");
 
   const multiDayWindow = useMemo(() => {
     if (range === "today") return false;
     if (range !== "24h" && range !== "custom") return true;
-    const startIso = data?.rangeStartIso;
-    const endIso = data?.rangeEndIso;
+    const startIso = scopedData?.rangeStartIso;
+    const endIso = scopedData?.rangeEndIso;
     if (startIso && endIso) {
       const s = new Date(startIso);
       const e = new Date(Date.parse(endIso) - 1);
@@ -629,17 +770,18 @@ export function UsageView({
       }
     }
     return false;
-  }, [data?.rangeEndIso, data?.rangeStartIso, range]);
+  }, [range, scopedData?.rangeEndIso, scopedData?.rangeStartIso]);
 
   const trendItems = useMemo<TrendBarItem[]>(() => {
-    if (!data?.buckets.length) return [];
+    if (!scopedData?.buckets.length) return [];
     const shortHour = resolvedGranularity === "hour" && (range === "today" || range === "24h" || (range === "custom" && !multiDayWindow));
-    return data.buckets.map((b) => {
+    return scopedData.buckets.map((b) => {
       const axisLabel = shortHour ? b.label.slice(11, 16) : b.label.slice(5);
       let value = 0;
       let valueText = "—";
       let hasData = false;
       let providerValues: Record<ProviderId, number> | undefined;
+      let partialCoverageLabel: string | undefined;
       if (metric === "tokens") {
         value = b.tokens.total ?? 0;
         valueText = b.requests > 0 && b.tokens.total === null ? "—" : formatCompactCount(b.tokens.total ?? 0, locale);
@@ -647,8 +789,12 @@ export function UsageView({
         providerValues = b.tokensByProvider;
       } else if (metric === "cost") {
         value = b.costUsd ?? 0;
-        valueText = b.requests === 0 ? "—" : b.costUsd != null ? formatUsd(b.costUsd, locale) : t("usage.unpriced");
+        valueText = b.requests === 0 ? "—" : b.costUsd != null ? formatDetailedUsd(b.costUsd, locale) : t("usage.unpriced");
         hasData = b.requests > 0 && b.costUsd !== null;
+        providerValues = b.costByProvider;
+        if (b.pricedRequests > 0 && b.pricedRequests < b.requests) {
+          partialCoverageLabel = t("usage.kpi.partialCost", { priced: b.pricedRequests, total: b.requests });
+        }
       } else if (metric === "requests") {
         value = b.requests;
         valueText = formatInteger(b.requests, locale);
@@ -662,7 +808,7 @@ export function UsageView({
       const detailParts = [
         `${formatInteger(b.requests, locale)} ${t("usage.reqUnit")}`,
         b.tokens.total != null ? formatCompactCount(b.tokens.total, locale) : null,
-        b.costUsd != null ? formatUsd(b.costUsd, locale) : null,
+        b.costUsd != null ? formatDetailedUsd(b.costUsd, locale) : null,
         b.cacheHitRate != null ? `${t("usage.cacheShort")} ${formatPercentValue(b.cacheHitRate, 1)}` : null,
       ].filter(Boolean);
 
@@ -675,12 +821,13 @@ export function UsageView({
         detailText: detailParts.join(" · "),
         hasData,
         providerValues,
+        partialCoverageLabel,
       };
     });
-  }, [data?.buckets, locale, metric, multiDayWindow, range, resolvedGranularity, t]);
+  }, [locale, metric, multiDayWindow, range, resolvedGranularity, scopedData?.buckets, t]);
 
   const heatmapItems = useMemo<HeatmapDayItem[]>(() => {
-    const buckets = data?.buckets;
+    const buckets = scopedData?.buckets;
     if (!showHeatmap || !buckets?.length) return [];
     const items: HeatmapDayItem[] = [];
     for (let i = 0; i < trendItems.length && i < buckets.length; i += 1) {
@@ -695,10 +842,12 @@ export function UsageView({
         detailText: item.detailText,
         hasData: item.hasData,
         hasActivity: bucket.requests > 0,
+        providerValues: effectiveStacked ? item.providerValues : undefined,
+        partialCoverageLabel: item.partialCoverageLabel,
       });
     }
     return items;
-  }, [data?.buckets, showHeatmap, trendItems]);
+  }, [effectiveStacked, scopedData?.buckets, showHeatmap, trendItems]);
 
   const formatActiveHeatmapDays = useCallback(
     (count: number) => (count > 0 ? t("usage.heatmap.activeDays", { count }) : ""),
@@ -706,16 +855,35 @@ export function UsageView({
   );
 
   const formatChartAxis = useCallback(
-    (val: number) => {
-      if (metric === "cost") return formatUsd(val, locale);
-      if (metric === "cacheHit") return formatPercentValue(val, 0);
+    (val: number, step?: number) => {
+      if (metric === "cost") return formatCostAxisTick(val, step, locale);
+      if (metric === "cacheHit") {
+        if (val <= 0) return "0%";
+        if (step !== undefined && step > 0 && step < 0.001) {
+          return `${val.toExponential(1)}%`;
+        }
+        const digits =
+          step !== undefined && step > 0 && step < 1
+            ? Math.min(3, Math.max(1, Math.ceil(-Math.log10(step))))
+            : 0;
+        return formatPercentValue(val, digits);
+      }
       return formatCompactCount(val, locale);
     },
     [locale, metric],
   );
 
+  const formatProviderValue = useCallback(
+    (val: number) => {
+      if (metric === "cost") return formatDetailedUsd(val, locale);
+      if (metric === "requests" || metric === "tokens") return formatInteger(Math.round(val), locale);
+      return formatPercentValue(val, 1);
+    },
+    [locale, metric],
+  );
+
   const modelDistItems = useMemo<DistributionItem[]>(() => {
-    return (data?.byModel ?? []).slice(0, 8).map((row) => ({
+    return (scopedData?.byModel ?? []).slice(0, 8).map((row) => ({
       id: row.id,
       label: formatModelLabel(row.label, unknownModelLabel),
       valueText: formatCompactCount(row.tokens.total, locale),
@@ -730,10 +898,10 @@ export function UsageView({
       provider: row.provider,
       active: model === row.id,
     }));
-  }, [data?.byModel, locale, model, t, unknownModelLabel]);
+  }, [locale, model, scopedData?.byModel, t, unknownModelLabel]);
 
   const appDistItems = useMemo<DistributionItem[]>(() => {
-    return (data?.byApp ?? []).map((row) => {
+    return (scopedData?.byApp ?? []).map((row) => {
       const prov = row.provider;
       return {
         id: row.id,
@@ -751,21 +919,40 @@ export function UsageView({
         active: provider === row.id,
       };
     });
-  }, [data?.byApp, locale, provider, providerLabels, t]);
+  }, [locale, provider, providerLabels, scopedData?.byApp, t]);
 
-  const summary = data?.summary;
-  const totalPages = Math.max(1, Math.ceil((data?.totalRequests ?? 0) / USAGE_PAGE_SIZE));
-  const safePage = Math.min(page, totalPages - 1);
-  const requests = useMemo(() => data?.requests ?? [], [data?.requests]);
+  const summary = scopedData?.summary;
+  const totalPages = Math.max(1, Math.ceil((scopedData?.totalRequests ?? 0) / USAGE_PAGE_SIZE));
+  const requestedPage = Math.min(page, totalPages - 1);
+  const displayedPage = Math.min(scopedData?.page ?? requestedPage, totalPages - 1);
+  const isPagePending = Boolean(query.isPlaceholderData && !isScopePending && displayedPage !== requestedPage);
+  const requests = useMemo(() => scopedData?.requests ?? [], [scopedData?.requests]);
 
   const pager =
     totalPages > 1 ? (
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Button theme={theme} compact iconOnly icon="ChevronLeft" label={t("list.previous")} disabled={safePage <= 0} onPress={() => setPage(safePage - 1)} />
+        <Button
+          theme={theme}
+          compact
+          iconOnly
+          icon="ChevronLeft"
+          label={t("list.previous")}
+          disabled={isPagePending || displayedPage <= 0}
+          onPress={() => setPage(Math.max(0, displayedPage - 1))}
+        />
         <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-          {t("list.page", { page: safePage + 1, pages: totalPages })}
+          {t("list.page", { page: displayedPage + 1, pages: totalPages })}
         </Text>
-        <Button theme={theme} compact iconOnly icon="ChevronRight" label={t("list.next")} disabled={safePage >= totalPages - 1} onPress={() => setPage(safePage + 1)} />
+        {isPagePending ? <ActivityIndicator size="small" color={c.foregroundMuted} /> : null}
+        <Button
+          theme={theme}
+          compact
+          iconOnly
+          icon="ChevronRight"
+          label={t("list.next")}
+          disabled={isPagePending || displayedPage >= totalPages - 1}
+          onPress={() => setPage(Math.min(totalPages - 1, displayedPage + 1))}
+        />
       </View>
     ) : null;
 
@@ -777,11 +964,13 @@ export function UsageView({
         : t("usage.unpriced");
 
   const tokensDisplay =
-    !summary || summary.requests === 0
-      ? "0"
-      : summary.tokens.total != null
-        ? formatCompactCount(summary.tokens.total, locale)
-        : "—";
+    !summary
+      ? "—"
+      : summary.requests === 0
+        ? "0"
+        : summary.tokens.total != null
+          ? formatCompactCount(summary.tokens.total, locale)
+          : "—";
 
   const kpiCards: Array<{ key: KpiMetric; label: string; value: string; sub: string }> = [
     {
@@ -800,7 +989,7 @@ export function UsageView({
     {
       key: "requests",
       label: t("usage.kpi.requests"),
-      value: formatInteger(summary?.requests ?? 0, locale),
+      value: summary ? formatInteger(summary.requests, locale) : "—",
       sub: summary && summary.errorRequests > 0 ? t("usage.kpi.errors", { count: summary.errorRequests }) : t("usage.kpi.deduped"),
     },
     {
@@ -853,7 +1042,7 @@ export function UsageView({
     <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
       {/* Band 2: Pure-Text Telemetry Strip (exact same 34px geometry as Sessions / Extensions / Trash) */}
       <TelemetryStrip theme={theme} compact={compact}>
-        <TelemetryItem theme={theme} label={t("usage.kpi.requests")} value={formatInteger(summary?.requests ?? 0, locale)} mono />
+        <TelemetryItem theme={theme} label={t("usage.kpi.requests")} value={summary ? formatInteger(summary.requests, locale) : "—"} mono />
         <TelemetryDivider theme={theme} />
         <TelemetryItem theme={theme} label={t("usage.kpi.tokensShort")} value={tokensDisplay} mono />
         <TelemetryDivider theme={theme} />
@@ -888,7 +1077,7 @@ export function UsageView({
             theme={theme}
             value={provider}
             total={facetProviderTotal}
-            counts={data?.facets.byProvider}
+            counts={providerFacetCounts}
             onChange={changeProvider}
             labels={providerLabels}
           />
@@ -912,6 +1101,7 @@ export function UsageView({
             value={dateRangeValue}
             highlighted={range !== "today"}
             accentColor={accentColor}
+            accentForeground={accentForeground}
             onChange={handleDateRangeChange}
           />
           {!compact ? <TelemetryDivider theme={theme} /> : null}
@@ -978,7 +1168,7 @@ export function UsageView({
             text={t("usage.sessionBanner", {
               session:
                 normalizeSingleLine(sessionFilterTitle) ||
-                normalizeSingleLine(data?.requests[0]?.sessionTitle) ||
+                normalizeSingleLine(scopedData?.requests[0]?.sessionTitle) ||
                 sessionFilterKey,
             })}
             action={
@@ -987,13 +1177,13 @@ export function UsageView({
                 compact
                 icon="X"
                 label={t("usage.clearSessionFilter")}
-                onPress={onClearSessionFilter}
+                onPress={() => exitSessionScope()}
               />
             }
           />
         ) : null}
 
-        {query.isError ? (
+        {query.isError && scopedData ? (
           <Banner
             theme={theme}
             tone="danger"
@@ -1004,9 +1194,31 @@ export function UsageView({
       </View>
 
       {/* Band 4: Scrollable Graphical Analytics & Drill-down Workspace */}
-      {query.isPending && !data ? (
+      {sessionTransitionPending || (query.isPending && !data) ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <ActivityIndicator color={c.foregroundMuted} />
+        </View>
+      ) : query.isError && !scopedData ? (
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24 }}>
+          <View
+            style={{
+              maxWidth: 420,
+              width: "100%",
+              padding: 18,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: c.statusDanger,
+              backgroundColor: c.surface1,
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            <Icon name="AlertTriangle" size={20} color={c.statusDanger} />
+            <Text style={{ color: c.foreground, fontSize: 13, textAlign: "center", lineHeight: 19 }}>
+              {t("usage.loadError", { message: errorText(query.error) })}
+            </Text>
+            <Button theme={theme} compact label={t("status.retry")} onPress={() => void query.refetch()} />
+          </View>
         </View>
       ) : (
         <ScrollView style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ padding: px, gap: 14 }}>
@@ -1102,11 +1314,13 @@ export function UsageView({
                 <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1, minWidth: 0 }}>
                   {showHeatmap
                     ? `${t(`usage.metricTitle.${metric}`)} · ${t("usage.heatmap.title")}`
-                    : `${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`}
+                    : scopedData
+                      ? `${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`
+                      : t(`usage.metricTitle.${metric}`)}
                 </Text>
               </View>
 
-              {range === "all" || canStackMetric ? (
+              {range === "all" ? (
                 <View
                   accessibilityRole="tablist"
                   style={{
@@ -1119,109 +1333,118 @@ export function UsageView({
                     gap: 2,
                   }}
                 >
-                  {range === "all" ? (
-                    <Pressable
-                      key="heatmap"
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: allChartView === "heatmap" }}
-                      onPress={() => setAllChartView("heatmap")}
+                  <Pressable
+                    ref={heatmapTabRef}
+                    key="heatmap"
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: allChartView === "heatmap" }}
+                    onPress={() => setAllChartView("heatmap")}
+                    {...webTabProps({
+                      id: heatmapTabId,
+                      controls: chartPanelId,
+                      selected: allChartView === "heatmap",
+                      onKeyDown: (event) => handleChartTabKeyDown("heatmap", event),
+                    })}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: 4,
+                      backgroundColor: allChartView === "heatmap" ? c.surface2 : "transparent",
+                    }}
+                  >
+                    <Text
                       style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 4,
-                        backgroundColor: allChartView === "heatmap" ? c.surface2 : "transparent",
+                        color: allChartView === "heatmap" ? c.foreground : c.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: allChartView === "heatmap" ? "700" : "500",
                       }}
                     >
-                      <Text
-                        style={{
-                          color: allChartView === "heatmap" ? c.foreground : c.foregroundMuted,
-                          fontSize: 11,
-                          fontWeight: allChartView === "heatmap" ? "700" : "500",
-                        }}
-                      >
-                        {t("usage.chartMode.heatmap")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {range === "all" && !canStackMetric ? (
-                    <Pressable
-                      key="bar"
-                      accessibilityRole="tab"
-                      accessibilityState={{ selected: allChartView === "bar" }}
-                      onPress={() => setAllChartView("bar")}
+                      {t("usage.chartMode.heatmap")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    ref={trendTabRef}
+                    key="trend"
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: allChartView === "trend" }}
+                    onPress={() => setAllChartView("trend")}
+                    {...webTabProps({
+                      id: trendTabId,
+                      controls: chartPanelId,
+                      selected: allChartView === "trend",
+                      onKeyDown: (event) => handleChartTabKeyDown("trend", event),
+                    })}
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      borderRadius: 4,
+                      backgroundColor: allChartView === "trend" ? c.surface2 : "transparent",
+                    }}
+                  >
+                    <Text
                       style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 4,
-                        backgroundColor: allChartView === "bar" ? c.surface2 : "transparent",
+                        color: allChartView === "trend" ? c.foreground : c.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: allChartView === "trend" ? "700" : "500",
                       }}
                     >
-                      <Text
-                        style={{
-                          color: allChartView === "bar" ? c.foreground : c.foregroundMuted,
-                          fontSize: 11,
-                          fontWeight: allChartView === "bar" ? "700" : "500",
-                        }}
-                      >
-                        {t("usage.chartMode.bar")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                  {canStackMetric
-                    ? (["bar", "stacked"] as const).map((m) => {
-                        const active = (range !== "all" || allChartView === "bar") && chartMode === m;
-                        return (
-                          <Pressable
-                            key={m}
-                            accessibilityRole="tab"
-                            accessibilityState={{ selected: active }}
-                            onPress={() => {
-                              if (range === "all") setAllChartView("bar");
-                              setChartMode(m);
-                            }}
-                            style={{
-                              paddingHorizontal: 8,
-                              paddingVertical: 4,
-                              borderRadius: 4,
-                              backgroundColor: active ? c.surface2 : "transparent",
-                            }}
-                          >
-                            <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11, fontWeight: active ? "700" : "500" }}>
-                              {t(`usage.chartMode.${m}`)}
-                            </Text>
-                          </Pressable>
-                        );
-                      })
-                    : null}
+                      {effectiveStacked ? t("usage.chartMode.stacked") : t("usage.chartMode.bar")}
+                    </Text>
+                  </Pressable>
                 </View>
               ) : null}
             </View>
 
-            {showHeatmap ? (
-              <UsageHeatmap
-                theme={theme}
-                items={heatmapItems}
-                locale={locale}
-                emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
-                lessLabel={t("usage.heatmap.less")}
-                moreLabel={t("usage.heatmap.more")}
-                noActivityLabel={t("usage.heatmap.noActivity")}
-                formatActiveDays={formatActiveHeatmapDays}
-                compact={compact}
-                accentColor={accentColor}
-              />
-            ) : (
-              <BarTrendChart
-                theme={theme}
-                items={trendItems}
-                stacked={effectiveStacked}
-                formatAxis={formatChartAxis}
-                emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
-                compact={compact}
-                providerLabels={engineLabels}
-                accentColor={accentColor}
-              />
-            )}
+            <View
+              {...(range === "all"
+                ? webTabPanelProps({
+                    id: chartPanelId,
+                    labelledBy: allChartView === "heatmap" ? heatmapTabId : trendTabId,
+                  })
+                : undefined)}
+            >
+              {isScopePending ? (
+                <View
+                  style={{
+                    height: 164,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    borderRadius: 5,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                    backgroundColor: c.surface0,
+                  }}
+                >
+                  <ActivityIndicator color={c.foregroundMuted} />
+                </View>
+              ) : showHeatmap ? (
+                <UsageHeatmap
+                  theme={theme}
+                  items={heatmapItems}
+                  locale={locale}
+                  emptyLabel={metric === "cost" && (scopedData?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
+                  lessLabel={t("usage.heatmap.less")}
+                  moreLabel={t("usage.heatmap.more")}
+                  noActivityLabel={t("usage.heatmap.noActivity")}
+                  formatActiveDays={formatActiveHeatmapDays}
+                  compact={compact}
+                  accentColor={accentColor}
+                  providerLabels={effectiveStacked ? engineLabels : undefined}
+                />
+              ) : (
+                <BarTrendChart
+                  theme={theme}
+                  items={trendItems}
+                  stacked={effectiveStacked}
+                  formatAxis={formatChartAxis}
+                  formatProviderValue={formatProviderValue}
+                  emptyLabel={metric === "cost" && (scopedData?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
+                  compact={compact}
+                  providerLabels={effectiveStacked ? engineLabels : undefined}
+                  accentColor={accentColor}
+                />
+              )}
+            </View>
           </View>
 
           {/* Section 3: Graphical Model & Engine Distribution Cards */}
@@ -1232,18 +1455,24 @@ export function UsageView({
                   {t("usage.distModels")}
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>
-                  {data?.byModel.length ?? 0}
+                  {scopedData ? scopedData.byModel.length : "—"}
                 </Text>
               </View>
-              <DistributionBars
-                theme={theme}
-                items={modelDistItems}
-                emptyLabel={t("usage.emptyRange")}
-                onSelect={(id) => {
-                  setModel((cur) => (cur === id ? null : id));
-                  setPage(0);
-                }}
-              />
+              {isScopePending ? (
+                <View style={{ paddingVertical: 24, alignItems: "center" }}>
+                  <ActivityIndicator size="small" color={c.foregroundMuted} />
+                </View>
+              ) : (
+                <DistributionBars
+                  theme={theme}
+                  items={modelDistItems}
+                  emptyLabel={t("usage.emptyRange")}
+                  onSelect={(id) => {
+                    setModel((cur) => (cur === id ? null : id));
+                    setPage(0);
+                  }}
+                />
+              )}
             </View>
 
             <View style={{ flex: 1, minWidth: 0, overflow: "hidden", borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
@@ -1252,19 +1481,25 @@ export function UsageView({
                   {t("usage.distApps")}
                 </Text>
                 <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>
-                  {data?.byApp.length ?? 0}
+                  {scopedData ? scopedData.byApp.length : "—"}
                 </Text>
               </View>
-              <DistributionBars
-                theme={theme}
-                items={appDistItems}
-                emptyLabel={t("usage.emptyRange")}
-                onSelect={(id) => {
-                  if (id === "claude" || id === "codex" || id === "antigravity") {
-                    changeProvider(provider === id ? "all" : id);
-                  }
-                }}
-              />
+              {isScopePending ? (
+                <View style={{ paddingVertical: 24, alignItems: "center" }}>
+                  <ActivityIndicator size="small" color={c.foregroundMuted} />
+                </View>
+              ) : (
+                <DistributionBars
+                  theme={theme}
+                  items={appDistItems}
+                  emptyLabel={t("usage.emptyRange")}
+                  onSelect={(id) => {
+                    if (id === "claude" || id === "codex" || id === "antigravity") {
+                      changeProvider(provider === id ? "all" : id);
+                    }
+                  }}
+                />
+              )}
             </View>
           </View>
 
@@ -1288,10 +1523,10 @@ export function UsageView({
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }} contentContainerStyle={{ gap: 4, alignItems: "center" }}>
                 {(
                   [
-                    { key: "requests" as const, label: t("usage.tab.requests"), count: data?.totalRequests ?? 0 },
-                    { key: "vendors" as const, label: t("usage.tab.vendors"), count: data?.byVendor.length ?? 0 },
-                    { key: "models" as const, label: t("usage.tab.models"), count: data?.byModel.length ?? 0 },
-                    { key: "projects" as const, label: t("usage.tab.projects"), count: data?.byProject.length ?? 0 },
+                    { key: "requests" as const, label: t("usage.tab.requests"), count: scopedData ? String(scopedData.totalRequests) : "—" },
+                    { key: "vendors" as const, label: t("usage.tab.vendors"), count: scopedData ? String(scopedData.byVendor.length) : "—" },
+                    { key: "models" as const, label: t("usage.tab.models"), count: scopedData ? String(scopedData.byModel.length) : "—" },
+                    { key: "projects" as const, label: t("usage.tab.projects"), count: scopedData ? String(scopedData.byProject.length) : "—" },
                   ] as const
                 ).map((tab) => {
                   const active = drillTab === tab.key;
@@ -1358,7 +1593,11 @@ export function UsageView({
             </View>
 
             {/* Tab Content: Request Logs Table (modeled after 3.png) */}
-            {drillTab === "requests" ? (
+            {isScopePending ? (
+              <View style={{ padding: 36, alignItems: "center" }}>
+                <ActivityIndicator color={c.foregroundMuted} />
+              </View>
+            ) : drillTab === "requests" ? (
               requests.length === 0 ? (
                 <View style={{ padding: 32, alignItems: "center", gap: 8 }}>
                   <Icon name="BarChart3" size={22} color={c.foregroundMuted} />
@@ -1434,7 +1673,7 @@ export function UsageView({
                       }}
                     >
                       <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-                        {t("list.showing", { shown: requests.length, total: data?.totalRequests ?? 0 })}
+                        {t("list.showing", { shown: requests.length, total: scopedData?.totalRequests ?? 0 })}
                       </Text>
                       {pager}
                     </View>
@@ -1444,10 +1683,10 @@ export function UsageView({
             ) : null}
 
             {/* Tab Content: Vendors Breakdown */}
-            {drillTab === "vendors" ? (
+            {!isScopePending && drillTab === "vendors" ? (
               <BreakdownTable
                 theme={theme}
-                rows={data?.byVendor ?? []}
+                rows={scopedData?.byVendor ?? []}
                 locale={locale}
                 emptyLabel={t("usage.emptyRange")}
                 formatName={(row) => formatVendorLabel(row.label, sessionLogLabel)}
@@ -1460,10 +1699,10 @@ export function UsageView({
             ) : null}
 
             {/* Tab Content: Models Breakdown */}
-            {drillTab === "models" ? (
+            {!isScopePending && drillTab === "models" ? (
               <BreakdownTable
                 theme={theme}
-                rows={data?.byModel ?? []}
+                rows={scopedData?.byModel ?? []}
                 locale={locale}
                 emptyLabel={t("usage.emptyRange")}
                 formatName={(row) => formatModelLabel(row.label, unknownModelLabel)}
@@ -1476,10 +1715,10 @@ export function UsageView({
             ) : null}
 
             {/* Tab Content: Projects Breakdown */}
-            {drillTab === "projects" ? (
+            {!isScopePending && drillTab === "projects" ? (
               <BreakdownTable
                 theme={theme}
-                rows={data?.byProject ?? []}
+                rows={scopedData?.byProject ?? []}
                 locale={locale}
                 emptyLabel={t("usage.emptyRange")}
                 formatName={(row) => baseName(row.label)}
@@ -1754,7 +1993,8 @@ const BreakdownTable = memo(function BreakdownTable({
       {rows.map((row, idx) => {
         const active = selectedId === row.id;
         const sub = formatSub ? formatSub(row) : row.sublabel;
-        const barColor = row.provider ? providerBrandColor(row.provider) : activeAccentColor(theme, "all");
+        const barColor = row.provider ? providerBrandColor(row.provider) : c.foregroundMuted;
+        const activeBorderColor = row.provider ? barColor : c.foreground;
         return (
           <Pressable
             key={row.id}
@@ -1770,7 +2010,7 @@ const BreakdownTable = memo(function BreakdownTable({
               borderBottomWidth: idx === rows.length - 1 ? 0 : 1,
               borderBottomColor: c.border,
               borderLeftWidth: 2.5,
-              borderLeftColor: active ? barColor : "transparent",
+              borderLeftColor: active ? activeBorderColor : "transparent",
               backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
             })}
           >

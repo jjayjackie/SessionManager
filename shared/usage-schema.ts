@@ -162,10 +162,18 @@ export const UsageSummarySchema = z.object({
 });
 export type UsageSummary = z.infer<typeof UsageSummarySchema>;
 
+export const ProviderCostSchema = z.object({
+  claude: z.number().nonnegative(),
+  codex: z.number().nonnegative(),
+  antigravity: z.number().nonnegative(),
+});
+export type ProviderCost = z.infer<typeof ProviderCostSchema>;
+
 export const UsageBucketSchema = z.object({
   key: z.string(), label: z.string(), startIso: z.string(), endIso: z.string(),
   requests: count, tokens: TokenBreakdownSchema, costUsd: measurement, pricedRequests: count, cacheHitRate: measurement,
   byProvider: ProviderCountsSchema, tokensByProvider: ProviderCountsSchema,
+  costByProvider: ProviderCostSchema.default({ claude: 0, codex: 0, antigravity: 0 }),
 });
 export type UsageBucket = z.infer<typeof UsageBucketSchema>;
 

@@ -185,11 +185,15 @@ function breakdown(
 function providerTotals(rows: readonly UsageRequestLog[]) {
   const requests = providerCounts();
   const tokens = providerCounts();
+  const cost = providerCounts();
   for (const row of rows) {
     requests[row.provider] += 1;
     tokens[row.provider] += row.tokens.total ?? 0;
+    if (row.costUsd !== null && Number.isFinite(row.costUsd) && row.costUsd > 0) {
+      cost[row.provider] += row.costUsd;
+    }
   }
-  return { requests, tokens };
+  return { requests, tokens, cost };
 }
 
 const iso = (value: number) => new Date(value).toISOString();
@@ -226,7 +230,8 @@ function bucketResults(
     return {
       key: iso(key), label: granularity === "hour" ? local.slice(0, 16).replace("T", " ") : local.slice(0, 10),
       startIso: iso(start === null ? key : Math.max(key, start)), endIso: iso(Math.min(next(key), end)),
-      requests, tokens, costUsd, pricedRequests, cacheHitRate, byProvider: counts.requests, tokensByProvider: counts.tokens,
+      requests, tokens, costUsd, pricedRequests, cacheHitRate,
+      byProvider: counts.requests, tokensByProvider: counts.tokens, costByProvider: counts.cost,
     };
   });
 }

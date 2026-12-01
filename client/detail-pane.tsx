@@ -4,7 +4,7 @@ import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatBytes, resumeCommand } from "../shared/format";
-import type { DetailOutput, FileKind } from "../shared/schema";
+import type { DetailOutput, FileKind, ProviderId } from "../shared/schema";
 import { useSessionDetail } from "./data";
 import { errorText, formatDateTime, reasonFromError } from "./format";
 import { messages } from "./messages";
@@ -21,7 +21,7 @@ interface Props {
   onDelete(key: string): void;
   onDeleteMany?: (keys: string[]) => void;
   onOpenSession(key: string): void;
-  onOpenUsage?: (sessionKey: string, sessionTitle?: string) => void;
+  onOpenUsage?: (sessionKey: string, sessionTitle?: string, provider?: ProviderId) => void;
   openAgent?: (agentId: string) => void;
 }
 
@@ -96,7 +96,7 @@ function DetailBody({
   onDelete(key: string): void;
   onDeleteMany?: (keys: string[]) => void;
   onOpenSession(key: string): void;
-  onOpenUsage?: (sessionKey: string, sessionTitle?: string) => void;
+  onOpenUsage?: (sessionKey: string, sessionTitle?: string, provider?: ProviderId) => void;
   openAgent?: (agentId: string) => void;
 }) {
   const { t, locale } = useTranslation(messages);
@@ -187,7 +187,7 @@ function DetailBody({
             <Button theme={theme} compact icon="ExternalLink" label={t("detail.openAgent")} onPress={() => openAgent(agent.agentId)} />
           ) : null}
           {onOpenUsage ? (
-            <Button theme={theme} compact icon="BarChart3" label={t("detail.openUsage")} onPress={() => onOpenUsage(usageTargetKey, usageTargetTitle)} />
+            <Button theme={theme} compact icon="BarChart3" label={t("detail.openUsage")} onPress={() => onOpenUsage(usageTargetKey, usageTargetTitle, s.provider)} />
           ) : null}
           <Button theme={theme} compact icon="Trash2" variant="danger" label={t("detail.delete")} disabled={Boolean(detail.blocked)} onPress={() => onDelete(s.key)} />
           {standaloneChildKeys.length > 0 && onDeleteMany ? (
@@ -276,7 +276,7 @@ function DetailBody({
           sessionKey={usageTargetKey}
           telemetry={detail.telemetry}
           locale={locale}
-          onOpenUsage={onOpenUsage ? () => onOpenUsage(usageTargetKey, usageTargetTitle) : undefined}
+          onOpenUsage={onOpenUsage ? () => onOpenUsage(usageTargetKey, usageTargetTitle, s.provider) : undefined}
         />
       ) : null}
 

@@ -1189,3 +1189,67 @@ it("handles explicit-time exclusive 24h boundaries and repeated fall-back DST ho
     ],
   );
 });
+
+it("aggregates per-provider bucket costByProvider across priced and unpriced providers", async (t) => {
+  const host = await makeHost("usage-cost-by-provider");
+  t.after(host.cleanup);
+  const claudeId = randomUUID();
+  const codexId = randomUUID();
+  await writeTranscript(host, "project", claudeId, [
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      cwd: "/work/app",
+      timestamp: created,
+      requestId: "claude-priced",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 500 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      cwd: "/work/app",
+      timestamp: later,
+      requestId: "claude-unpriced",
+      message: {
+        role: "assistant",
+        model: "custom-unpriced-alias",
+        usage: { input_tokens: 200, output_tokens: 100 },
+      },
+    },
+  ]);
+  const codexUsage = { input_tokens: 2_000, cached_input_tokens: 0, output_tokens: 400, total_tokens: 2_400 };
+  await writeFileDeep(
+    join(host.codex, "sessions", `rollout-2026-01-18T19-30-00-${codexId}.jsonl`),
+    jsonl([
+      { type: "session_meta", timestamp: created, payload: { id: codexId, cwd: "/work/app" } },
+      { type: "turn_context", timestamp: created, payload: { turn_id: "turn-1", model: "gpt-5.2-codex" } },
+      { type: "token_usage_record", timestamp: created, payload: { thread_id: codexId, turn_id: "turn-1", response_id: "r1", usage: codexUsage } },
+    ]),
+  );
+
+  const service = manager(host, { now });
+  const all = UsageOutputSchema.parse(await service.queryUsage(query({ range: "all", timeZone: "UTC", tzOffsetMinutes: 0 })));
+  const claudeOnly = UsageOutputSchema.parse(await service.queryUsage(query({ range: "all", provider: "claude", timeZone: "UTC", tzOffsetMinutes: 0 })));
+  const codexOnly = UsageOutputSchema.parse(await service.queryUsage(query({ range: "all", provider: "codex", timeZone: "UTC", tzOffsetMinutes: 0 })));
+
+  assert.equal(all.totalRequests, 3);
+  assert.equal(all.buckets.length, 1);
+  const bucket = all.buckets[0];
+  assert.equal(bucket.requests, 3);
+  assert.equal(bucket.pricedRequests, 2);
+  assert.equal(claudeOnly.summary.requests, 2);
+  assert.equal(claudeOnly.summary.pricedRequests, 1);
+  const unpricedRow = all.requests.find((row) => row.model === "custom-unpriced-alias");
+  assert.ok(unpricedRow);
+  assert.equal(unpricedRow.costUsd, null);
+  assert.ok(claudeOnly.summary.costUsd !== null && claudeOnly.summary.costUsd > 0);
+  assert.ok(codexOnly.summary.costUsd !== null && codexOnly.summary.costUsd > 0);
+  assert.equal(bucket.costByProvider.claude, claudeOnly.summary.costUsd);
+  assert.equal(bucket.costByProvider.codex, codexOnly.summary.costUsd);
+  assert.equal(bucket.costByProvider.antigravity, 0);
+  assert.ok(Math.abs(bucket.costByProvider.claude + bucket.costByProvider.codex - (bucket.costUsd ?? 0)) < 1e-12);
+});

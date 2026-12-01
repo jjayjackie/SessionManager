@@ -15,6 +15,7 @@ import {
   type LocalDateTimeCandidate,
 } from "./format";
 import { messages } from "./messages";
+import { accessibleFillPair } from "./ui";
 
 export interface DateRangeValue {
   range: UsageRange;
@@ -35,6 +36,7 @@ export interface DateRangePickerProps {
   compact?: boolean;
   highlighted?: boolean;
   accentColor?: string;
+  accentForeground?: string;
 }
 
 type PresetRange = "today" | "24h" | "7d" | "14d" | "30d" | "all";
@@ -215,10 +217,16 @@ export function DateRangePicker({
   compact,
   highlighted,
   accentColor,
+  accentForeground,
 }: DateRangePickerProps) {
   const { t, locale } = useTranslation(messages);
   const c = theme.colors;
   const accent = accentColor ?? c.accent;
+  const isMonochromeAccent = accent === c.foreground;
+  const fillPair = accessibleFillPair(theme, accent);
+  const fillBg = fillPair.backgroundColor;
+  const fillBorder = fillPair.borderColor;
+  const onAccent = accentForeground && fillBg === accent ? accentForeground : fillPair.inkColor;
   const { width: winWidth, height: winHeight } = useWindowDimensions();
 
   const triggerRef = useRef<View | null>(null);
@@ -762,7 +770,7 @@ export function DateRangePicker({
             >
               <Text
                 style={{
-                  color: selected ? accent : c.foregroundMuted,
+                  color: selected ? c.foreground : c.foregroundMuted,
                   fontSize: 10.5,
                   fontWeight: selected ? "700" : "500",
                   fontFamily: "monospace",
@@ -808,11 +816,14 @@ export function DateRangePicker({
           borderRadius: 7,
           alignItems: "center",
           justifyContent: "center",
-          backgroundColor: accent,
-          opacity: !resolvedDraft.valid ? 0.4 : pressed ? 0.85 : 1,
+          backgroundColor: fillBg,
+          borderWidth: 1.5,
+          borderColor: pressed ? onAccent : fillBorder,
+          transform: pressed ? [{ scale: 0.985 }] : undefined,
+          opacity: !resolvedDraft.valid ? 0.4 : 1,
         })}
       >
-        <Text style={{ color: c.accentForeground, fontSize: 13.5, fontWeight: "700" }}>
+        <Text style={{ color: onAccent, fontSize: 13.5, fontWeight: "700" }}>
           {t("usage.picker.confirm")}
         </Text>
       </Pressable>
@@ -936,8 +947,9 @@ export function DateRangePicker({
               >
                 <Text
                   style={{
-                    color: active ? accent : c.foregroundMuted,
+                    color: active ? c.foreground : c.foregroundMuted,
                     fontSize: 10.5,
+                    fontWeight: active ? "700" : "400",
                     fontFamily: "monospace",
                     fontVariant: ["tabular-nums"],
                   }}
@@ -973,7 +985,7 @@ export function DateRangePicker({
           maxWidth: 320,
         })}
       >
-        <Icon name="Calendar" size={12} color={open || highlighted ? accent : c.foregroundMuted} />
+        <Icon name="Calendar" size={12} color={open || highlighted ? c.foreground : c.foregroundMuted} />
         <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{label}</Text>
         <Text
           numberOfLines={1}
@@ -988,7 +1000,7 @@ export function DateRangePicker({
         >
           {triggerText}
         </Text>
-        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? accent : c.foregroundMuted} />
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} size={13} color={open || highlighted ? c.foreground : c.foregroundMuted} />
       </Pressable>
 
       <NativeModal visible={open} transparent animationType="none" onRequestClose={() => setOpen(false)}>
@@ -1168,7 +1180,7 @@ export function DateRangePicker({
                                   hitSlop={6}
                                   onPress={() => setActiveField("start")}
                                 >
-                                  <Icon name="Calendar" size={14} color={activeField === "start" ? accent : c.foregroundMuted} />
+                                  <Icon name="Calendar" size={14} color={activeField === "start" ? c.foreground : c.foregroundMuted} />
                                 </Pressable>
                               </View>
 
@@ -1205,7 +1217,7 @@ export function DateRangePicker({
                                   <Icon
                                     name="Clock"
                                     size={14}
-                                    color={timeStepperField === "start" ? accent : c.foregroundMuted}
+                                    color={timeStepperField === "start" ? c.foreground : c.foregroundMuted}
                                   />
                                 </Pressable>
                               </View>
@@ -1241,7 +1253,7 @@ export function DateRangePicker({
                         >
                           <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>{t("usage.picker.endTime")}</Text>
                           {draftFollowNow ? (
-                            <Text style={{ color: accent, fontSize: 10.5, fontWeight: "700" }}>{t("usage.picker.now")}</Text>
+                            <Text style={{ color: c.foreground, fontSize: 10.5, fontWeight: "700" }}>{t("usage.picker.now")}</Text>
                           ) : null}
                         </Pressable>
 
@@ -1295,7 +1307,7 @@ export function DateRangePicker({
                                   <Icon
                                     name="Calendar"
                                     size={14}
-                                    color={!draftFollowNow && activeField === "end" ? accent : c.foregroundMuted}
+                                    color={!draftFollowNow && activeField === "end" ? c.foreground : c.foregroundMuted}
                                   />
                                 </Pressable>
                               </View>
@@ -1338,7 +1350,7 @@ export function DateRangePicker({
                                   <Icon
                                     name="Clock"
                                     size={14}
-                                    color={!draftFollowNow && timeStepperField === "end" ? accent : c.foregroundMuted}
+                                    color={!draftFollowNow && timeStepperField === "end" ? c.foreground : c.foregroundMuted}
                                   />
                                 </Pressable>
                               </View>
@@ -1363,13 +1375,13 @@ export function DateRangePicker({
                             height: 16,
                             borderRadius: 4,
                             borderWidth: 1.5,
-                            borderColor: draftFollowNow ? accent : c.border,
-                            backgroundColor: draftFollowNow ? accent : "transparent",
+                            borderColor: draftFollowNow ? fillBorder : c.border,
+                            backgroundColor: draftFollowNow ? fillBg : "transparent",
                             alignItems: "center",
                             justifyContent: "center",
                           }}
                         >
-                          {draftFollowNow ? <Icon name="Check" size={11} color={c.accentForeground} /> : null}
+                          {draftFollowNow ? <Icon name="Check" size={11} color={onAccent} /> : null}
                         </View>
                         <Text style={{ color: c.foregroundMuted, fontSize: 12.5, flexShrink: 1 }}>
                           {t("usage.picker.followNow")}
@@ -1477,9 +1489,9 @@ export function DateRangePicker({
                                 alignItems: "center",
                                 justifyContent: "center",
                                 borderRadius: isEndpoint || isToday ? 6 : 0,
-                                backgroundColor: isEndpoint ? accent : pressed ? c.surface2 : "transparent",
-                                borderWidth: !isEndpoint && isToday ? 1 : 0,
-                                borderColor: !isEndpoint && isToday ? accent : "transparent",
+                                backgroundColor: isEndpoint ? fillBg : pressed ? c.surface2 : "transparent",
+                                borderWidth: isEndpoint && fillBg !== fillBorder ? 1.5 : !isEndpoint && isToday ? 1 : 0,
+                                borderColor: isEndpoint && fillBg !== fillBorder ? fillBorder : !isEndpoint && isToday ? accent : "transparent",
                                 overflow: "hidden",
                               })}
                             >
@@ -1493,18 +1505,17 @@ export function DateRangePicker({
                                     bottom: 2,
                                     left: 0,
                                     backgroundColor: accent,
-                                    opacity: 0.18,
+                                    opacity: isMonochromeAccent ? 0.14 : 0.18,
                                   }}
                                 />
                               ) : null}
                               <Text
                                 style={{
                                   color: isEndpoint
-                                    ? c.accentForeground
-                                    : cell.inCurrentMonth
+                                    ? onAccent
+                                    : cell.inCurrentMonth || isInRange
                                       ? c.foreground
                                       : c.foregroundMuted,
-                                  opacity: !isEndpoint && !cell.inCurrentMonth ? 0.45 : 1,
                                   fontSize: 12.5,
                                   fontWeight: isEndpoint ? "700" : cell.inCurrentMonth ? "600" : "400",
                                   fontVariant: ["tabular-nums"],

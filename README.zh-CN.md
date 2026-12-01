@@ -26,10 +26,10 @@
 
 - 🧩 **多引擎原生适配**：在同一界面统一管理 **Claude Code**、**Codex** 与 **Antigravity** 的原生会话记录，包括在 Paseo 之外通过终端启动的会话，并自动从 `history.jsonl` 召回异常中断的 Antigravity 会话。
 - 🌳 **父子会话与蜂群层级树**：自动将 Antigravity 蜂群 Worker、Claude Code 子 Agent（`<sessionId>/subagents/` 与旧版 `agent-*.jsonl`）以及 Codex 子线程/分支收纳至主会话节点下，支持列表内联展开、搜索命中子会话自动展开、孤儿会话安全保留、环路保护与零重复统计（磁盘占用与用量均不双计）。
-- 📊 **跨引擎用量统计与活跃热力图（`用量`）**：全程只读本地会话日志，汇总去重请求数、Token 消耗、缓存命中率、三大引擎及自定义网关官方静态参考定价与逐请求首字延迟/生成速度；内置锚定式**交互日期时间选择器**（快捷预设、月历选区、夏令时安全边界、`结束时间跟随当前时刻`）、智能自动分桶（`≤24 小时`按小时、`>24 小时`按天、`全部`展示大屏自适应铺满的 **GitHub 风格活跃热力图**与多年度切换）、对齐基线的柱状/按应用堆叠趋势图，以及严格防溢出的请求日志/供应商/模型/项目分页下钻视图。
+- 📊 **跨引擎用量统计与活跃热力图（`用量`）**：全程只读本地会话日志，汇总去重请求数、Token 消耗、缓存命中率、三大引擎及自定义网关官方静态参考定价与逐请求首字延迟/生成速度；内置锚定式**交互日期时间选择器**（快捷预设、月历选区、夏令时安全边界、`结束时间跟随当前时刻`）、智能自动分桶（`≤24 小时`按小时、`>24 小时`按天、`全部`展示大屏自适应铺满的 **GitHub 风格活跃热力图**、单日三引擎构成微条与多年度切换）；「全部」下总成本/请求数/Tokens 统一采用**按应用堆叠**趋势图，切换至单一引擎后自动呈现纯品牌色单柱图且不显示多余堆叠项，并配合严格防溢出的请求日志/供应商/模型/项目分页下钻视图。
 - 🧭 **实时与历史 `/context` · `/status` 遥测**：支持 10 类精细上下文窗口拆分、Antigravity 多 Orchestrator 模型上下文、基于稳定请求 ID 的 `tok/s` 速度曲线、首字延迟与模型/工具耗时、本地限额快照及压缩/状态时间线；绝不读取登录凭据或请求外部账单接口。
 - 🎛️ **Skills / MCP / Agent 插件统一开关（`扩展`）**：集中管理 Claude Code、Codex 与 Antigravity 原生 Skills、MCP 服务与插件开关（绝不介入 Paseo 自身插件），内置零依赖保注释 TOML 编辑、写前 `0600` 自动快照与一键回滚，以及服务端严格脱敏。
-- 🎨 **四视图独立主色与工业风视觉**：全面适配深浅色模式，**全部**采用独立电光紫（`#8B5CF6`）彻底避免与 **Codex** 翠绿（`#10A37F`）撞色，与 **Claude Code** 暖橙（`#D97757`）、**Antigravity** 钴蓝（`#4285F4`）清晰区隔；筛选器统一为锚定下拉菜单，长会话名/项目名自动单行省略不撑破表格。
+- 🎨 **架构级单色中性「全部」+ 纯净品牌色隔离**：全面适配深浅色模式，「全部」视图采用克制高对比单色中性主调与三色品牌微点谱标（彻底避免与 Codex 撞色，也杜绝额外刺眼彩色干扰），仅在 **Claude Code** 暖橙（`#D97757`）、**Codex** 翠绿（`#10A37F`）与 **Antigravity** 钴蓝（`#4285F4`）及其堆叠分段中承载品牌色信号；筛选器统一为锚定下拉菜单，长会话名/项目名自动单行省略不撑破表格。
 - 🗂️ **跨引擎统一项目分组与高速检索**：共享同一工作目录的各引擎会话自动合并至同一项目条目，子会话自动继承活祖先工作目录；支持全文检索标题、提问、回复、角色、路径、分支与 ID，以及带 `matchRevision` 校验的批量全选。
 - 📋 **一键复制恢复命令**：按引擎自动生成带安全引号转义的 CLI 恢复命令（`claude --resume`、`codex resume`、`agy --conversation`），非默认配置目录自动补全环境变量。
 - 🗑️ **原子安全可恢复回收站**：两步预览并校验 SHA-256 文件指纹，每台主机独立回收站支持无覆盖暂存、`O_NOFOLLOW | O_NONBLOCK` 摘要核验、字节级原样恢复、部分失败恢复指引与永久清除，并同步维护各引擎的会话索引。
@@ -40,9 +40,9 @@
 
 ### 用量统计、活跃热力图与日期时间选择器
 
-<img alt="SessionManager 用量页面：KPI 指标卡、全屏自适应 GitHub 风格活跃热力图、交互式日期时间选择器、按应用堆叠趋势图与防溢出请求日志" src="./assets/screenshots/usage-zh-dark.png" width="100%">
+<img alt="SessionManager 用量页面功能组合预览：KPI 指标卡、全屏自适应 GitHub 风格活跃热力图与带标签单日引擎占比、统一按应用堆叠趋势图、交互式日期时间选择器与防溢出请求日志" src="./assets/screenshots/usage-zh-dark.png" width="100%">
 
-<sub>「全部」视图独立电光紫主题、GitHub 风格活跃热力图、锚定式交互日期时间选择器、对齐基线的按应用堆叠柱状图与防溢出请求日志（示例数据预览）。</sub>
+<sub>用量页面功能组合预览（实际界面在「全部」时间下按标签单图切换热力图与按应用堆叠趋势图）：架构级单色中性「全部」视图与三色品牌微点谱标、单色明度全宽热力图及带名称的单日引擎占比微条、统一按应用堆叠趋势图、锚定式交互日期时间选择器与防溢出请求日志（示例数据预览）。</sub>
 
 ### Skills、MCP 服务与原生插件统一管理
 
@@ -75,11 +75,12 @@ paseo --host <地址> plugin add git:jjayjackie/SessionManager   # 远程主机
 <summary>改用 Release 压缩包安装</summary>
 
 ```bash
-curl -LO https://github.com/jjayjackie/SessionManager/releases/latest/download/SHA256SUMS.txt
-curl -LO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.3/session-manager-0.4.3.tar.gz
-shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-mkdir -p ~/paseo-plugins && tar -xzf session-manager-0.4.3.tar.gz -C ~/paseo-plugins
-paseo plugin install ~/paseo-plugins/session-manager
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/SHA256SUMS.txt && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.4.4/session-manager-0.4.4.tar.gz && \
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing && \
+mkdir -p ~/paseo-plugins && \
+tar -xzf session-manager-0.4.4.tar.gz -C ~/paseo-plugins && \
+paseo plugin install ~/paseo-plugins/session-manager && \
 paseo plugin ls   # 状态应为 running
 ```
 

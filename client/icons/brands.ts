@@ -13,12 +13,6 @@ import sessionManagerSvg from "./session-manager.svg";
 
 export const SESSION_MANAGER_ICON: PluginIcon = { svg: sessionManagerSvg };
 
-/**
- * Distinct unified-view accent used when viewing "All" providers together, avoiding visual
- * collision with Codex emerald (#10A37F), Claude terracotta (#D97757), and Antigravity blue (#4285F4).
- */
-export const ALL_PROVIDERS_ACCENT = "#8B5CF6";
-
 export const PROVIDER_BRAND: Record<ProviderId, { icon: PluginIcon; color: string }> = {
   claude: { icon: { svg: claudeSvg }, color: "#D97757" },
   codex: { icon: { svg: codexSvg }, color: "#10A37F" },
