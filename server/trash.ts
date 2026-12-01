@@ -248,6 +248,7 @@ async function copyFileExclDirect(source: string, target: string, srcInfo: Stats
     throw err;
   }
   let srcFh: FileHandle | null = null;
+  let dstClosed = false;
   let completed = false;
   const hash = createHash("sha256");
   let bytesCopied = 0;
@@ -274,20 +275,16 @@ async function copyFileExclDirect(source: string, target: string, srcInfo: Stats
         offset += bytesWritten;
       }
     }
+    try {
+      await dstFh.close();
+    } finally {
+      dstClosed = true;
+    }
     completed = true;
   } finally {
     if (srcFh) await srcFh.close().catch(() => undefined);
-    if (completed) {
-      try {
-        await dstFh.close();
-      } catch (closeErr) {
-        await rm(target, { force: true }).catch(() => undefined);
-        throw closeErr;
-      }
-    } else {
-      await dstFh.close().catch(() => undefined);
-      await rm(target, { force: true }).catch(() => undefined);
-    }
+    if (!dstClosed) await dstFh.close().catch(() => undefined);
+    if (!completed) await rm(target, { force: true }).catch(() => undefined);
   }
   await utimes(target, srcInfo.atime, srcInfo.mtime).catch(() => undefined);
   const sha256 = hash.digest("hex");
