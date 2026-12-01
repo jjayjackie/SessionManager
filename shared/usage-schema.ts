@@ -29,6 +29,7 @@ export const CompactionEventSchema = z.object({
 export type CompactionEvent = z.infer<typeof CompactionEventSchema>;
 
 export const SpeedPointSchema = z.object({
+  id: z.string().optional(),
   index: count, timestamp: nullableString, model: nullableString, tokensPerSec: z.number().nonnegative(),
   outputTokens: count, durationMs: z.number().positive(), ttftMs: measurement, granularity: speedGranularity,
 });
@@ -124,7 +125,8 @@ export const SessionContextStatusSchema = z.object({
 });
 export type SessionContextStatus = z.infer<typeof SessionContextStatusSchema>;
 
-export const UsageRangeSchema = z.enum(["today", "24h", "7d", "30d", "month", "all", "custom"]);
+export const UsageRangeSchema = z.enum(["today", "24h", "7d", "14d", "30d", "month", "all", "custom"]);
+export type UsageRange = z.infer<typeof UsageRangeSchema>;
 export const UsageGranularitySchema = z.enum(["auto", "hour", "day", "week"]);
 export const UsageSortKeySchema = z.enum(["time", "tokens", "cost", "speed", "ttft"]);
 const customDate = z.iso.datetime({ offset: true }).nullable().default(null);
@@ -149,7 +151,7 @@ export const UsageQueryInputSchema = z.object({
   pageSize: count.min(5).max(200).default(50),
   refresh: z.boolean().default(false),
 }).refine(({ range, startIso, endIso }) => range !== "custom" || (
-  startIso !== null && endIso !== null && Date.parse(startIso) < Date.parse(endIso)
+  startIso !== null && (endIso === null || Date.parse(startIso) < Date.parse(endIso))
 ), { path: ["endIso"], message: "invalid_custom_range" });
 export type UsageInput = z.input<typeof UsageQueryInputSchema>;
 export type UsageQuery = z.output<typeof UsageQueryInputSchema>;

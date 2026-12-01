@@ -10,6 +10,7 @@ import { errorText, formatDateTime, reasonFromError } from "./format";
 import { messages } from "./messages";
 import { buildSessionBadges } from "./session-list";
 import { SessionStatusPillBar, SessionTelemetryCards } from "./session-telemetry";
+import { DetailParentBanner, DetailSubSessionsCard, RoleChip, relationBadgeKey } from "./session-tree";
 import { Badge, Banner, Button, Divider, Field, MetricCard, ProviderLogo, ProviderTag, SectionHeader, providerBrandColor } from "./ui";
 
 interface Props {
@@ -18,6 +19,7 @@ interface Props {
   sessionKey: string | null;
   active?: boolean;
   onDelete(key: string): void;
+  onDeleteMany?: (keys: string[]) => void;
   onOpenSession(key: string): void;
   onOpenUsage?: (sessionKey: string, sessionTitle?: string) => void;
   openAgent?: (agentId: string) => void;
@@ -27,7 +29,7 @@ type DetailTab = "context" | "preview" | "meta";
 
 const FOLDER_KINDS = new Set<FileKind>(["session-dir", "file-history", "session-env", "tasks", "brain-dir"]);
 
-export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, active = true, onDelete, onOpenSession, onOpenUsage, openAgent }: Props) {
+export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, active = true, onDelete, onDeleteMany, onOpenSession, onOpenUsage, openAgent }: Props) {
   const { t } = useTranslation(messages);
   const query = useSessionDetail(hostId, sessionKey, active);
   const c = theme.colors;
@@ -72,6 +74,7 @@ export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, 
       theme={theme}
       detail={query.data}
       onDelete={onDelete}
+      onDeleteMany={onDeleteMany}
       onOpenSession={onOpenSession}
       onOpenUsage={onOpenUsage}
       openAgent={openAgent}
@@ -83,6 +86,7 @@ function DetailBody({
   theme,
   detail,
   onDelete,
+  onDeleteMany,
   onOpenSession,
   onOpenUsage,
   openAgent,
@@ -90,6 +94,7 @@ function DetailBody({
   theme: PluginTheme;
   detail: DetailOutput;
   onDelete(key: string): void;
+  onDeleteMany?: (keys: string[]) => void;
   onOpenSession(key: string): void;
   onOpenUsage?: (sessionKey: string, sessionTitle?: string) => void;
   openAgent?: (agentId: string) => void;
@@ -103,6 +108,12 @@ function DetailBody({
   const brandAccent = providerBrandColor(s.provider);
   const agent = s.paseo;
   const providerName = t(`provider.${s.provider}`);
+  const standaloneChildKeys = useMemo(
+    () => detail.children.filter((child) => !child.embedded).map((child) => child.key),
+    [detail.children],
+  );
+  const usageTargetKey = s.embedded && detail.parent ? detail.parent.key : s.key;
+  const usageTargetTitle = s.embedded && detail.parent ? detail.parent.title || undefined : s.title || undefined;
   const command = resumeCommand({
     provider: s.provider,
     sessionId: s.sessionId,
@@ -126,8 +137,8 @@ function DetailBody({
     { key: "meta", label: t("detail.tabMeta"), icon: "FolderGit2", count: detail.files.length },
   ];
 
-  const resumeBox = (
-    <View style={{ gap: 6 }}>
+  const resumeBox = s.embedded ? null : (
+    <View style={{ gap: 6, minWidth: 0 }}>
       <SectionHeader theme={theme} title={t("detail.resume", { provider: providerName })} />
       <View
         style={{
@@ -140,10 +151,11 @@ function DetailBody({
           borderWidth: 1,
           borderColor: c.border,
           backgroundColor: c.surface2,
+          minWidth: 0,
         }}
       >
         <Icon name="Terminal" size={13} color={c.foregroundMuted} />
-        <Text selectable style={{ flex: 1, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
+        <Text selectable style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
           {command}
         </Text>
         <Button theme={theme} compact iconOnly icon="Copy" label={t("detail.copy")} onPress={() => void copy(command)} />
@@ -153,16 +165,20 @@ function DetailBody({
   );
 
   return (
-    <View style={{ padding: 14, gap: 12 }}>
+    <View style={{ padding: 14, gap: 12, minWidth: 0 }}>
+      {/* Parent navigation breadcrumb when inspecting a child / swarm / subagent session */}
+      <DetailParentBanner theme={theme} parent={detail.parent} parentSessionId={s.parentSessionId} onOpenSession={onOpenSession} />
+
       {/* Inspector Header */}
-      <View style={{ gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+      <View style={{ gap: 8, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
           <ProviderTag theme={theme} provider={s.provider} label={providerName} />
+          {s.agentRole ? <RoleChip theme={theme} role={s.agentRole} relation={s.relation} accentColor={brandAccent} /> : null}
           {badges.map((badge) => (
             <Badge key={badge.key} theme={theme} label={badge.label} tone={badge.tone} icon={badge.icon} />
           ))}
         </View>
-        <Text selectable style={{ color: c.foreground, fontSize: 15, fontWeight: "700", lineHeight: 20 }}>
+        <Text selectable style={{ color: c.foreground, fontSize: 15, fontWeight: "700", lineHeight: 20, flexShrink: 1 }}>
           {s.title || t("list.untitled")}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
@@ -171,18 +187,36 @@ function DetailBody({
             <Button theme={theme} compact icon="ExternalLink" label={t("detail.openAgent")} onPress={() => openAgent(agent.agentId)} />
           ) : null}
           {onOpenUsage ? (
-            <Button theme={theme} compact icon="BarChart3" label={t("detail.openUsage")} onPress={() => onOpenUsage(s.key, s.title || undefined)} />
+            <Button theme={theme} compact icon="BarChart3" label={t("detail.openUsage")} onPress={() => onOpenUsage(usageTargetKey, usageTargetTitle)} />
           ) : null}
           <Button theme={theme} compact icon="Trash2" variant="danger" label={t("detail.delete")} disabled={Boolean(detail.blocked)} onPress={() => onDelete(s.key)} />
+          {standaloneChildKeys.length > 0 && onDeleteMany ? (
+            <Button
+              theme={theme}
+              compact
+              icon="Trash2"
+              variant="danger"
+              label={t("detail.deleteWithChildren", { count: standaloneChildKeys.length })}
+              disabled={Boolean(detail.blocked)}
+              onPress={() => onDeleteMany([s.key, ...standaloneChildKeys])}
+            />
+          ) : null}
         </View>
       </View>
 
       {/* Compact /context & /status Pill Strip */}
       <SessionStatusPillBar theme={theme} telemetry={detail.telemetry} fallbackModel={detail.models[0]} locale={locale} />
 
-      {detail.blocked ? <Banner theme={theme} tone="warning" text={t(`reason.${detail.blocked}`)} /> : null}
+      {s.embedded ? (
+        <Banner theme={theme} tone="neutral" text={t("detail.embeddedNotice")} />
+      ) : detail.blocked ? (
+        <Banner theme={theme} tone="warning" text={t(`reason.${detail.blocked}`)} />
+      ) : null}
       {s.badLines ? <Banner theme={theme} tone="danger" text={t("detail.damaged", { count: s.badLines })} /> : null}
       {s.isShell ? <Banner theme={theme} tone="neutral" text={t("detail.shellNotice")} /> : null}
+
+      {/* Attached Sub-sessions / Swarm Workers */}
+      <DetailSubSessionsCard key={`children:${s.key}`} theme={theme} childrenList={detail.children} locale={locale} onOpenSession={onOpenSession} />
 
       {/* Inspector Segmented Sub-tabs */}
       <View
@@ -239,19 +273,19 @@ function DetailBody({
           key={s.key}
           theme={theme}
           provider={s.provider}
-          sessionKey={s.key}
+          sessionKey={usageTargetKey}
           telemetry={detail.telemetry}
           locale={locale}
-          onOpenUsage={onOpenUsage ? (key) => onOpenUsage(key, s.title || undefined) : undefined}
+          onOpenUsage={onOpenUsage ? () => onOpenUsage(usageTargetKey, usageTargetTitle) : undefined}
         />
       ) : null}
 
       {/* Sub-tab 2: Conversation Preview (consistent with existing Sessions dialogue look) */}
       {subTab === "preview" ? (
-        <View style={{ gap: 10 }}>
+        <View style={{ gap: 10, minWidth: 0 }}>
           {resumeBox}
-          <Divider theme={theme} />
-          <View style={{ gap: 8 }}>
+          {resumeBox ? <Divider theme={theme} /> : null}
+          <View style={{ gap: 8, minWidth: 0 }}>
             <SectionHeader theme={theme} title={t("detail.preview")} right={detail.preview.length ? String(detail.preview.length) : undefined} />
             {detail.preview.length ? (
               detail.preview.map((message, index) => (
@@ -294,24 +328,27 @@ function DetailBody({
 
       {/* Sub-tab 3: Files & Technical Metadata */}
       {subTab === "meta" ? (
-        <View style={{ gap: 12 }}>
+        <View style={{ gap: 12, minWidth: 0 }}>
           {resumeBox}
 
           {/* Industrial 2x2 Metric Grid */}
-          <View style={{ gap: 6 }}>
-            <View style={{ flexDirection: "row", gap: 6 }}>
+          <View style={{ gap: 6, minWidth: 0 }}>
+            <View style={{ flexDirection: "row", gap: 6, minWidth: 0 }}>
               <MetricCard theme={theme} label={t("detail.started")} value={formatDateTime(s.startedAt, locale)} />
               <MetricCard theme={theme} label={t("detail.updated")} value={formatDateTime(s.updatedAt, locale)} />
             </View>
-            <View style={{ flexDirection: "row", gap: 6 }}>
+            <View style={{ flexDirection: "row", gap: 6, minWidth: 0 }}>
               <MetricCard theme={theme} label={t("detail.messages")} value={t("detail.messagesValue", { user: s.userMessages, assistant: s.assistantMessages })} />
               <MetricCard theme={theme} label={t("detail.size")} value={formatBytes(s.bytes)} />
             </View>
           </View>
 
           {/* Technical Metadata Spec */}
-          <View style={{ borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 10, gap: 10 }}>
+          <View style={{ borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 10, gap: 10, minWidth: 0 }}>
             <Field theme={theme} label={t("detail.sessionId")} value={s.sessionId} mono />
+            {s.relation ? <Field theme={theme} label={t("detail.relation")} value={t(relationBadgeKey(s.relation))} /> : null}
+            {s.agentRole ? <Field theme={theme} label={t("detail.agentRole")} value={s.agentRole} mono /> : null}
+            {s.swarmId ? <Field theme={theme} label={t("detail.swarmId")} value={s.swarmId} mono /> : null}
             <Field theme={theme} label={t("detail.project")} value={s.cwd} mono />
             {s.gitBranch ? <Field theme={theme} label={t("detail.branch")} value={s.gitBranch} mono /> : null}
             {detail.version ? <Field theme={theme} label={t("detail.version", { provider: providerName })} value={detail.version} mono /> : null}
@@ -320,9 +357,9 @@ function DetailBody({
           </View>
 
           {/* Files Manifest */}
-          <View style={{ gap: 6 }}>
+          <View style={{ gap: 6, minWidth: 0 }}>
             <SectionHeader theme={theme} title={t("detail.files")} right={String(detail.files.length)} />
-            <View style={{ borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden" }}>
+            <View style={{ borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden", minWidth: 0 }}>
               {detail.files.map((file, index) => (
                 <View
                   key={file.path}
@@ -334,13 +371,14 @@ function DetailBody({
                     paddingVertical: 7,
                     borderBottomWidth: index === detail.files.length - 1 ? 0 : 1,
                     borderBottomColor: c.border,
+                    minWidth: 0,
                   }}
                 >
                   <Icon name={FOLDER_KINDS.has(file.kind) ? "Folder" : "File"} size={12} color={c.foregroundMuted} />
-                  <Text selectable numberOfLines={2} style={{ flex: 1, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
+                  <Text selectable numberOfLines={2} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
                     {file.path}
                   </Text>
-                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{formatBytes(file.bytes)}</Text>
+                  <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>{formatBytes(file.bytes)}</Text>
                 </View>
               ))}
             </View>

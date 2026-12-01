@@ -72,6 +72,7 @@
   "list": {
     "selectPage": "全选本页",
     "selectAllMatching": "选中全部 {{count}} 项",
+    "selectAllCapped": "已选 {{selected}} / {{total}}（剩余 {{remaining}} 项未选，已达单次上限）",
     "showing": "当前显示 {{shown}} / 共 {{total}}",
     "selected_other": "已选 {{count}} 项",
     "clear": "取消",
@@ -84,6 +85,11 @@
     "untitled": "未命名会话",
     "messages_other": "{{count}} 条消息",
     "subagents_other": "{{count}} 个子 Agent",
+    "subSessions_other": "{{count}} 个子会话",
+    "subSessionsActive": "{{active}} 运行中",
+    "expandSubSessions_other": "展开 {{count}} 个子会话",
+    "collapseSubSessions": "收起子会话",
+    "matchedChild": "命中",
     "select": "选择 {{title}}"
   },
   "badge": {
@@ -94,7 +100,11 @@
     "shell": "空壳",
     "duplicate": "ID 重复",
     "paseo": "Paseo",
-    "archived": "已归档"
+    "archived": "已归档",
+    "swarm": "Swarm",
+    "subagent": "子 Agent",
+    "fork": "分支",
+    "orphan": "父会话缺失"
   },
   "detail": {
     "placeholder": "选择一个会话以查看 /context、/status、磁盘文件与对话预览。",
@@ -133,7 +143,17 @@
     "you": "提问",
     "damaged_other": "{{count}} 行无法解析，其余内容已正常显示。",
     "shellNotice": "Antigravity 预分配的未启动空壳（0 步、无对话内容），可安全移入回收站释放磁盘空间。",
-    "loading": "正在加载详情"
+    "loading": "正在加载详情",
+    "parentSession": "所属父会话",
+    "parentMissing": "父会话（{{id}}）已不在此主机上。",
+    "subSessionsTitle": "子会话与 Swarm Workers",
+    "showAllSubSessions": "展开全部 {{count}} 个子会话",
+    "showFewerSubSessions": "收起列表",
+    "deleteWithChildren_other": "连同 {{count}} 个子会话移入回收站",
+    "agentRole": "角色 / Agent",
+    "swarmId": "Swarm / 分组",
+    "relation": "会话类型",
+    "embeddedNotice": "此子会话位于父 Claude 会话目录内，移入父会话到回收站即可一并清理。"
   },
   "delete": {
     "title": "移入回收站",
@@ -146,7 +166,10 @@
     "cancel": "取消",
     "done_other": "已将 {{count}} 个会话移入回收站。",
     "partial": "{{ok}} 个已移入回收站，{{failed}} 个已跳过。",
-    "failed": "未删除任何会话。"
+    "failed": "未删除任何会话。",
+    "partialTrashNotice": "发生错误前已有部分文件移入回收站。请在回收站标签页通过以下 ID 恢复：{{ids}}",
+    "chunkInterrupted": "请求失败前已将 {{committed}} 个会话移入回收站（剩余 {{remaining}} 个）。已为剩余会话刷新预览。",
+    "close": "关闭"
   },
   "trash": {
     "entries": "条目",
@@ -164,6 +187,9 @@
     "incomplete": "不完整",
     "invalid": "条目无法读取",
     "restored_other": "已恢复 {{count}} 个会话。",
+    "restoredToSibling": "已恢复至同级备用路径（已保留部分原文件）：{{paths}}",
+    "restoredCleanupPending": "已恢复至原路径（回收站副本待清理，可重试完成）：{{paths}}",
+    "restoreSplitLocations": "部分拆分片段已保留于：{{paths}}",
     "restorePartial": "{{ok}} 个已恢复，{{failed}} 个无法恢复。",
     "purged_other": "已永久删除 {{count}} 个条目。",
     "purgeTitle": "确认永久删除？",
@@ -284,7 +310,8 @@
     "conflict": "恢复目标位置已存在同名文件。",
     "root_unavailable": "此主机上已未配置该会话对应的数据目录。",
     "manifest_invalid": "无法读取回收站条目清单。",
-    "io_error": "文件系统拒绝了此操作。"
+    "io_error": "文件系统拒绝了此操作。",
+    "managed_by_parent": "此子会话位于父会话目录中，将随父会话一同移入回收站。"
   },
   "warning": {
     "unreadable_dir": "无法读取目录 {{path}}",
@@ -399,7 +426,6 @@
     "partialPricing": "部分定价",
     "filterAll": "全部",
     "timeLabel": "时间",
-    "granularityLabel": "粒度",
     "vendorLabel": "供应商",
     "modelLabel": "模型",
     "statusLabel": "状态",
@@ -414,19 +440,35 @@
       "today": "当天",
       "24h": "近 24 小时",
       "7d": "近 7 天",
+      "14d": "近 14 天",
       "30d": "近 30 天",
       "month": "本月",
       "all": "全部",
       "custom": "自定义范围"
     },
-    "customStart": "开始日期",
-    "customEnd": "结束日期",
-    "customInvalidHint": "日期格式或范围无效，当前仍显示 {{active}}",
-    "granularity": {
-      "auto": "自动",
-      "hour": "按小时",
-      "day": "按天",
-      "week": "按周"
+    "picker": {
+      "supportsDateTime": "支持日期与时间",
+      "startTime": "开始时间",
+      "endTime": "结束时间",
+      "followNow": "结束时间跟随当前时刻",
+      "now": "现在",
+      "allTimeHint": "全部历史记录",
+      "invalidRange": "请输入有效的起止日期与时间（开始时间须早于结束时间）。",
+      "cancel": "取消",
+      "confirm": "确定",
+      "prevMonth": "上个月",
+      "nextMonth": "下个月",
+      "adjustTime": "调整时间",
+      "hour": "时",
+      "minute": "分",
+      "dstOffset": "重复时段"
+    },
+    "heatmap": {
+      "title": "活跃热力图",
+      "less": "少",
+      "more": "多",
+      "noActivity": "当日无记录",
+      "activeDays": "活跃 {{count}} 天"
     },
     "byGranularity": {
       "hour": "按小时",
@@ -459,6 +501,7 @@
       "cacheHit": "缓存命中率"
     },
     "chartMode": {
+      "heatmap": "热力图",
       "bar": "柱状",
       "stacked": "按应用堆叠"
     },

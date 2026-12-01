@@ -103,7 +103,7 @@ export function useSessionDetail(hostId: string, key: string | null, active = tr
   });
 }
 
-export function useDeletePreview(hostId: string, keys: string[] | null) {
+export function useDeletePreview(hostId: string, keys: string[] | null, enabled = true) {
   const preview = useRpc(previewDelete);
   const signature = keysSignature(keys);
   return useQuery({
@@ -124,11 +124,24 @@ export function useDeletePreview(hostId: string, keys: string[] | null) {
       }
       return { items, deletable, files, bytes };
     },
-    enabled: Boolean(keys?.length),
+    enabled: enabled && Boolean(keys?.length),
     staleTime: 0,
     gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     retry: false,
   });
+}
+
+export class ChunkedDeleteError extends Error {
+  constructor(
+    readonly causeError: unknown,
+    readonly committed: OperationResult[],
+    readonly remainingKeys: string[],
+  ) {
+    super(causeError instanceof Error ? causeError.message : String(causeError));
+    this.name = "ChunkedDeleteError";
+  }
 }
 
 export function useDeleteSessions(hostId: string) {
@@ -138,13 +151,27 @@ export function useDeleteSessions(hostId: string) {
     mutationFn: async (items: { key: string; fingerprint: string }[]) => {
       if (items.length <= RPC_CHUNK_SIZE) return remove({ items, confirm: true });
       const results: OperationResult[] = [];
-      for (const chunk of chunkArray(items)) {
-        const res = await remove({ items: chunk, confirm: true });
-        results.push(...res.results);
+      const chunks = chunkArray(items);
+      for (let i = 0; i < chunks.length; i += 1) {
+        try {
+          const res = await remove({ items: chunks[i], confirm: true });
+          results.push(...res.results);
+        } catch (error) {
+          if (results.length > 0) {
+            const remainingKeys = chunks.slice(i).flatMap((chunk) => chunk.map((item) => item.key));
+            throw new ChunkedDeleteError(error, results, remainingKeys);
+          }
+          throw error;
+        }
       }
       return { results };
     },
-    onSettled: () => client.invalidateQueries({ queryKey: hostKey(hostId) }),
+    onSettled: () =>
+      client.invalidateQueries({
+        queryKey: hostKey(hostId),
+        // Never refetch an open delete-preview dialog for keys that were just trashed.
+        predicate: (query) => query.queryKey[2] !== "preview",
+      }),
   });
 }
 

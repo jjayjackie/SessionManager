@@ -125,7 +125,14 @@ export async function planSession(session: CatalogSession, scan: ScanResult, con
   );
 
   if (session.provider === "claude") {
+    if (session.embedded) {
+      const embeddedChecks: Promise<PlannedFile | null>[] = [entry(root, session.transcript.path, "legacy-subagent")];
+      if (session.metaFile) embeddedChecks.push(entry(root, session.metaFile.path, "legacy-subagent"));
+      for (const item of await Promise.all(embeddedChecks)) if (item) files.push(item);
+      return { files, keptShared: [], fingerprint: fingerprintOf(files) };
+    }
     const primaryChecks: Promise<PlannedFile | null>[] = [entry(root, session.transcript.path, "transcript")];
+    if (session.metaFile) primaryChecks.push(entry(root, session.metaFile.path, "legacy-subagent"));
     if (session.sessionDir) primaryChecks.push(entry(root, session.sessionDir, "session-dir"));
     for (const legacy of session.legacyAgents) primaryChecks.push(entry(root, legacy.path, "legacy-subagent"));
     const [primary, shared] = await Promise.all([Promise.all(primaryChecks), claudeSharedArtifacts(root, session.sessionId, context)]);

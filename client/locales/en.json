@@ -72,6 +72,7 @@
   "list": {
     "selectPage": "Select all on this page",
     "selectAllMatching": "Select all {{count}}",
+    "selectAllCapped": "Selected {{selected}} of {{total}} ({{remaining}} remaining — cap reached)",
     "showing": "Showing {{shown}} of {{total}}",
     "selected_one": "{{count}} selected",
     "selected_other": "{{count}} selected",
@@ -87,6 +88,13 @@
     "messages_other": "{{count}} msgs",
     "subagents_one": "{{count}} subagent",
     "subagents_other": "{{count}} subagents",
+    "subSessions_one": "{{count}} sub-session",
+    "subSessions_other": "{{count}} sub-sessions",
+    "subSessionsActive": "{{active}} active",
+    "expandSubSessions_one": "Show {{count}} sub-session",
+    "expandSubSessions_other": "Show {{count}} sub-sessions",
+    "collapseSubSessions": "Hide sub-sessions",
+    "matchedChild": "Match",
     "select": "Select {{title}}"
   },
   "badge": {
@@ -97,7 +105,11 @@
     "shell": "Shell",
     "duplicate": "Duplicate ID",
     "paseo": "Paseo",
-    "archived": "Archived"
+    "archived": "Archived",
+    "swarm": "Swarm",
+    "subagent": "Subagent",
+    "fork": "Fork",
+    "orphan": "Parent missing"
   },
   "detail": {
     "placeholder": "Select a session to inspect /context, /status, files, and transcript preview.",
@@ -139,7 +151,18 @@
     "damaged_one": "{{count}} line could not be parsed. Everything else is shown.",
     "damaged_other": "{{count}} lines could not be parsed. Everything else is shown.",
     "shellNotice": "Unstarted pre-allocated Antigravity workspace shell (0 steps, no messages). Safe to move to trash to reclaim disk space.",
-    "loading": "Loading details"
+    "loading": "Loading details",
+    "parentSession": "Parent session",
+    "parentMissing": "Parent session ({{id}}) is no longer on this host.",
+    "subSessionsTitle": "Sub-sessions & Swarm Workers",
+    "showAllSubSessions": "Show all {{count}} sub-sessions",
+    "showFewerSubSessions": "Show fewer",
+    "deleteWithChildren_one": "Trash with {{count}} sub-session",
+    "deleteWithChildren_other": "Trash with {{count}} sub-sessions",
+    "agentRole": "Agent / Role",
+    "swarmId": "Swarm / Group",
+    "relation": "Session type",
+    "embeddedNotice": "Stored inside its parent Claude session folder. Move the parent session to trash to remove it."
   },
   "delete": {
     "title": "Move to trash",
@@ -155,7 +178,10 @@
     "done_one": "{{count}} session moved to the trash.",
     "done_other": "{{count}} sessions moved to the trash.",
     "partial": "{{ok}} moved to trash, {{failed}} skipped.",
-    "failed": "Nothing was deleted."
+    "failed": "Nothing was deleted.",
+    "partialTrashNotice": "Some files were already moved to Trash before an error occurred. Recover them from the Trash tab using ID: {{ids}}",
+    "chunkInterrupted": "{{committed}} moved to trash before the request failed ({{remaining}} remaining). Preview refreshed for the remaining sessions.",
+    "close": "Close"
   },
   "trash": {
     "entries": "Entries",
@@ -175,6 +201,9 @@
     "invalid": "Unreadable entry",
     "restored_one": "{{count}} session restored.",
     "restored_other": "{{count}} sessions restored.",
+    "restoredToSibling": "Recovered to sibling location (partial original preserved): {{paths}}",
+    "restoredCleanupPending": "Restored to original location (trash copy cleanup pending — retry to finish): {{paths}}",
+    "restoreSplitLocations": "Partial split fragments preserved at: {{paths}}",
     "restorePartial": "{{ok}} restored, {{failed}} could not be restored.",
     "purged_one": "{{count}} entry deleted permanently.",
     "purged_other": "{{count}} entries deleted permanently.",
@@ -299,7 +328,8 @@
     "conflict": "A file with the same name already exists at the restore target.",
     "root_unavailable": "Its agent data directory is no longer configured on this host.",
     "manifest_invalid": "The trash entry manifest cannot be read.",
-    "io_error": "The file system refused the operation."
+    "io_error": "The file system refused the operation.",
+    "managed_by_parent": "This sub-session is stored inside its parent session and is moved to trash together with the parent."
   },
   "warning": {
     "unreadable_dir": "Cannot read folder {{path}}",
@@ -417,7 +447,6 @@
     "partialPricing": "Partial",
     "filterAll": "All",
     "timeLabel": "Range",
-    "granularityLabel": "Bucket",
     "vendorLabel": "Vendor",
     "modelLabel": "Model",
     "statusLabel": "Status",
@@ -432,19 +461,35 @@
       "today": "Today",
       "24h": "Last 24h",
       "7d": "Last 7 days",
+      "14d": "Last 14 days",
       "30d": "Last 30 days",
       "month": "This month",
       "all": "All time",
       "custom": "Custom range"
     },
-    "customStart": "Start date",
-    "customEnd": "End date",
-    "customInvalidHint": "Invalid date range — still showing {{active}}",
-    "granularity": {
-      "auto": "Auto",
-      "hour": "Hourly",
-      "day": "Daily",
-      "week": "Weekly"
+    "picker": {
+      "supportsDateTime": "Supports date & time",
+      "startTime": "Start time",
+      "endTime": "End time",
+      "followNow": "End time follows current time",
+      "now": "Now",
+      "allTimeHint": "All recorded history",
+      "invalidRange": "Enter a valid start and end date/time (start must be before end).",
+      "cancel": "Cancel",
+      "confirm": "Apply",
+      "prevMonth": "Previous month",
+      "nextMonth": "Next month",
+      "adjustTime": "Adjust time",
+      "hour": "Hour",
+      "minute": "Min",
+      "dstOffset": "Repeated hour"
+    },
+    "heatmap": {
+      "title": "Activity heatmap",
+      "less": "Less",
+      "more": "More",
+      "noActivity": "No recorded usage",
+      "activeDays": "Active days: {{count}}"
     },
     "byGranularity": {
       "hour": "Hourly",
@@ -478,6 +523,7 @@
       "cacheHit": "Cache hit rate"
     },
     "chartMode": {
+      "heatmap": "Heatmap",
       "bar": "Bars",
       "stacked": "By app"
     },

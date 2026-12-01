@@ -1014,3 +1014,178 @@ it("computes realistic TTFT, speed and detailed context categories across Claude
     assert.ok(cats.every((c) => c.tokens > 0 && c.percentOfWindow !== null && c.percentOfWindow >= 0));
   }
 });
+
+it("supports 14d range, live-end custom queries, and automatic granularity bucketing", async (t) => {
+  const host = await makeHost("usage-14d-auto-granularity");
+  t.after(host.cleanup);
+  const id = randomUUID();
+  const fixedNow = () => Date.parse("2026-06-15T12:00:00.000Z");
+  const timestamps = [
+    "2025-11-15T10:00:00.000Z",
+    "2026-06-01T23:59:59.000Z",
+    "2026-06-02T00:00:00.000Z",
+    "2026-06-05T10:00:00.000Z",
+    "2026-06-14T15:00:00.000Z",
+    "2026-06-15T11:30:00.000Z",
+  ];
+  await writeTranscript(host, "project", id, timestamps.map((timestamp, i) => ({
+    type: "assistant",
+    sessionId: id,
+    cwd: "/work/app",
+    timestamp,
+    requestId: `req-${i}`,
+    message: { role: "assistant", model: "claude-sonnet-4-5", usage: { input_tokens: 100, output_tokens: 20 } },
+  })));
+
+  const service = manager(host, { now: fixedNow });
+  const utc = { timeZone: "UTC", tzOffsetMinutes: 0 };
+
+  const today = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "today" })));
+  assert.equal(today.resolvedGranularity, "hour");
+  assert.equal(today.totalRequests, 1);
+
+  const last24h = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "24h" })));
+  assert.equal(last24h.resolvedGranularity, "hour");
+  assert.equal(last24h.totalRequests, 2);
+
+  const last7d = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "7d" })));
+  assert.equal(last7d.resolvedGranularity, "day");
+  assert.equal(last7d.rangeStartIso, "2026-06-09T00:00:00.000Z");
+  assert.equal(last7d.totalRequests, 2);
+
+  const last14d = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "14d" })));
+  assert.equal(last14d.resolvedGranularity, "day");
+  assert.equal(last14d.rangeStartIso, "2026-06-02T00:00:00.000Z");
+  assert.equal(last14d.totalRequests, 4);
+  assert.equal(last14d.buckets.length, 14);
+  assert.equal(last14d.buckets[0].label, "2026-06-02");
+  assert.equal(last14d.buckets[0].requests, 1);
+
+  const last30d = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "30d" })));
+  assert.equal(last30d.resolvedGranularity, "day");
+  assert.equal(last30d.totalRequests, 5);
+
+  const thisMonth = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "month" })));
+  assert.equal(thisMonth.resolvedGranularity, "day");
+  assert.equal(thisMonth.totalRequests, 5);
+
+  // All-time spans > 90 days yet resolves to daily buckets to power the activity heatmap.
+  const allTime = UsageOutputSchema.parse(await service.queryUsage(query({ ...utc, range: "all" })));
+  assert.equal(allTime.resolvedGranularity, "day");
+  assert.equal(allTime.totalRequests, 6);
+  assert.equal(allTime.buckets.find((b) => b.label === "2025-11-15")?.requests, 1);
+  assert.equal(allTime.buckets.find((b) => b.label === "2026-06-15")?.requests, 1);
+
+  const custom24h = UsageOutputSchema.parse(await service.queryUsage(query({
+    ...utc,
+    range: "custom",
+    startIso: "2026-06-14T12:00:00.000Z",
+    endIso: "2026-06-15T12:00:00.000Z",
+  })));
+  assert.equal(custom24h.resolvedGranularity, "hour");
+  assert.equal(custom24h.totalRequests, 2);
+
+  const customOver24h = UsageOutputSchema.parse(await service.queryUsage(query({
+    ...utc,
+    range: "custom",
+    startIso: "2026-06-14T11:59:59.000Z",
+    endIso: "2026-06-15T12:00:00.000Z",
+  })));
+  assert.equal(customOver24h.resolvedGranularity, "day");
+  assert.equal(customOver24h.totalRequests, 2);
+
+  const followNowHourly = UsageOutputSchema.parse(await service.queryUsage(query({
+    ...utc,
+    range: "custom",
+    startIso: "2026-06-14T12:00:00.000Z",
+    endIso: null,
+  })));
+  assert.equal(followNowHourly.resolvedGranularity, "hour");
+  assert.equal(followNowHourly.rangeEndIso, "2026-06-15T12:00:00.000Z");
+  assert.equal(followNowHourly.totalRequests, 2);
+
+  const followNowDaily = UsageOutputSchema.parse(await service.queryUsage(query({
+    ...utc,
+    range: "custom",
+    startIso: "2026-06-05T00:00:00.000Z",
+    endIso: null,
+  })));
+  assert.equal(followNowDaily.resolvedGranularity, "day");
+  assert.equal(followNowDaily.totalRequests, 3);
+
+  const followNowFuture = UsageOutputSchema.parse(await service.queryUsage(query({
+    ...utc,
+    range: "custom",
+    startIso: "2026-06-16T00:00:00.000Z",
+    endIso: null,
+  })));
+  assert.equal(followNowFuture.totalRequests, 0);
+  assert.equal(followNowFuture.buckets.length, 0);
+
+  assert.equal(UsageQueryInputSchema.safeParse({ range: "custom", startIso: null, endIso: null }).success, false);
+  assert.equal(
+    UsageQueryInputSchema.safeParse({
+      range: "custom",
+      startIso: "2026-06-15T12:00:00.000Z",
+      endIso: "2026-06-15T12:00:00.000Z",
+    }).success,
+    false,
+  );
+});
+
+it("handles explicit-time exclusive 24h boundaries and repeated fall-back DST hours", async (t) => {
+  const host = await makeHost("usage-exclusive-24h-dst-fallback");
+  t.after(host.cleanup);
+  const id = randomUUID();
+  const timestamps = [
+    "2026-06-14T09:00:00.000Z",
+    "2026-06-15T08:59:59.000Z",
+    "2026-06-15T09:00:00.000Z",
+    "2026-11-01T08:44:59.000Z",
+    "2026-11-01T08:50:00.000Z",
+    "2026-11-01T09:10:00.000Z",
+    "2026-11-01T09:15:00.000Z",
+  ];
+  await writeTranscript(host, "project", id, timestamps.map((timestamp, i) => ({
+    type: "assistant",
+    sessionId: id,
+    cwd: "/work/app",
+    timestamp,
+    requestId: `dst-req-${i}`,
+    message: { role: "assistant", model: "claude-sonnet-4-5", usage: { input_tokens: 50, output_tokens: 10 } },
+  })));
+
+  const service = manager(host, { now: () => Date.parse("2026-11-02T12:00:00.000Z") });
+
+  // Exact 24h explicit-time range [09:00, next-day 09:00) stays hourly and excludes the upper boundary.
+  const exact24h = UsageOutputSchema.parse(await service.queryUsage(query({
+    range: "custom",
+    startIso: "2026-06-14T09:00:00.000Z",
+    endIso: "2026-06-15T09:00:00.000Z",
+    timeZone: "UTC",
+    tzOffsetMinutes: 0,
+  })));
+  assert.equal(exact24h.resolvedGranularity, "hour");
+  assert.equal(exact24h.totalRequests, 2);
+  assert.equal(exact24h.buckets.length, 24);
+  assert.equal(exact24h.buckets[0].label, "2026-06-14 09:00");
+  assert.equal(exact24h.buckets[23].label, "2026-06-15 08:00");
+
+  // Fall-back repeated DST hour: 01:45 PDT (-07:00) -> 01:15 PST (-08:00) spans 30 minutes across two 01:00 buckets.
+  const dstSpan = UsageOutputSchema.parse(await service.queryUsage(query({
+    range: "custom",
+    startIso: "2026-11-01T01:45:00.000-07:00",
+    endIso: "2026-11-01T01:15:00.000-08:00",
+    timeZone: "America/Los_Angeles",
+    tzOffsetMinutes: 480,
+  })));
+  assert.equal(dstSpan.resolvedGranularity, "hour");
+  assert.equal(dstSpan.totalRequests, 2);
+  assert.deepEqual(
+    dstSpan.buckets.map(({ key, label, requests }) => [key, label, requests]),
+    [
+      ["2026-11-01T08:00:00.000Z", "2026-11-01 01:00", 1],
+      ["2026-11-01T09:00:00.000Z", "2026-11-01 01:00", 1],
+    ],
+  );
+});

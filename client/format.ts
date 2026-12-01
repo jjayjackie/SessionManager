@@ -63,19 +63,133 @@ export function formatLocalDateInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
-export function defaultCustomRangeStrings(now = new Date()): { start: string; end: string } {
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
-  return { start: formatLocalDateInput(start), end: formatLocalDateInput(now) };
+export function formatLocalDateSlash(date: Date): string {
+  return `${date.getFullYear()}/${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
+}
+
+export function formatLocalTimeHm(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function formatLocalDateTimeSlash(date: Date): string {
+  return `${formatLocalDateSlash(date)} ${formatLocalTimeHm(date)}`;
+}
+
+export interface LocalDateTimeParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  hasTime: boolean;
+  /** Optional explicit UTC offset (`±HH:MM`) used to disambiguate repeated fall-back DST hours. */
+  offset: string | null;
+}
+
+export interface LocalDateTimeCandidate {
+  offsetMin: number;
+  offset: string;
+  ms: number;
+  iso: string;
+}
+
+function formatOffsetMinutes(offsetMin: number): string {
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  return `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+}
+
+function parseOffsetMinutes(raw: string): number | null {
+  if (raw === "Z") return 0;
+  const match = /^([+-])(\d{2}):(\d{2})$/.exec(raw);
+  if (!match) return null;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  if (hours > 14 || minutes > 59) return null;
+  const total = hours * 60 + minutes;
+  if (total > 14 * 60) return null;
+  return match[1] === "+" ? total : -total;
+}
+
+function formatDateWithOffset(d: Date, offsetMin: number): string {
+  const wall = new Date(d.getTime() + offsetMin * 60_000);
+  const msStr = String(wall.getUTCMilliseconds()).padStart(3, "0");
+  return `${wall.getUTCFullYear()}-${pad2(wall.getUTCMonth() + 1)}-${pad2(wall.getUTCDate())}T${pad2(wall.getUTCHours())}:${pad2(wall.getUTCMinutes())}:${pad2(wall.getUTCSeconds())}.${msStr}${formatOffsetMinutes(offsetMin)}`;
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
 }
 
 /**
- * Parses `YYYY-MM-DD` or `YYYY-MM-DD HH:mm` (local time) into an ISO-8601 datetime with offset.
- * For `bound === "end"`, produces an exclusive upper bound (next local midnight for date-only input,
- * or start of the next minute when time is provided) matching server half-open `[start, end)` filtering.
+ * Resolves all local instants matching a wall-clock `dateStr` + `timeStr` in the current timezone.
+ * Returns 0 items for DST-skipped gaps, 1 item for normal times, and 2 items (sorted earliest-first)
+ * for repeated fall-back DST hours.
  */
-export function parseLocalBoundaryIso(raw: string, bound: "start" | "end"): string | null {
+export function resolveLocalDateTimeCandidates(dateStr: string, timeStr: string): LocalDateTimeCandidate[] {
+  const dateMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(dateStr.trim());
+  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(timeStr.trim());
+  if (!dateMatch || !timeMatch) return [];
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  if (!isValidCalendarDate(year, month, day) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return [];
+
+  const utcWall = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const baseLocal = new Date(year, month - 1, day, hour, minute, 0, 0);
+  const probeMs = [
+    utcWall - 12 * 3_600_000,
+    utcWall - 3 * 3_600_000,
+    utcWall - 2 * 3_600_000,
+    utcWall - 3_600_000,
+    utcWall,
+    utcWall + 3_600_000,
+    utcWall + 2 * 3_600_000,
+    utcWall + 3 * 3_600_000,
+    utcWall + 12 * 3_600_000,
+    baseLocal.getTime() - 3_600_000,
+    baseLocal.getTime(),
+    baseLocal.getTime() + 3_600_000,
+  ];
+  const probeOffsets = new Set<number>();
+  for (const ms of probeMs) {
+    probeOffsets.add(-new Date(ms).getTimezoneOffset());
+  }
+
+  const found = new Map<number, LocalDateTimeCandidate>();
+  for (const offsetMin of probeOffsets) {
+    const candidateMs = utcWall - offsetMin * 60_000;
+    const d = new Date(candidateMs);
+    if (
+      d.getFullYear() === year &&
+      d.getMonth() === month - 1 &&
+      d.getDate() === day &&
+      d.getHours() === hour &&
+      d.getMinutes() === minute &&
+      -d.getTimezoneOffset() === offsetMin
+    ) {
+      found.set(candidateMs, {
+        offsetMin,
+        offset: formatOffsetMinutes(offsetMin),
+        ms: candidateMs,
+        iso: formatDateWithOffset(d, offsetMin),
+      });
+    }
+  }
+  return [...found.values()].sort((a, b) => a.ms - b.ms);
+}
+
+/**
+ * Validates and parses local `YYYY/MM/DD [HH:MM [±HH:MM]]` or `YYYY-MM-DD [HH:MM [±HH:MM]]` strings,
+ * rejecting invalid calendar dates and DST-skipped times while preserving explicit DST offsets.
+ */
+export function parseLocalDateTimeParts(raw: string): LocalDateTimeParts | null {
   const text = raw.trim();
-  const match = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?$/.exec(text);
+  const match = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?:\s*([+-]\d{2}:\d{2}|Z))?)?$/.exec(text);
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -83,29 +197,152 @@ export function parseLocalBoundaryIso(raw: string, bound: "start" | "end"): stri
   const hasTime = match[4] !== undefined;
   const hour = hasTime ? Number(match[4]) : 0;
   const minute = hasTime ? Number(match[5]) : 0;
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  const base = new Date(year, month - 1, day, hour, minute, 0, 0);
-  if (
-    base.getFullYear() !== year ||
-    base.getMonth() !== month - 1 ||
-    base.getDate() !== day ||
-    (hasTime && (base.getHours() !== hour || base.getMinutes() !== minute))
-  ) {
-    return null;
+  if (!isValidCalendarDate(year, month, day) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  if (!hasTime) {
+    return { year, month, day, hour: 0, minute: 0, hasTime: false, offset: null };
+  }
+  const rawOffset = match[6];
+  if (rawOffset !== undefined) {
+    const offsetMin = parseOffsetMinutes(rawOffset);
+    if (offsetMin === null) return null;
+    return { year, month, day, hour, minute, hasTime: true, offset: formatOffsetMinutes(offsetMin) };
+  }
+  const candidates = resolveLocalDateTimeCandidates(
+    `${year}/${pad2(month)}/${pad2(day)}`,
+    `${pad2(hour)}:${pad2(minute)}`,
+  );
+  if (candidates.length === 0) return null;
+  return { year, month, day, hour, minute, hasTime: true, offset: null };
+}
+
+export function defaultCustomRangeStrings(now = new Date()): { start: string; end: string } {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  return { start: formatLocalDateInput(start), end: formatLocalDateInput(now) };
+}
+
+/**
+ * Parses `YYYY-MM-DD`, `YYYY/MM/DD`, or `YYYY/MM/DD HH:MM [±HH:MM]` into an ISO-8601 datetime with offset.
+ * Explicit times resolve to the exact entered instant (`+0ms`, half-open `[start, end)`), while date-only
+ * `bound === "end"` resolves to the next local midnight so the entire end day is included.
+ */
+export function parseLocalBoundaryIso(raw: string, bound: "start" | "end"): string | null {
+  const parts = parseLocalDateTimeParts(raw);
+  if (!parts) return null;
+  const { year, month, day, hour, minute, hasTime, offset } = parts;
+  if (hasTime) {
+    if (offset !== null) {
+      const offsetMin = parseOffsetMinutes(offset);
+      if (offsetMin === null) return null;
+      const ms = Date.UTC(year, month - 1, day, hour, minute, 0, 0) - offsetMin * 60_000;
+      return formatDateWithOffset(new Date(ms), offsetMin);
+    }
+    const candidates = resolveLocalDateTimeCandidates(
+      `${year}/${pad2(month)}/${pad2(day)}`,
+      `${pad2(hour)}:${pad2(minute)}`,
+    );
+    return candidates[0]?.iso ?? null;
   }
   const d =
     bound === "start"
-      ? base
-      : hasTime
-        ? new Date(base.getTime() + 60_000)
-        : new Date(year, month - 1, day + 1, 0, 0, 0, 0);
-  const offsetMin = -d.getTimezoneOffset();
-  const sign = offsetMin >= 0 ? "+" : "-";
-  const absOffset = Math.abs(offsetMin);
-  const offH = pad2(Math.floor(absOffset / 60));
-  const offM = pad2(absOffset % 60);
-  const msStr = String(d.getMilliseconds()).padStart(3, "0");
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${msStr}${sign}${offH}:${offM}`;
+      ? new Date(year, month - 1, day, 0, 0, 0, 0)
+      : new Date(year, month - 1, day + 1, 0, 0, 0, 0);
+  return formatDateWithOffset(d, -d.getTimezoneOffset());
+}
+
+/**
+ * Normalizes and validates separate local date (`YYYY/MM/DD`), optional time (`HH:MM`), and optional
+ * DST offset (`±HH:MM`) into a single canonical string + offset ISO boundary. Blank time remains
+ * date-only so midnight DST gaps stay valid; ambiguous fall-back DST times embed their chosen offset.
+ */
+export function normalizeLocalDateTimeValue(
+  dateStr: string,
+  timeStr: string,
+  bound: "start" | "end",
+  preferredOffset?: string | null,
+): { text: string; iso: string; offset: string | null } | null {
+  const cleanDate = dateStr.trim();
+  const cleanTime = timeStr.trim();
+  if (!/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(cleanDate)) return null;
+  if (!cleanTime) {
+    const dateParts = parseLocalDateTimeParts(cleanDate);
+    if (!dateParts) return null;
+    const text = `${dateParts.year}/${pad2(dateParts.month)}/${pad2(dateParts.day)}`;
+    const iso = parseLocalBoundaryIso(text, bound);
+    return iso ? { text, iso, offset: null } : null;
+  }
+  if (!/^\d{1,2}:\d{2}$/.test(cleanTime)) return null;
+  const candidates = resolveLocalDateTimeCandidates(cleanDate, cleanTime);
+  if (candidates.length === 0) return null;
+  const chosen = (preferredOffset ? candidates.find((c) => c.offset === preferredOffset) : null) ?? candidates[0];
+  const dateParts = parseLocalDateTimeParts(cleanDate);
+  const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(cleanTime);
+  if (!dateParts || !timeMatch) return null;
+  const baseText = `${dateParts.year}/${pad2(dateParts.month)}/${pad2(dateParts.day)} ${pad2(Number(timeMatch[1]))}:${pad2(Number(timeMatch[2]))}`;
+  const text = candidates.length > 1 ? `${baseText} ${chosen.offset}` : baseText;
+  return { text, iso: chosen.iso, offset: candidates.length > 1 ? chosen.offset : null };
+}
+
+/** Combines separate local date (`YYYY/MM/DD`) and time (`HH:MM`) inputs into an offset ISO boundary string. */
+export function parseLocalDateTimeIso(dateStr: string, timeStr: string, bound: "start" | "end"): string | null {
+  return normalizeLocalDateTimeValue(dateStr, timeStr, bound)?.iso ?? null;
+}
+
+/**
+ * Migrates a legacy v1 inclusive-minute custom end (`YYYY-MM-DD HH:MM` / `YYYY/MM/DD HH:MM`)
+ * to an exclusive v2 upper bound by adding +1 elapsed minute to the original end instant.
+ * Date-only bounds, bounds already carrying an explicit UTC offset, and invalid strings are
+ * returned unchanged so existing ranges (including `10:00`–`10:00`) stay valid after upgrade.
+ */
+export function migrateLegacyTimedEnd(raw: string): string {
+  const trimmed = raw.trim();
+  const parts = parseLocalDateTimeParts(trimmed);
+  if (!parts || !parts.hasTime || parts.offset !== null) return trimmed;
+  const datePart = `${parts.year}/${pad2(parts.month)}/${pad2(parts.day)}`;
+  const timePart = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+  const candidates = resolveLocalDateTimeCandidates(datePart, timePart);
+  if (candidates.length === 0) return trimmed;
+  const nextDate = new Date(candidates[0].ms + 60_000);
+  const nextDateStr = formatLocalDateSlash(nextDate);
+  const nextTimeStr = formatLocalTimeHm(nextDate);
+  const nextCandidates = resolveLocalDateTimeCandidates(nextDateStr, nextTimeStr);
+  if (nextCandidates.length > 1) {
+    return `${nextDateStr} ${nextTimeStr} ${formatOffsetMinutes(-nextDate.getTimezoneOffset())}`;
+  }
+  return `${nextDateStr} ${nextTimeStr}`;
+}
+
+/** Compact toolbar display text for a custom date-time range (omits current year and default full-day times). */
+export function formatCompactRangeSummary(
+  startStr: string,
+  endStr: string,
+  followNow: boolean,
+  nowLabel: string,
+  now = new Date(),
+): string {
+  const s = parseLocalDateTimeParts(startStr);
+  const e = parseLocalDateTimeParts(endStr);
+  const nowYear = now.getFullYear();
+  const fmt = (p: LocalDateTimeParts, includeYear: boolean, includeTime: boolean) => {
+    const datePart = includeYear ? `${p.year}/${pad2(p.month)}/${pad2(p.day)}` : `${pad2(p.month)}/${pad2(p.day)}`;
+    if (!includeTime || !p.hasTime) return datePart;
+    const timePart = `${pad2(p.hour)}:${pad2(p.minute)}`;
+    return p.offset ? `${datePart} ${timePart} ${p.offset}` : `${datePart} ${timePart}`;
+  };
+  if (followNow) {
+    if (!s) return `${startStr.trim()} ~ ${nowLabel}`;
+    const includeYear = s.year !== nowYear;
+    const includeTime = s.hasTime && (Boolean(s.offset) || s.hour !== 0 || s.minute !== 0);
+    return `${fmt(s, includeYear, includeTime)} ~ ${nowLabel}`;
+  }
+  if (!s || !e) return `${startStr.trim()} ~ ${endStr.trim()}`;
+  const includeYear = s.year !== nowYear || e.year !== nowYear;
+  const hasExplicitOffset = Boolean(s.offset || e.offset);
+  const fullDayPair =
+    !hasExplicitOffset &&
+    (!s.hasTime || (s.hour === 0 && s.minute === 0)) &&
+    (!e.hasTime || (e.hour === 23 && e.minute === 59));
+  const includeTime = hasExplicitOffset || (!fullDayPair && (s.hasTime || e.hasTime));
+  return `${fmt(s, includeYear, includeTime)} ~ ${fmt(e, includeYear, includeTime)}`;
 }
 
 export function formatInteger(value: number | null | undefined, locale: string): string {

@@ -1,12 +1,21 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useTranslation } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatSpeed, formatUsd } from "../shared/format";
 import { PROVIDERS, type ProviderFilter, type ProviderId } from "../shared/schema";
 import type { UsageBreakdownRow, UsageInput, UsageQuery, UsageRequestLog } from "../shared/usage-schema";
-import { BarTrendChart, DistributionBars, ProgressMeter, type DistributionItem, type TrendBarItem } from "./charts";
+import {
+  BarTrendChart,
+  DistributionBars,
+  ProgressMeter,
+  UsageHeatmap,
+  type DistributionItem,
+  type HeatmapDayItem,
+  type TrendBarItem,
+} from "./charts";
+import { DateRangePicker, type DateRangeValue } from "./date-range-picker";
 import {
   defaultCustomRangeStrings,
   errorText,
@@ -16,6 +25,7 @@ import {
   formatPercentValue,
   formatRequestLogTime,
   formatTime,
+  migrateLegacyTimedEnd,
   parseLocalBoundaryIso,
 } from "./format";
 import { messages } from "./messages";
@@ -38,31 +48,32 @@ import { useUsageQuery } from "./usage-data";
 import { readStoredJson, writeStoredJson } from "./web";
 
 type RangeValue = UsageQuery["range"];
-type Granularity = UsageQuery["granularity"];
 type StatusFilter = UsageQuery["statusFilter"];
 type SortKey = UsageQuery["sort"];
 type KpiMetric = "cost" | "requests" | "tokens" | "cacheHit";
 type ChartMode = "bar" | "stacked";
+type AllChartView = "heatmap" | "bar";
 type DrillTab = "requests" | "vendors" | "models" | "projects";
 
 const USAGE_PAGE_SIZE = 50;
 const USAGE_STORAGE_PREFIX = "sm.usage.v1:";
+const USAGE_CUSTOM_END_VERSION = 2;
 
 const REQ_COLS = {
-  timeMulti: 118,
-  timeSingle: 76,
-  app: 116,
-  vendor: 96,
-  modelMin: 170,
-  sessionMin: 136,
-  cost: 84,
-  newInput: 78,
-  output: 72,
-  cacheRead: 80,
-  speed: 92,
-  ttft: 74,
+  timeMulti: 114,
+  timeSingle: 70,
+  app: 108,
+  vendor: 86,
+  modelMin: 156,
+  sessionMin: 156,
+  cost: 78,
+  newInput: 72,
+  output: 66,
+  cacheRead: 74,
+  speed: 86,
+  ttft: 68,
   gap: 8,
-  padX: 14,
+  padX: 12,
 } as const;
 
 function requestTableMinWidth(multiDay: boolean): number {
@@ -81,8 +92,7 @@ function requestTableMinWidth(multiDay: boolean): number {
     REQ_COLS.ttft;
   return colsSum + 10 * REQ_COLS.gap + 2 * REQ_COLS.padX;
 }
-const VALID_RANGES = new Set<string>(["today", "24h", "7d", "30d", "month", "all", "custom"]);
-const VALID_GRANULARITIES = new Set<string>(["auto", "hour", "day", "week"]);
+const VALID_RANGES = new Set<string>(["today", "24h", "7d", "14d", "30d", "month", "all", "custom"]);
 const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
 const VALID_METRICS = new Set<string>(["cost", "requests", "tokens", "cacheHit"]);
 const VALID_CHART_MODES = new Set<string>(["bar", "stacked"]);
@@ -92,7 +102,8 @@ interface RememberedUsageState {
   range: RangeValue;
   customStart: string;
   customEnd: string;
-  granularity: Granularity;
+  customEndVersion: number;
+  followNow: boolean;
   provider: ProviderFilter;
   metric: KpiMetric;
   chartMode: ChartMode;
@@ -105,7 +116,8 @@ function defaultUsageState(): RememberedUsageState {
     range: "today",
     customStart: custom.start,
     customEnd: custom.end,
-    granularity: "auto",
+    customEndVersion: USAGE_CUSTOM_END_VERSION,
+    followNow: false,
     provider: "all",
     metric: "tokens",
     chartMode: "bar",
@@ -119,20 +131,36 @@ function loadRememberedUsage(hostId: string): RememberedUsageState {
   const mem = rememberedUsage.get(hostId);
   if (mem) return mem;
   const fallback = defaultUsageState();
-  const stored = readStoredJson<Partial<RememberedUsageState>>(`${USAGE_STORAGE_PREFIX}${hostId}`);
+  const rawStored = readStoredJson<Partial<RememberedUsageState>>(`${USAGE_STORAGE_PREFIX}${hostId}`);
+  const stored = rawStored && typeof rawStored === "object" && !Array.isArray(rawStored) ? rawStored : null;
+  const needsEndMigration = Boolean(stored && stored.customEndVersion !== USAGE_CUSTOM_END_VERSION);
+  const storedFollowNow = Boolean(stored && typeof stored.followNow === "boolean" && stored.followNow);
   const storedStart = stored && typeof stored.customStart === "string" ? stored.customStart.trim() : "";
-  const storedEnd = stored && typeof stored.customEnd === "string" ? stored.customEnd.trim() : "";
+  const rawStoredEnd = stored && typeof stored.customEnd === "string" ? stored.customEnd.trim() : "";
+  const storedEnd = needsEndMigration && rawStoredEnd ? migrateLegacyTimedEnd(rawStoredEnd) : rawStoredEnd;
   const storedStartIso = storedStart ? parseLocalBoundaryIso(storedStart, "start") : null;
   const storedEndIso = storedEnd ? parseLocalBoundaryIso(storedEnd, "end") : null;
-  const storedCustomValid = Boolean(storedStartIso && storedEndIso && Date.parse(storedStartIso) < Date.parse(storedEndIso));
+  const storedEndParseable = Boolean(storedEndIso);
+  const storedFixedValid = Boolean(storedStartIso && storedEndIso && Date.parse(storedStartIso) < Date.parse(storedEndIso));
+  const storedFollowValid = Boolean(storedFollowNow && storedStartIso && Date.parse(storedStartIso) <= Date.now());
+  const storedCustomValid = storedFollowNow ? storedFollowValid : storedFixedValid;
+  const storedRange =
+    stored && typeof stored.range === "string" && VALID_RANGES.has(stored.range) ? (stored.range as RangeValue) : fallback.range;
   const state: RememberedUsageState = {
-    range: stored && typeof stored.range === "string" && VALID_RANGES.has(stored.range) ? (stored.range as RangeValue) : fallback.range,
+    range: storedRange === "custom" && !storedCustomValid ? fallback.range : storedRange,
     customStart: storedCustomValid ? storedStart : fallback.customStart,
-    customEnd: storedCustomValid ? storedEnd : fallback.customEnd,
-    granularity:
-      stored && typeof stored.granularity === "string" && VALID_GRANULARITIES.has(stored.granularity)
-        ? (stored.granularity as Granularity)
-        : fallback.granularity,
+    customEnd:
+      storedFollowNow && storedCustomValid
+        ? storedEndParseable
+          ? storedEnd
+          : rawStoredEnd === ""
+            ? ""
+            : fallback.customEnd
+        : storedFixedValid
+          ? storedEnd
+          : fallback.customEnd,
+    customEndVersion: USAGE_CUSTOM_END_VERSION,
+    followNow: storedCustomValid ? storedFollowNow : false,
     provider:
       stored && typeof stored.provider === "string" && VALID_PROVIDERS.has(stored.provider)
         ? (stored.provider as ProviderFilter)
@@ -148,6 +176,9 @@ function loadRememberedUsage(hostId: string): RememberedUsageState {
         : fallback.drillTab,
   };
   rememberedUsage.set(hostId, state);
+  if (needsEndMigration) {
+    writeStoredJson(`${USAGE_STORAGE_PREFIX}${hostId}`, state);
+  }
   return state;
 }
 
@@ -159,6 +190,75 @@ function saveRememberedUsage(hostId: string, state: RememberedUsageState) {
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+function normalizeSingleLine(text: string | null | undefined): string {
+  return text ? text.replace(/\s+/g, " ").trim() : "";
+}
+
+function safeEndIsoAfter(startIso: string, candidateEndIso: string | null): string {
+  if (candidateEndIso && Date.parse(startIso) < Date.parse(candidateEndIso)) {
+    return candidateEndIso;
+  }
+  return new Date(Date.parse(startIso) + 60_000).toISOString();
+}
+
+interface ActiveDateRange {
+  range: RangeValue;
+  start: string;
+  end: string;
+  startIso: string;
+  endIso: string;
+  followNow: boolean;
+}
+
+function buildActiveDateRange(saved: RememberedUsageState, overrideRange?: RangeValue): ActiveDateRange {
+  const def = defaultCustomRangeStrings();
+  const defStartIso = parseLocalBoundaryIso(def.start, "start")!;
+  const defEndIso = parseLocalBoundaryIso(def.end, "end")!;
+  const s = parseLocalBoundaryIso(saved.customStart, "start");
+  const trimmedEnd = saved.customEnd.trim();
+  const e = trimmedEnd ? parseLocalBoundaryIso(trimmedEnd, "end") : null;
+  const range = overrideRange ?? saved.range;
+  if (saved.followNow) {
+    if (s && Date.parse(s) <= Date.now()) {
+      const dormantEnd = e ? trimmedEnd : trimmedEnd === "" ? "" : def.end;
+      return {
+        range,
+        start: saved.customStart.trim(),
+        end: dormantEnd,
+        startIso: s,
+        endIso: safeEndIsoAfter(s, e ?? defEndIso),
+        followNow: true,
+      };
+    }
+    return {
+      range: range === "custom" ? "today" : range,
+      start: def.start,
+      end: def.end,
+      startIso: defStartIso,
+      endIso: defEndIso,
+      followNow: false,
+    };
+  }
+  if (s && e && Date.parse(s) < Date.parse(e)) {
+    return {
+      range,
+      start: saved.customStart.trim(),
+      end: trimmedEnd,
+      startIso: s,
+      endIso: e,
+      followNow: false,
+    };
+  }
+  return {
+    range: range === "custom" ? "today" : range,
+    start: def.start,
+    end: def.end,
+    startIso: defStartIso,
+    endIso: defEndIso,
+    followNow: false,
+  };
 }
 
 function formatVendorLabel(vendor: string, sessionLogLabel: string): string {
@@ -198,24 +298,10 @@ export function UsageView({
     }
   }, []);
 
-  const [range, setRange] = useState<RangeValue>(sessionFilterKey ? "all" : saved.range);
-  const [customStart, setCustomStart] = useState<string>(saved.customStart);
-  const [customEnd, setCustomEnd] = useState<string>(saved.customEnd);
-  const [committedCustom, setCommittedCustom] = useState<{ start: string; end: string; startIso: string; endIso: string }>(() => {
-    const s = parseLocalBoundaryIso(saved.customStart, "start");
-    const e = parseLocalBoundaryIso(saved.customEnd, "end");
-    if (s && e && Date.parse(s) < Date.parse(e)) {
-      return { start: saved.customStart.trim(), end: saved.customEnd.trim(), startIso: s, endIso: e };
-    }
-    const def = defaultCustomRangeStrings();
-    return {
-      start: def.start,
-      end: def.end,
-      startIso: parseLocalBoundaryIso(def.start, "start")!,
-      endIso: parseLocalBoundaryIso(def.end, "end")!,
-    };
-  });
-  const [granularity, setGranularity] = useState<Granularity>(saved.granularity);
+  const [dateRange, setDateRange] = useState<ActiveDateRange>(() =>
+    buildActiveDateRange(saved, sessionFilterKey ? "all" : undefined),
+  );
+  const range = dateRange.range;
   const [provider, setProvider] = useState<ProviderFilter>(saved.provider);
   const [vendor, setVendor] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
@@ -228,33 +314,17 @@ export function UsageView({
   const [page, setPage] = useState(0);
   const [metric, setMetric] = useState<KpiMetric>(saved.metric);
   const [chartMode, setChartMode] = useState<ChartMode>(saved.chartMode);
+  const [allChartView, setAllChartView] = useState<AllChartView>("heatmap");
   const [drillTab, setDrillTab] = useState<DrillTab>(saved.drillTab);
   const [kpiExpanded, setKpiExpanded] = useState(false);
+  const [reqTableViewportW, setReqTableViewportW] = useState(0);
   const prevSessionRef = useRef<string | null>(sessionFilterKey);
-
-  const customValidation = useMemo(() => {
-    const startIso = parseLocalBoundaryIso(customStart, "start");
-    const endIso = parseLocalBoundaryIso(customEnd, "end");
-    const valid = Boolean(startIso && endIso && Date.parse(startIso) < Date.parse(endIso));
-    return { valid, startIso, endIso };
-  }, [customStart, customEnd]);
-
-  useEffect(() => {
-    if (customValidation.valid && customValidation.startIso && customValidation.endIso) {
-      setCommittedCustom({
-        start: customStart.trim(),
-        end: customEnd.trim(),
-        startIso: customValidation.startIso,
-        endIso: customValidation.endIso,
-      });
-    }
-  }, [customEnd, customStart, customValidation.valid, customValidation.startIso, customValidation.endIso]);
 
   // When deep-linked to a specific session, default to "all" range so historical sessions show data immediately;
   // when exiting single-session scope, restore remembered general range, custom dates, and provider cleanly.
   useEffect(() => {
     if (sessionFilterKey) {
-      setRange("all");
+      setDateRange((cur) => ({ ...cur, range: "all", followNow: false }));
       setProvider("all");
       setVendor(null);
       setModel(null);
@@ -262,9 +332,7 @@ export function UsageView({
       setPage(0);
     } else if (prevSessionRef.current) {
       const latestSaved = loadRememberedUsage(hostId);
-      const sIso = parseLocalBoundaryIso(latestSaved.customStart, "start");
-      const eIso = parseLocalBoundaryIso(latestSaved.customEnd, "end");
-      setRange(latestSaved.range);
+      setDateRange(buildActiveDateRange(latestSaved));
       setProvider(latestSaved.provider);
       setVendor(null);
       setModel(null);
@@ -272,11 +340,6 @@ export function UsageView({
       setStatusFilter("all");
       setSearch("");
       setSearchResetToken((token) => token + 1);
-      setCustomStart(latestSaved.customStart);
-      setCustomEnd(latestSaved.customEnd);
-      if (sIso && eIso && Date.parse(sIso) < Date.parse(eIso)) {
-        setCommittedCustom({ start: latestSaved.customStart, end: latestSaved.customEnd, startIso: sIso, endIso: eIso });
-      }
       setPage(0);
     }
     prevSessionRef.current = sessionFilterKey;
@@ -285,24 +348,25 @@ export function UsageView({
   useEffect(() => {
     if (!sessionFilterKey) {
       saveRememberedUsage(hostId, {
-        range,
-        customStart: committedCustom.start,
-        customEnd: committedCustom.end,
-        granularity,
+        range: dateRange.range,
+        customStart: dateRange.start,
+        customEnd: dateRange.end,
+        customEndVersion: USAGE_CUSTOM_END_VERSION,
+        followNow: dateRange.followNow,
         provider,
         metric,
         chartMode,
         drillTab,
       });
     }
-  }, [hostId, range, committedCustom.start, committedCustom.end, granularity, provider, metric, chartMode, drillTab, sessionFilterKey]);
+  }, [hostId, dateRange.range, dateRange.start, dateRange.end, dateRange.followNow, provider, metric, chartMode, drillTab, sessionFilterKey]);
 
   const queryInput: UsageInput = useMemo(
     () => ({
-      range,
-      startIso: range === "custom" ? committedCustom.startIso : null,
-      endIso: range === "custom" ? committedCustom.endIso : null,
-      granularity,
+      range: dateRange.range,
+      startIso: dateRange.range === "custom" ? dateRange.startIso : null,
+      endIso: dateRange.range === "custom" ? (dateRange.followNow ? null : dateRange.endIso) : null,
+      granularity: "auto",
       tzOffsetMinutes,
       timeZone,
       provider,
@@ -318,10 +382,10 @@ export function UsageView({
       pageSize: USAGE_PAGE_SIZE,
     }),
     [
-      range,
-      committedCustom.startIso,
-      committedCustom.endIso,
-      granularity,
+      dateRange.range,
+      dateRange.startIso,
+      dateRange.endIso,
+      dateRange.followNow,
       tzOffsetMinutes,
       timeZone,
       provider,
@@ -360,15 +424,62 @@ export function UsageView({
     setPage(0);
   }, []);
 
+  const handleDateRangeChange = useCallback((next: DateRangeValue) => {
+    if (next.range !== "custom") {
+      setDateRange((cur) => ({
+        ...cur,
+        range: next.range,
+        followNow: false,
+      }));
+      setPage(0);
+      return;
+    }
+    const sIso = parseLocalBoundaryIso(next.customStart, "start");
+    const trimmedEnd = next.customEnd.trim();
+    const eIso = trimmedEnd ? parseLocalBoundaryIso(trimmedEnd, "end") : null;
+    if (next.followNow) {
+      if (sIso && Date.parse(sIso) <= Date.now()) {
+        setDateRange((cur) => {
+          const preservedEnd = eIso || trimmedEnd === "" ? trimmedEnd : cur.end;
+          return {
+            range: "custom",
+            start: next.customStart.trim(),
+            end: preservedEnd,
+            startIso: sIso,
+            endIso: safeEndIsoAfter(sIso, eIso ?? cur.endIso),
+            followNow: true,
+          };
+        });
+        setPage(0);
+      }
+      return;
+    }
+    if (sIso && eIso && Date.parse(sIso) < Date.parse(eIso)) {
+      setDateRange({
+        range: "custom",
+        start: next.customStart.trim(),
+        end: trimmedEnd,
+        startIso: sIso,
+        endIso: eIso,
+        followNow: false,
+      });
+      setPage(0);
+    }
+  }, []);
+
   const resetFilters = useCallback(() => {
     const defCustom = defaultCustomRangeStrings();
     const defStartIso = parseLocalBoundaryIso(defCustom.start, "start")!;
     const defEndIso = parseLocalBoundaryIso(defCustom.end, "end")!;
-    setRange("today");
-    setCustomStart(defCustom.start);
-    setCustomEnd(defCustom.end);
-    setCommittedCustom({ start: defCustom.start, end: defCustom.end, startIso: defStartIso, endIso: defEndIso });
-    setGranularity("auto");
+    setDateRange({
+      range: "today",
+      start: defCustom.start,
+      end: defCustom.end,
+      startIso: defStartIso,
+      endIso: defEndIso,
+      followNow: false,
+    });
+    setAllChartView("heatmap");
     setProvider("all");
     setVendor(null);
     setModel(null);
@@ -387,7 +498,6 @@ export function UsageView({
 
   const hasActiveFilters =
     range !== "today" ||
-    granularity !== "auto" ||
     provider !== "all" ||
     Boolean(vendor) ||
     Boolean(model) ||
@@ -415,34 +525,14 @@ export function UsageView({
     [t],
   );
 
-  const rangeOptions = useMemo<SelectOption<RangeValue>[]>(
-    () => [
-      { value: "today", label: t("usage.range.today") },
-      { value: "24h", label: t("usage.range.24h") },
-      { value: "7d", label: t("usage.range.7d") },
-      { value: "30d", label: t("usage.range.30d") },
-      { value: "month", label: t("usage.range.month") },
-      { value: "all", label: t("usage.range.all") },
-      { value: "custom", label: t("usage.range.custom") },
-    ],
-    [t],
-  );
-
-  const customRangeButtonLabel = useMemo(() => {
-    if (range !== "custom") return undefined;
-    const s = committedCustom.start.replace(/^\d{4}-/, "");
-    const e = committedCustom.end.replace(/^\d{4}-/, "");
-    return s && e ? `${s} ~ ${e}` : t("usage.range.custom");
-  }, [committedCustom.end, committedCustom.start, range, t]);
-
-  const granularityOptions = useMemo<SelectOption<Granularity>[]>(
-    () => [
-      { value: "auto", label: t("usage.granularity.auto") },
-      { value: "hour", label: t("usage.granularity.hour") },
-      { value: "day", label: t("usage.granularity.day") },
-      { value: "week", label: t("usage.granularity.week") },
-    ],
-    [t],
+  const dateRangeValue = useMemo<DateRangeValue>(
+    () => ({
+      range: dateRange.range,
+      customStart: dateRange.start,
+      customEnd: dateRange.end,
+      followNow: dateRange.followNow,
+    }),
+    [dateRange.range, dateRange.start, dateRange.end, dateRange.followNow],
   );
 
   const sessionLogLabel = t("usage.vendorSessionLog");
@@ -524,10 +614,26 @@ export function UsageView({
   const resolvedGranularity = data?.resolvedGranularity ?? "hour";
   const canStackMetric = metric === "tokens" || metric === "requests";
   const effectiveStacked = chartMode === "stacked" && canStackMetric;
+  const showHeatmap = range === "all" && allChartView === "heatmap" && (!data || resolvedGranularity === "day");
+
+  const multiDayWindow = useMemo(() => {
+    if (range === "today") return false;
+    if (range !== "24h" && range !== "custom") return true;
+    const startIso = data?.rangeStartIso;
+    const endIso = data?.rangeEndIso;
+    if (startIso && endIso) {
+      const s = new Date(startIso);
+      const e = new Date(Date.parse(endIso) - 1);
+      if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime())) {
+        if (s.getFullYear() !== e.getFullYear() || s.getMonth() !== e.getMonth() || s.getDate() !== e.getDate()) return true;
+      }
+    }
+    return false;
+  }, [data?.rangeEndIso, data?.rangeStartIso, range]);
 
   const trendItems = useMemo<TrendBarItem[]>(() => {
     if (!data?.buckets.length) return [];
-    const shortHour = resolvedGranularity === "hour" && (range === "today" || range === "24h");
+    const shortHour = resolvedGranularity === "hour" && (range === "today" || range === "24h" || (range === "custom" && !multiDayWindow));
     return data.buckets.map((b) => {
       const axisLabel = shortHour ? b.label.slice(11, 16) : b.label.slice(5);
       let value = 0;
@@ -571,7 +677,33 @@ export function UsageView({
         providerValues,
       };
     });
-  }, [data?.buckets, locale, metric, range, resolvedGranularity, t]);
+  }, [data?.buckets, locale, metric, multiDayWindow, range, resolvedGranularity, t]);
+
+  const heatmapItems = useMemo<HeatmapDayItem[]>(() => {
+    const buckets = data?.buckets;
+    if (!showHeatmap || !buckets?.length) return [];
+    const items: HeatmapDayItem[] = [];
+    for (let i = 0; i < trendItems.length && i < buckets.length; i += 1) {
+      const item = trendItems[i];
+      const bucket = buckets[i];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(item.fullLabel)) continue;
+      items.push({
+        date: item.fullLabel,
+        fullLabel: item.fullLabel,
+        value: item.value,
+        valueText: item.valueText,
+        detailText: item.detailText,
+        hasData: item.hasData,
+        hasActivity: bucket.requests > 0,
+      });
+    }
+    return items;
+  }, [data?.buckets, showHeatmap, trendItems]);
+
+  const formatActiveHeatmapDays = useCallback(
+    (count: number) => (count > 0 ? t("usage.heatmap.activeDays", { count }) : ""),
+    [t],
+  );
 
   const formatChartAxis = useCallback(
     (val: number) => {
@@ -624,7 +756,7 @@ export function UsageView({
   const summary = data?.summary;
   const totalPages = Math.max(1, Math.ceil((data?.totalRequests ?? 0) / USAGE_PAGE_SIZE));
   const safePage = Math.min(page, totalPages - 1);
-  const requests = data?.requests ?? [];
+  const requests = useMemo(() => data?.requests ?? [], [data?.requests]);
 
   const pager =
     totalPages > 1 ? (
@@ -692,18 +824,8 @@ export function UsageView({
   ];
 
   const multiDayRequests = useMemo(() => {
-    if (range !== "today" && range !== "24h") return true;
+    if (multiDayWindow) return true;
     if (range === "today") return false;
-    // Last 24h usually crosses local midnight; show dates whenever the returned window or rows span >1 local calendar day.
-    const startIso = data?.rangeStartIso;
-    const endIso = data?.rangeEndIso;
-    if (startIso && endIso) {
-      const s = new Date(startIso);
-      const e = new Date(Date.parse(endIso) - 1);
-      if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime())) {
-        if (s.getFullYear() !== e.getFullYear() || s.getMonth() !== e.getMonth() || s.getDate() !== e.getDate()) return true;
-      }
-    }
     let firstDay: string | null = null;
     for (const req of requests) {
       if (!req.timestamp) continue;
@@ -714,10 +836,21 @@ export function UsageView({
       else if (firstDay !== dayKey) return true;
     }
     return false;
-  }, [data?.rangeEndIso, data?.rangeStartIso, range, requests]);
+  }, [multiDayWindow, range, requests]);
+
+  const handleReqTableLayout = useCallback((event: { nativeEvent: { layout: { width: number } } }) => {
+    const next = Math.floor(event.nativeEvent.layout.width);
+    if (next > 0) setReqTableViewportW((cur) => (cur === next ? cur : next));
+  }, []);
+
+  const reqTableMinW = requestTableMinWidth(multiDayRequests);
+  const reqTableW = reqTableViewportW > 0 ? Math.max(reqTableMinW, reqTableViewportW) : reqTableMinW;
+  const reqTableExtraW = Math.max(0, reqTableW - reqTableMinW);
+  const reqModelColW = REQ_COLS.modelMin + Math.floor(reqTableExtraW * 0.44);
+  const reqSessionColW = REQ_COLS.sessionMin + (reqTableExtraW - Math.floor(reqTableExtraW * 0.44));
 
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
+    <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
       {/* Band 2: Pure-Text Telemetry Strip (exact same 34px geometry as Sessions / Extensions / Trash) */}
       <TelemetryStrip theme={theme} compact={compact}>
         <TelemetryItem theme={theme} label={t("usage.kpi.requests")} value={formatInteger(summary?.requests ?? 0, locale)} mono />
@@ -748,9 +881,9 @@ export function UsageView({
       </TelemetryStrip>
 
       {/* Band 3: 2-Row Unified Filter Toolbar (aligned with Sessions / Extensions / Trash) */}
-      <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface0 }}>
+      <View style={{ gap: 8, paddingHorizontal: px, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface0, minWidth: 0 }}>
         {/* Row 1: Provider Segmented Bar + Search (identical alignment across all 4 main tabs) */}
-        <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8 }}>
+        <View style={{ flexDirection: compact ? "column" : "row", alignItems: compact ? "stretch" : "center", gap: 8, minWidth: 0 }}>
           <ProviderBar
             theme={theme}
             value={provider}
@@ -772,81 +905,14 @@ export function UsageView({
 
         {/* Row 2: Time Controls | Dimension Filters (clean wrapping layout with anchored dropdowns) */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <Select<RangeValue>
+          <DateRangePicker
             theme={theme}
             compact
             label={t("usage.timeLabel")}
-            value={range}
-            displayValue={customRangeButtonLabel}
-            options={rangeOptions}
+            value={dateRangeValue}
             highlighted={range !== "today"}
             accentColor={accentColor}
-            onChange={(next) => {
-              setRange(next);
-              setPage(0);
-            }}
-          />
-          {range === "custom" ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                minHeight: 28,
-                paddingHorizontal: 7,
-                borderRadius: 5,
-                borderWidth: 1,
-                borderColor: customValidation.valid ? accentColor : c.statusWarning,
-                backgroundColor: c.surface1,
-              }}
-            >
-              <Icon name="Calendar" size={12} color={customValidation.valid ? accentColor : c.statusWarning} />
-              <TextInput
-                value={customStart}
-                onChangeText={(val) => {
-                  setCustomStart(val);
-                  setPage(0);
-                }}
-                placeholder="YYYY-MM-DD"
-                placeholderTextColor={c.foregroundMuted}
-                accessibilityLabel={t("usage.customStart")}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{ width: 92, color: c.foreground, fontSize: 11.5, fontFamily: "monospace", paddingVertical: 2 }}
-              />
-              <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>~</Text>
-              <TextInput
-                value={customEnd}
-                onChangeText={(val) => {
-                  setCustomEnd(val);
-                  setPage(0);
-                }}
-                placeholder="YYYY-MM-DD"
-                placeholderTextColor={c.foregroundMuted}
-                accessibilityLabel={t("usage.customEnd")}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{ width: 92, color: c.foreground, fontSize: 11.5, fontFamily: "monospace", paddingVertical: 2 }}
-              />
-            </View>
-          ) : null}
-          {range === "custom" && !customValidation.valid ? (
-            <Text style={{ color: c.statusWarning, fontSize: 11 }}>
-              {t("usage.customInvalidHint", { active: `${committedCustom.start} ~ ${committedCustom.end}` })}
-            </Text>
-          ) : null}
-          <Select<Granularity>
-            theme={theme}
-            compact
-            label={t("usage.granularityLabel")}
-            value={granularity}
-            options={granularityOptions}
-            highlighted={granularity !== "auto"}
-            accentColor={accentColor}
-            onChange={(next) => {
-              setGranularity(next);
-              setPage(0);
-            }}
+            onChange={handleDateRangeChange}
           />
           {!compact ? <TelemetryDivider theme={theme} /> : null}
           <Select<string>
@@ -908,8 +974,12 @@ export function UsageView({
           <Banner
             theme={theme}
             tone="accent"
+            numberOfLines={1}
             text={t("usage.sessionBanner", {
-              session: sessionFilterTitle || data?.requests[0]?.sessionTitle || sessionFilterKey,
+              session:
+                normalizeSingleLine(sessionFilterTitle) ||
+                normalizeSingleLine(data?.requests[0]?.sessionTitle) ||
+                sessionFilterKey,
             })}
             action={
               <Button
@@ -939,9 +1009,9 @@ export function UsageView({
           <ActivityIndicator color={c.foregroundMuted} />
         </View>
       ) : (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: px, gap: 14 }}>
+        <ScrollView style={{ flex: 1, minWidth: 0 }} contentContainerStyle={{ padding: px, gap: 14 }}>
           {/* Section 1: 4 Interactive KPI Cards + Expandable Breakdown (modeled after 3.png) */}
-          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden" }}>
+          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden", minWidth: 0 }}>
             <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
               {kpiCards.map((card, idx) => {
                 const active = metric === card.key;
@@ -956,6 +1026,7 @@ export function UsageView({
                       paddingHorizontal: 14,
                       paddingVertical: 12,
                       gap: 4,
+                      overflow: "hidden",
                       backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
                       borderRightWidth: (!compact && idx < 3) || (compact && idx % 2 === 0) ? 1 : 0,
                       borderBottomWidth: active ? 2.5 : compact && idx < 2 ? 1 : 1,
@@ -963,16 +1034,17 @@ export function UsageView({
                       borderBottomColor: active ? accentColor : c.border,
                     })}
                   >
-                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                    <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
                       {card.label}
                     </Text>
                     <Text
                       numberOfLines={1}
+                      ellipsizeMode="tail"
                       style={{ color: c.foreground, fontSize: compact ? 18 : 22, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
                     >
                       {card.value}
                     </Text>
-                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                    <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
                       {card.sub}
                     </Text>
                   </Pressable>
@@ -1022,18 +1094,21 @@ export function UsageView({
             ) : null}
           </View>
 
-          {/* Section 2: Graphical Trend Chart Card */}
-          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 14, gap: 10 }}>
+          {/* Section 2: Graphical Trend Chart / Activity Heatmap Card */}
+          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 14, gap: 10, minWidth: 0, overflow: "hidden" }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <Icon name="BarChart3" size={14} color={accentColor} />
-                <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "700" }}>
-                  {`${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 1 }}>
+                <Icon name={showHeatmap ? "Calendar" : "BarChart3"} size={14} color={accentColor} />
+                <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1, minWidth: 0 }}>
+                  {showHeatmap
+                    ? `${t(`usage.metricTitle.${metric}`)} · ${t("usage.heatmap.title")}`
+                    : `${t(`usage.metricTitle.${metric}`)} · ${t(`usage.byGranularity.${resolvedGranularity}`)}`}
                 </Text>
               </View>
 
-              {canStackMetric ? (
+              {range === "all" || canStackMetric ? (
                 <View
+                  accessibilityRole="tablist"
                   style={{
                     flexDirection: "row",
                     padding: 2,
@@ -1044,49 +1119,119 @@ export function UsageView({
                     gap: 2,
                   }}
                 >
-                  {(["bar", "stacked"] as const).map((m) => {
-                    const active = chartMode === m;
-                    return (
-                      <Pressable
-                        key={m}
-                        accessibilityRole="tab"
-                        accessibilityState={{ selected: active }}
-                        onPress={() => setChartMode(m)}
+                  {range === "all" ? (
+                    <Pressable
+                      key="heatmap"
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: allChartView === "heatmap" }}
+                      onPress={() => setAllChartView("heatmap")}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 4,
+                        backgroundColor: allChartView === "heatmap" ? c.surface2 : "transparent",
+                      }}
+                    >
+                      <Text
                         style={{
-                          paddingHorizontal: 8,
-                          paddingVertical: 4,
-                          borderRadius: 4,
-                          backgroundColor: active ? c.surface2 : "transparent",
+                          color: allChartView === "heatmap" ? c.foreground : c.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: allChartView === "heatmap" ? "700" : "500",
                         }}
                       >
-                        <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11, fontWeight: active ? "700" : "500" }}>
-                          {t(`usage.chartMode.${m}`)}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                        {t("usage.chartMode.heatmap")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {range === "all" && !canStackMetric ? (
+                    <Pressable
+                      key="bar"
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected: allChartView === "bar" }}
+                      onPress={() => setAllChartView("bar")}
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                        borderRadius: 4,
+                        backgroundColor: allChartView === "bar" ? c.surface2 : "transparent",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: allChartView === "bar" ? c.foreground : c.foregroundMuted,
+                          fontSize: 11,
+                          fontWeight: allChartView === "bar" ? "700" : "500",
+                        }}
+                      >
+                        {t("usage.chartMode.bar")}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canStackMetric
+                    ? (["bar", "stacked"] as const).map((m) => {
+                        const active = (range !== "all" || allChartView === "bar") && chartMode === m;
+                        return (
+                          <Pressable
+                            key={m}
+                            accessibilityRole="tab"
+                            accessibilityState={{ selected: active }}
+                            onPress={() => {
+                              if (range === "all") setAllChartView("bar");
+                              setChartMode(m);
+                            }}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 4,
+                              backgroundColor: active ? c.surface2 : "transparent",
+                            }}
+                          >
+                            <Text style={{ color: active ? c.foreground : c.foregroundMuted, fontSize: 11, fontWeight: active ? "700" : "500" }}>
+                              {t(`usage.chartMode.${m}`)}
+                            </Text>
+                          </Pressable>
+                        );
+                      })
+                    : null}
                 </View>
               ) : null}
             </View>
 
-            <BarTrendChart
-              theme={theme}
-              items={trendItems}
-              stacked={effectiveStacked}
-              formatAxis={formatChartAxis}
-              emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
-              compact={compact}
-              providerLabels={engineLabels}
-              accentColor={accentColor}
-            />
+            {showHeatmap ? (
+              <UsageHeatmap
+                theme={theme}
+                items={heatmapItems}
+                locale={locale}
+                emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
+                lessLabel={t("usage.heatmap.less")}
+                moreLabel={t("usage.heatmap.more")}
+                noActivityLabel={t("usage.heatmap.noActivity")}
+                formatActiveDays={formatActiveHeatmapDays}
+                compact={compact}
+                accentColor={accentColor}
+              />
+            ) : (
+              <BarTrendChart
+                theme={theme}
+                items={trendItems}
+                stacked={effectiveStacked}
+                formatAxis={formatChartAxis}
+                emptyLabel={metric === "cost" && (data?.summary.requests ?? 0) > 0 ? t("usage.unpriced") : t("usage.emptyChart")}
+                compact={compact}
+                providerLabels={engineLabels}
+                accentColor={accentColor}
+              />
+            )}
           </View>
 
           {/* Section 3: Graphical Model & Engine Distribution Cards */}
-          <View style={{ flexDirection: wide ? "row" : "column", gap: 12 }}>
-            <View style={{ flex: 1, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>{t("usage.distModels")}</Text>
-                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          <View style={{ flexDirection: wide ? "row" : "column", gap: 12, minWidth: 0 }}>
+            <View style={{ flex: 1, minWidth: 0, overflow: "hidden", borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", flexShrink: 1, minWidth: 0 }}>
+                  {t("usage.distModels")}
+                </Text>
+                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>
                   {data?.byModel.length ?? 0}
                 </Text>
               </View>
@@ -1101,10 +1246,12 @@ export function UsageView({
               />
             </View>
 
-            <View style={{ flex: 1, borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>{t("usage.distApps")}</Text>
-                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            <View style={{ flex: 1, minWidth: 0, overflow: "hidden", borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, padding: 12, gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", flexShrink: 1, minWidth: 0 }}>
+                  {t("usage.distApps")}
+                </Text>
+                <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>
                   {data?.byApp.length ?? 0}
                 </Text>
               </View>
@@ -1122,7 +1269,7 @@ export function UsageView({
           </View>
 
           {/* Section 4: Multi-Tab Drill-down Panel (modeled after 3.png bottom panel) */}
-          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden" }}>
+          <View style={{ borderRadius: 6, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, overflow: "hidden", minWidth: 0 }}>
             <View
               style={{
                 flexDirection: "row",
@@ -1138,7 +1285,7 @@ export function UsageView({
               }}
             >
               {/* Drill-down tabs */}
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ gap: 4, alignItems: "center" }}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 1, minWidth: 0 }} contentContainerStyle={{ gap: 4, alignItems: "center" }}>
                 {(
                   [
                     { key: "requests" as const, label: t("usage.tab.requests"), count: data?.totalRequests ?? 0 },
@@ -1220,12 +1367,13 @@ export function UsageView({
                   </Text>
                 </View>
               ) : (
-                <View>
-                  <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={{ flexGrow: 1 }}>
-                    <View style={{ flex: 1, minWidth: requestTableMinWidth(multiDayRequests) }}>
+                <View style={{ minWidth: 0, overflow: "hidden" }} onLayout={handleReqTableLayout}>
+                  <ScrollView horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
+                    <View style={{ width: reqTableW, maxWidth: reqTableW, overflow: "hidden" }}>
                       {/* Table Header */}
                       <View
                         style={{
+                          width: reqTableW,
                           flexDirection: "row",
                           alignItems: "center",
                           gap: REQ_COLS.gap,
@@ -1234,13 +1382,14 @@ export function UsageView({
                           borderBottomWidth: 1,
                           borderBottomColor: c.border,
                           backgroundColor: c.surface0,
+                          overflow: "hidden",
                         }}
                       >
                         <ColHeader theme={theme} label={t("usage.col.time")} width={multiDayRequests ? REQ_COLS.timeMulti : REQ_COLS.timeSingle} />
                         <ColHeader theme={theme} label={t("usage.col.app")} width={REQ_COLS.app} />
                         <ColHeader theme={theme} label={t("usage.col.vendor")} width={REQ_COLS.vendor} />
-                        <ColHeader theme={theme} label={t("usage.col.model")} flex={1.3} minWidth={REQ_COLS.modelMin} />
-                        <ColHeader theme={theme} label={t("usage.col.session")} flex={1.1} minWidth={REQ_COLS.sessionMin} />
+                        <ColHeader theme={theme} label={t("usage.col.model")} width={reqModelColW} />
+                        <ColHeader theme={theme} label={t("usage.col.session")} width={reqSessionColW} />
                         <ColHeader theme={theme} label={t("usage.col.cost")} width={REQ_COLS.cost} align="right" />
                         <ColHeader theme={theme} label={t("usage.col.newInput")} width={REQ_COLS.newInput} align="right" />
                         <ColHeader theme={theme} label={t("usage.col.output")} width={REQ_COLS.output} align="right" />
@@ -1256,10 +1405,13 @@ export function UsageView({
                           req={req}
                           locale={locale}
                           multiDay={multiDayRequests}
+                          rowWidth={reqTableW}
+                          modelWidth={reqModelColW}
+                          sessionWidth={reqSessionColW}
                           providerLabel={providerLabels[req.provider]}
                           vendorLabel={formatVendorLabel(req.vendor, sessionLogLabel)}
                           modelLabel={formatModelLabel(req.model ?? req.normalizedModel, unknownModelLabel)}
-                          sessionLabel={req.sessionTitle || baseName(req.projectPath) || t("list.untitled")}
+                          sessionLabel={normalizeSingleLine(req.sessionTitle) || normalizeSingleLine(baseName(req.projectPath)) || t("list.untitled")}
                           unpricedLabel={t("usage.unpriced")}
                           subagentLabel={t("usage.subagentTag")}
                           onOpenSession={onOpenSession}
@@ -1360,32 +1512,28 @@ function ColHeader({
   theme,
   label,
   width,
-  flex,
-  minWidth,
   align = "left",
 }: {
   theme: PluginTheme;
   label: string;
-  width?: number;
-  flex?: number;
-  minWidth?: number;
+  width: number;
   align?: "left" | "right";
 }) {
   return (
-    <Text
-      numberOfLines={1}
-      style={{
-        width,
-        flex,
-        minWidth,
-        textAlign: align,
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
-        fontWeight: "700",
-      }}
-    >
-      {label}
-    </Text>
+    <View style={{ width, flexShrink: 0, overflow: "hidden" }}>
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          textAlign: align,
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+          fontWeight: "700",
+        }}
+      >
+        {label}
+      </Text>
+    </View>
   );
 }
 
@@ -1394,6 +1542,9 @@ const RequestLogRow = memo(function RequestLogRow({
   req,
   locale,
   multiDay,
+  rowWidth,
+  modelWidth,
+  sessionWidth,
   providerLabel,
   vendorLabel,
   modelLabel,
@@ -1406,6 +1557,9 @@ const RequestLogRow = memo(function RequestLogRow({
   req: UsageRequestLog;
   locale: string;
   multiDay: boolean;
+  rowWidth: number;
+  modelWidth: number;
+  sessionWidth: number;
   providerLabel: string;
   vendorLabel: string;
   modelLabel: string;
@@ -1424,6 +1578,7 @@ const RequestLogRow = memo(function RequestLogRow({
       accessibilityRole="button"
       onPress={() => onOpenSession(req.sessionKey)}
       style={({ pressed }) => ({
+        width: rowWidth,
         flexDirection: "row",
         alignItems: "center",
         gap: REQ_COLS.gap,
@@ -1432,34 +1587,39 @@ const RequestLogRow = memo(function RequestLogRow({
         borderBottomWidth: 1,
         borderBottomColor: c.border,
         backgroundColor: pressed ? c.surface2 : "transparent",
+        overflow: "hidden",
       })}
     >
-      <Text
-        numberOfLines={1}
-        style={{
-          width: multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle,
-          color: c.foregroundMuted,
-          fontSize: 11.5,
-          fontFamily: "monospace",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {timeText}
-      </Text>
+      <View style={{ width: multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            color: c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {timeText}
+        </Text>
+      </View>
 
-      <View style={{ width: REQ_COLS.app, flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ width: REQ_COLS.app, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 6 }}>
         <ProviderLogo provider={req.provider} size={13} />
-        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1, minWidth: 0 }}>
           {providerLabel}
         </Text>
       </View>
 
-      <Text numberOfLines={1} style={{ width: REQ_COLS.vendor, color: c.foregroundMuted, fontSize: 12 }}>
-        {vendorLabel}
-      </Text>
+      <View style={{ width: REQ_COLS.vendor, flexShrink: 0, overflow: "hidden" }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 12 }}>
+          {vendorLabel}
+        </Text>
+      </View>
 
-      <View style={{ flex: 1.3, minWidth: REQ_COLS.modelMin, flexDirection: "row", alignItems: "center", gap: 5 }}>
-        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", flexShrink: 1 }}>
+      <View style={{ width: modelWidth, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 5 }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", flexShrink: 1, minWidth: 0 }}>
           {modelLabel}
         </Text>
         {req.isSubagent ? <Badge theme={theme} label={subagentLabel} tone="neutral" /> : null}
@@ -1468,79 +1628,95 @@ const RequestLogRow = memo(function RequestLogRow({
         ) : null}
       </View>
 
-      <Text numberOfLines={1} style={{ flex: 1.1, minWidth: REQ_COLS.sessionMin, color: c.foregroundMuted, fontSize: 11.5 }}>
-        {sessionLabel}
-      </Text>
+      <View style={{ width: sessionWidth, flexShrink: 0, overflow: "hidden" }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
+          {sessionLabel}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{
-          width: REQ_COLS.cost,
-          textAlign: "right",
-          color: req.costUsd != null ? c.foreground : c.foregroundMuted,
-          fontSize: 11.5,
-          fontFamily: "monospace",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {req.costUsd != null ? formatUsd(req.costUsd, locale) : unpricedLabel}
-      </Text>
+      <View style={{ width: REQ_COLS.cost, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: req.costUsd != null ? c.foreground : c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {req.costUsd != null ? formatUsd(req.costUsd, locale) : unpricedLabel}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{ width: REQ_COLS.newInput, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
-      >
-        {formatInteger(req.tokens.input, locale)}
-      </Text>
+      <View style={{ width: REQ_COLS.newInput, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+        >
+          {formatInteger(req.tokens.input, locale)}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{ width: REQ_COLS.output, textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
-      >
-        {formatInteger(req.tokens.output, locale)}
-      </Text>
+      <View style={{ width: REQ_COLS.output, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
+        >
+          {formatInteger(req.tokens.output, locale)}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{
-          width: REQ_COLS.cacheRead,
-          textAlign: "right",
-          color: c.foreground,
-          fontSize: 11.5,
-          fontFamily: "monospace",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {formatCompactCount(req.tokens.cacheRead, locale)}
-      </Text>
+      <View style={{ width: REQ_COLS.cacheRead, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: c.foreground,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {formatCompactCount(req.tokens.cacheRead, locale)}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{
-          width: REQ_COLS.speed,
-          textAlign: "right",
-          color: req.speedTokPerSec != null ? c.statusSuccess : c.foregroundMuted,
-          fontSize: 11.5,
-          fontFamily: "monospace",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {speedText}
-      </Text>
+      <View style={{ width: REQ_COLS.speed, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: req.speedTokPerSec != null ? c.statusSuccess : c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {speedText}
+        </Text>
+      </View>
 
-      <Text
-        numberOfLines={1}
-        style={{
-          width: REQ_COLS.ttft,
-          textAlign: "right",
-          color: req.ttftMs != null ? c.foreground : c.foregroundMuted,
-          fontSize: 11.5,
-          fontFamily: "monospace",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {ttftText}
-      </Text>
+      <View style={{ width: REQ_COLS.ttft, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: req.ttftMs != null ? c.foreground : c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {ttftText}
+        </Text>
+      </View>
     </Pressable>
   );
 });
@@ -1589,6 +1765,8 @@ const BreakdownTable = memo(function BreakdownTable({
               paddingHorizontal: 14,
               paddingVertical: 10,
               gap: 6,
+              minWidth: 0,
+              overflow: "hidden",
               borderBottomWidth: idx === rows.length - 1 ? 0 : 1,
               borderBottomColor: c.border,
               borderLeftWidth: 2.5,
@@ -1596,17 +1774,17 @@ const BreakdownTable = memo(function BreakdownTable({
               backgroundColor: active ? c.surface2 : pressed ? c.surface0 : "transparent",
             })}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 160 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0, overflow: "hidden" }}>
                 {row.provider ? <ProviderLogo provider={row.provider} size={13} /> : null}
-                <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1, minWidth: 0 }}>
                   {formatName(row)}
                 </Text>
                 {row.errorRequests > 0 ? (
                   <Badge theme={theme} label={t("usage.kpi.errors", { count: row.errorRequests })} tone="danger" />
                 ) : null}
               </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexShrink: 0 }}>
                 <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
                   {formatCompactCount(row.tokens.total, locale)}
                 </Text>
@@ -1646,7 +1824,7 @@ const BreakdownTable = memo(function BreakdownTable({
               ) : null}
             </View>
             {sub && sub !== formatName(row) ? (
-              <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+              <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", minWidth: 0 }}>
                 {sub}
               </Text>
             ) : null}

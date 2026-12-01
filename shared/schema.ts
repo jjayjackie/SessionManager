@@ -25,6 +25,7 @@ export const ReasonCodeSchema = z.enum([
   "conflict", // restoring would overwrite an existing file
   "root_unavailable", // the original agent data directory is not configured on this host any more
   "manifest_invalid", // a trash entry has an unreadable manifest
+  "managed_by_parent", // an embedded sub-session lives inside its parent directory and moves with it
   "io_error", // the filesystem refused the operation
 ]);
 export type ReasonCode = z.infer<typeof ReasonCodeSchema>;
@@ -39,6 +40,8 @@ export type SessionState = z.infer<typeof SessionStateSchema>;
 export const HealthSchema = z.enum(["ok", "damaged", "empty"]);
 export type Health = z.infer<typeof HealthSchema>;
 export const TitleSourceSchema = z.enum(["custom", "ai", "summary", "prompt", "none"]);
+export const SessionRelationSchema = z.enum(["swarm", "subagent", "fork"]);
+export type SessionRelation = z.infer<typeof SessionRelationSchema>;
 
 export const SessionSummarySchema = z.object({
   /** Opaque key resolved only against the daemon's own scan. */
@@ -69,6 +72,26 @@ export const SessionSummarySchema = z.object({
   snippet: z.string().nullable(),
   /** True for unstarted 0-step pre-allocated shells (e.g. Antigravity workspace shells). */
   isShell: z.boolean().default(false),
+  /** Parent session ID (same provider) when this session is a swarm worker, subagent, or fork. */
+  parentSessionId: z.string().nullable().default(null),
+  /** Resolved catalog key of the parent session on this host, if the parent currently exists. */
+  parentKey: z.string().nullable().default(null),
+  /** Relationship to the parent session (swarm worker, subagent, or forked thread). */
+  relation: SessionRelationSchema.nullable().default(null),
+  /** Worker or subagent role/nickname (e.g. "hierarchy-dev", "general-purpose", "Feynman"). */
+  agentRole: z.string().default(""),
+  /** Swarm or group identifier when recorded by the provider. */
+  swarmId: z.string().nullable().default(null),
+  /** Nesting depth (0 for top-level sessions, 1+ for nested sub-sessions). */
+  depth: z.number().int().min(0).default(0),
+  /** True for embedded child files stored inside a parent session folder (e.g. Claude subagents). */
+  embedded: z.boolean().default(false),
+  /** Total resolved descendant sub-sessions attached under this session. */
+  childCount: z.number().int().min(0).default(0),
+  /** Number of attached descendant sub-sessions currently running or recently active. */
+  activeChildCount: z.number().int().min(0).default(0),
+  /** True when this session directly satisfies the active search/filter predicates (false if shown only as context for a matching child). */
+  directMatch: z.boolean().default(true),
   telemetry: SessionTelemetrySummarySchema.nullable().default(null),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
@@ -110,6 +133,8 @@ export const StatsSchema = z.object({
   byProvider: ProviderCountsSchema,
   shells: z.number().default(0),
   shellBytes: z.number().default(0),
+  /** Linked child / swarm / subagent sessions grouped under parent sessions. */
+  subSessions: z.number().default(0),
 });
 export type Stats = z.infer<typeof StatsSchema>;
 
@@ -147,6 +172,14 @@ export const ListOutputSchema = z.object({
   roots: z.array(RootSchema),
   projects: z.array(ProjectSummarySchema),
   items: z.array(SessionSummarySchema),
+  /** Direct child sessions keyed by parent session key (populated for parents on the current page). */
+  childrenByParent: z.record(z.string(), z.array(SessionSummarySchema)).default({}),
+  /** Child session keys that directly matched the active search query (for auto-expanding and highlighting). */
+  matchedChildKeys: z.array(z.string()).default([]),
+  /** Total actionable (non-embedded, directly matching) sessions across all pages for bulk selection. */
+  actionableTotal: z.number().int().min(0).default(0),
+  /** Deterministic digest over the sorted set of actionable matching keys for bulk-selection invalidation. */
+  matchRevision: z.string().default(""),
   total: z.number(),
   page: z.number(),
   pageSize: z.number(),
@@ -161,6 +194,7 @@ export const MatchingKeysOutputSchema = z.object({
   keys: z.array(z.string()),
   total: z.number(),
   truncated: z.boolean(),
+  matchRevision: z.string().default(""),
 });
 export type MatchingKeysOutput = z.infer<typeof MatchingKeysOutputSchema>;
 
@@ -213,6 +247,10 @@ export const DetailOutputSchema = z.object({
   duplicateUuids: z.number(),
   preview: z.array(PreviewMessageSchema),
   blocked: ReasonCodeSchema.nullable(),
+  /** Parent session summary if this session is a child whose parent exists in the catalog. */
+  parent: SessionSummarySchema.nullable().default(null),
+  /** Direct child / swarm / subagent sessions attached under this session. */
+  children: z.array(SessionSummarySchema).default([]),
   telemetry: SessionContextStatusSchema.nullable().default(null),
 });
 export type DetailOutput = z.infer<typeof DetailOutputSchema>;
@@ -251,6 +289,12 @@ export const OperationResultSchema = z.object({
   ok: z.boolean(),
   reason: ReasonCodeSchema.nullable(),
   trashId: z.string().nullable(),
+  /** Optional safe sibling paths used when restoring a payload whose partial original still existed on disk. */
+  recoveredPaths: z.array(z.string()).optional(),
+  /** Optional original destination paths fully restored before Trash cleanup failed (retry finishes cleanup). */
+  restoredPaths: z.array(z.string()).optional(),
+  /** Optional paths where a split rollback left fragments preserved on both destination and Trash. */
+  splitPaths: z.array(z.string()).optional(),
 });
 export type OperationResult = z.infer<typeof OperationResultSchema>;
 export const OperationOutputSchema = z.object({ results: z.array(OperationResultSchema) });
@@ -258,7 +302,7 @@ export type OperationOutput = z.infer<typeof OperationOutputSchema>;
 
 export const TrashEntrySchema = z.object({
   trashId: z.string(),
-  provider: ProviderSchema,
+  provider: ProviderSchema.nullable(),
   sessionId: z.string(),
   title: z.string(),
   cwd: z.string(),

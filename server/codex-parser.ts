@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { clip } from "../shared/format";
 import { emptyTranscript, MAX_SEARCH_TEXT, type ParsedTranscript, type PreviewMessage } from "./parser";
-import { querySqliteReadOnly } from "./sqlite";
+import { SAFE_SEGMENT } from "./safety";
+import { querySqliteReadOnlyBatch } from "./sqlite";
 
 /**
  * Streams a Codex CLI rollout JSONL (`sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl` or
@@ -75,6 +76,84 @@ export interface CodexThreadMeta {
   model: string;
   firstUserMessage: string;
   modelProvider?: string;
+  parentThreadId?: string;
+  forkedFromId?: string;
+  agentNickname?: string;
+  agentRole?: string;
+  agentPath?: string;
+  nestingDepth?: number;
+  isSubagent?: boolean;
+}
+
+interface ParsedCodexSource {
+  parentThreadId: string;
+  depth: number;
+  agentNickname: string;
+  agentRole: string;
+  agentPath: string;
+  isSubagent: boolean;
+}
+
+function safeId(raw: unknown): string {
+  const value = str(raw).trim();
+  return value && SAFE_SEGMENT.test(value) ? value : "";
+}
+
+function parseCodexSource(raw: unknown): ParsedCodexSource {
+  const empty: ParsedCodexSource = {
+    parentThreadId: "",
+    depth: 0,
+    agentNickname: "",
+    agentRole: "",
+    agentPath: "",
+    isSubagent: false,
+  };
+  let sourceObj: Record<string, unknown> | null = null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        sourceObj = object(JSON.parse(trimmed));
+      } catch {
+        return empty;
+      }
+    } else {
+      return empty;
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    sourceObj = raw as Record<string, unknown>;
+  }
+  if (!sourceObj) return empty;
+  const sub = sourceObj.subagent;
+  if (typeof sub === "string" && sub.trim()) {
+    return { ...empty, agentRole: sub.trim(), isSubagent: true };
+  }
+  if (!sub || typeof sub !== "object" || Array.isArray(sub)) return empty;
+  const subObj = sub as Record<string, unknown>;
+  const spawn = object(subObj.thread_spawn);
+  const parentThreadId = safeId(spawn.parent_thread_id) || safeId(subObj.parent_thread_id);
+  const rawDepth = typeof spawn.depth === "number" ? spawn.depth : typeof subObj.depth === "number" ? subObj.depth : 0;
+  const depth = Number.isInteger(rawDepth) && rawDepth > 0 ? rawDepth : parentThreadId ? 1 : 0;
+  const agentNickname = (str(spawn.agent_nickname) || str(subObj.agent_nickname)).trim();
+  const agentRole = (str(spawn.agent_role) || str(subObj.agent_role)).trim();
+  const agentPath = (str(spawn.agent_path) || str(subObj.agent_path)).trim();
+  return {
+    parentThreadId,
+    depth,
+    agentNickname,
+    agentRole,
+    agentPath,
+    isSubagent: Boolean(parentThreadId || Object.keys(spawn).length > 0 || agentNickname || agentRole || agentPath),
+  };
+}
+
+function formatCodexAgentRole(nickname: string, role: string, agentPath: string): string {
+  const parts = agentPath.split("/").filter(Boolean);
+  const leaf = parts.length ? parts[parts.length - 1] : "";
+  const pathLeaf = leaf && leaf !== "root" ? leaf : "";
+  if (nickname && role && nickname !== role) return `${nickname} (${role})`;
+  if (nickname && pathLeaf && pathLeaf !== nickname) return `${nickname} (${pathLeaf})`;
+  return role || nickname || pathLeaf;
 }
 
 export class CodexRolloutAccumulator {
@@ -87,6 +166,13 @@ export class CodexRolloutAccumulator {
   private eventUserMessages = 0;
   private eventAssistantMessages = 0;
   private eventFirstPrompt = "";
+  private spawnParentId = "";
+  private forkedFromId = "";
+  private spawnDepth = 0;
+  private agentNickname = "";
+  private agentRole = "";
+  private agentPath = "";
+  private isSubagent = false;
 
   line(raw: string): void {
     if (!raw.trim()) return;
@@ -124,6 +210,18 @@ export class CodexRolloutAccumulator {
       const git = object(payload.git);
       if (str(git.branch)) r.gitBranch = str(git.branch);
       if (str(payload.model)) this.models.add(str(payload.model));
+      const parsedSource = parseCodexSource(payload.source);
+      if (parsedSource.isSubagent) this.isSubagent = true;
+      if (!this.spawnParentId && parsedSource.parentThreadId) this.spawnParentId = parsedSource.parentThreadId;
+      if (!this.spawnParentId && safeId(payload.parent_thread_id)) {
+        this.spawnParentId = safeId(payload.parent_thread_id);
+        this.isSubagent = true;
+      }
+      if (!this.forkedFromId && safeId(payload.forked_from_id)) this.forkedFromId = safeId(payload.forked_from_id);
+      if (parsedSource.depth > this.spawnDepth) this.spawnDepth = parsedSource.depth;
+      if (!this.agentNickname) this.agentNickname = str(payload.agent_nickname).trim() || parsedSource.agentNickname;
+      if (!this.agentRole) this.agentRole = str(payload.agent_role).trim() || parsedSource.agentRole;
+      if (!this.agentPath) this.agentPath = str(payload.agent_path).trim() || parsedSource.agentPath;
       this.bumpTime(str(payload.timestamp));
       return;
     }
@@ -189,8 +287,22 @@ export class CodexRolloutAccumulator {
       if (meta.model) this.models.add(meta.model);
       if (meta.firstUserMessage && !r.firstPrompt) r.firstPrompt = clip(meta.firstUserMessage, MAX_PROMPT);
     }
+    const ownId = r.sessionIds[0] ?? "";
+    const subParent = this.spawnParentId || meta?.parentThreadId || "";
+    const forkParent = this.forkedFromId || meta?.forkedFromId || "";
+    const resolvedParent = subParent || forkParent;
+    r.parentSessionId = resolvedParent && resolvedParent !== ownId ? resolvedParent : "";
+    r.parentExplicit = Boolean(r.parentSessionId);
+    const isSub = this.isSubagent || Boolean(meta?.isSubagent) || Boolean(subParent);
+    r.relation = r.parentSessionId ? (isSub ? "subagent" : "fork") : isSub ? "subagent" : null;
+    const nickname = this.agentNickname || meta?.agentNickname || "";
+    const role = this.agentRole || meta?.agentRole || "";
+    const agentPath = this.agentPath || meta?.agentPath || "";
+    r.agentRole = formatCodexAgentRole(nickname, role, agentPath);
+    r.nestingDepth = Math.max(this.spawnDepth, meta?.nestingDepth ?? 0, r.parentSessionId ? 1 : 0);
+
     r.models = [...this.models].sort();
-    this.search.add([r.customTitle, r.firstPrompt, r.lastPrompt].filter(Boolean).join("\n"));
+    this.search.add([r.customTitle, r.firstPrompt, r.lastPrompt, r.agentRole, nickname, role, agentPath].filter(Boolean).join("\n"));
     r.searchText = this.search.toString();
     return r;
   }
@@ -283,6 +395,23 @@ async function latestCodexStateDb(rootReal: string): Promise<string | null> {
   return bestName ? join(rootReal, bestName) : null;
 }
 
+const CODEX_THREAD_COLUMNS = [
+  "id",
+  "title",
+  "name",
+  "cwd",
+  "git_branch",
+  "cli_version",
+  "model",
+  "first_user_message",
+  "model_provider",
+  "source",
+  "agent_nickname",
+  "agent_role",
+  "agent_path",
+  "attached_thread_parent_id",
+] as const;
+
 /**
  * Reads optional Codex thread metadata from `state_<n>.sqlite` (read-only) merged with
  * `<root>/session_index.jsonl`, giving accurate titles, branches, models, and cwds even when
@@ -292,15 +421,31 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
   const result = new Map<string, CodexThreadMeta>();
   const stateDb = await latestCodexStateDb(rootReal);
   if (stateDb) {
-    const rows =
-      (await querySqliteReadOnly(stateDb, "SELECT id, title, name, cwd, git_branch, cli_version, model, first_user_message, model_provider FROM threads")) ??
-      (await querySqliteReadOnly(stateDb, "SELECT id, title, cwd, git_branch, cli_version, model, first_user_message, model_provider FROM threads")) ??
-      (await querySqliteReadOnly(stateDb, "SELECT id, title, name, cwd, git_branch, cli_version, model, first_user_message FROM threads")) ??
-      (await querySqliteReadOnly(stateDb, "SELECT id, title, cwd, git_branch, cli_version, first_user_message FROM threads"));
+    const edgesSql = "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges WHERE parent_thread_id != '' AND child_thread_id != ''";
+    const probe = await querySqliteReadOnlyBatch(stateDb, ["PRAGMA table_info(threads)", edgesSql]);
+    const tableInfo = !probe.failed ? (probe.results[0] ?? null) : null;
+    const edgeRows = !probe.failed ? (probe.results[1] ?? null) : null;
+    const availableCols = new Set<string>();
+    for (const row of tableInfo ?? []) {
+      const col = str(row.name);
+      if (col) availableCols.add(col);
+    }
+    const selectCols = CODEX_THREAD_COLUMNS.filter((col) => availableCols.has(col));
+    let rows: Record<string, unknown>[] | null = null;
+    if (availableCols.has("id") && selectCols.length > 0) {
+      const threadsBatch = await querySqliteReadOnlyBatch(stateDb, [`SELECT ${selectCols.join(", ")} FROM threads`]);
+      if (!threadsBatch.failed) rows = threadsBatch.results[0] ?? null;
+    }
     if (rows) {
       for (const row of rows) {
         const id = str(row.id);
         if (!id) continue;
+        const parsedSource = parseCodexSource(row.source);
+        const attachedParent = safeId(row.attached_thread_parent_id);
+        const parentThreadId = parsedSource.parentThreadId || attachedParent;
+        const agentNickname = str(row.agent_nickname).trim() || parsedSource.agentNickname;
+        const agentRole = str(row.agent_role).trim() || parsedSource.agentRole;
+        const agentPath = str(row.agent_path).trim() || parsedSource.agentPath;
         result.set(id, {
           title: str(row.name) || str(row.title),
           cwd: str(row.cwd),
@@ -309,7 +454,38 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
           model: str(row.model),
           firstUserMessage: str(row.first_user_message),
           modelProvider: str(row.model_provider),
+          parentThreadId: parentThreadId || undefined,
+          agentNickname: agentNickname || undefined,
+          agentRole: agentRole || undefined,
+          agentPath: agentPath || undefined,
+          nestingDepth: parsedSource.depth || (parentThreadId ? 1 : 0),
+          isSubagent: parsedSource.isSubagent || Boolean(parentThreadId),
         });
+      }
+    }
+    if (edgeRows) {
+      for (const row of edgeRows) {
+        const parentId = safeId(row.parent_thread_id);
+        const childId = safeId(row.child_thread_id);
+        if (!parentId || !childId || parentId === childId) continue;
+        const existing = result.get(childId);
+        if (existing) {
+          if (!existing.parentThreadId) existing.parentThreadId = parentId;
+          existing.isSubagent = true;
+          if (!existing.nestingDepth) existing.nestingDepth = 1;
+        } else {
+          result.set(childId, {
+            title: "",
+            cwd: "",
+            gitBranch: "",
+            cliVersion: "",
+            model: "",
+            firstUserMessage: "",
+            parentThreadId: parentId,
+            nestingDepth: 1,
+            isSubagent: true,
+          });
+        }
       }
     }
   }
@@ -329,13 +505,15 @@ export async function readCodexMetadata(rootReal: string): Promise<Map<string, C
       if (!id || !name) continue;
       const existing = result.get(id);
       result.set(id, {
+        ...(existing ?? {
+          title: "",
+          cwd: "",
+          gitBranch: "",
+          cliVersion: "",
+          model: "",
+          firstUserMessage: "",
+        }),
         title: name,
-        cwd: existing?.cwd ?? "",
-        gitBranch: existing?.gitBranch ?? "",
-        cliVersion: existing?.cliVersion ?? "",
-        model: existing?.model ?? "",
-        firstUserMessage: existing?.firstUserMessage ?? "",
-        modelProvider: existing?.modelProvider,
       });
     } catch {
       // Ignore malformed lines in the index.

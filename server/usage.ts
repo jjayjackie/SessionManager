@@ -129,15 +129,28 @@ function requestRange(query: UsageQuery, now: number, calendar: ReturnType<typeo
     case "today": return { start: calendar.midnight(localDay), end: now };
     case "24h": return { start: now - DAY, end: now };
     case "7d": return { start: calendar.midnight(localDay - 6 * DAY), end: now };
+    case "14d": return { start: calendar.midnight(localDay - 13 * DAY), end: now };
     case "30d": return { start: calendar.midnight(localDay - 29 * DAY), end: now };
     case "month": {
       const local = new Date(localDay);
       local.setUTCDate(1);
       return { start: calendar.midnight(local.getTime()), end: now };
     }
-    case "custom": return { start: Date.parse(query.startIso!), end: Date.parse(query.endIso!) };
+    case "custom": {
+      const start = Date.parse(query.startIso!);
+      const end = query.endIso !== null ? Date.parse(query.endIso) : now;
+      return { start, end: Math.max(start, end) };
+    }
     default: return { start: null, end: now };
   }
+}
+
+function resolveAutoGranularity(range: UsageQuery["range"], start: number | null, end: number): UsageOutput["resolvedGranularity"] {
+  if (range === "today" || range === "24h") return "hour";
+  if (range === "custom") {
+    return start !== null && end - start <= DAY ? "hour" : "day";
+  }
+  return "day";
 }
 
 function groupBy<T>(rows: readonly T[], key: (row: T) => string): Map<string, T[]> {
@@ -185,6 +198,7 @@ function bucketResults(
   rows: readonly { row: CatalogUsageRequest; ms: number }[], start: number | null, end: number,
   granularity: UsageOutput["resolvedGranularity"], calendar: ReturnType<typeof usageCalendar>,
 ): UsageOutput["buckets"] {
+  if (start !== null && start >= end) return [];
   const { boundary, next } = calendar.buckets(granularity);
   const groups = new Map<number, CatalogUsageRequest[]>();
   let earliest = end;
@@ -272,9 +286,9 @@ export function aggregateUsage(
   const rows = matched.map(({ row }) => row);
   const summary = summarizeUsage(rows);
   const earliest = matched.reduce((first, { ms }) => Math.min(first, ms), end);
-  const duration = end - (start ?? earliest);
-  const resolvedGranularity = query.granularity !== "auto" ? query.granularity :
-    duration <= 36 * HOUR ? "hour" : duration <= 90 * DAY ? "day" : "week";
+  const resolvedGranularity = query.granularity !== "auto"
+    ? query.granularity
+    : resolveAutoGranularity(query.range, start, end);
   const compare = query.direction === "asc" ? 1 : -1;
   rows.sort((a, b) => {
     const x = sortValue(a, query.sort);

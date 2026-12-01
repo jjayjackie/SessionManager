@@ -72,7 +72,9 @@ export function TrashView({ theme, hostId, compact }: Props) {
 
   const byProvider = useMemo<ProviderCounts>(() => {
     const counts: ProviderCounts = { claude: 0, codex: 0, antigravity: 0 };
-    for (const entry of allEntries) counts[entry.provider] += 1;
+    for (const entry of allEntries) {
+      if (entry.provider) counts[entry.provider] += 1;
+    }
     return counts;
   }, [allEntries]);
 
@@ -84,7 +86,7 @@ export function TrashView({ theme, hostId, compact }: Props) {
     return allEntries.filter((entry) => {
       if (provider !== "all" && entry.provider !== provider) return false;
       if (terms.length === 0) return true;
-      const haystack = `${entry.title}\n${entry.cwd}\n${entry.sessionId}\n${entry.trashId}\n${entry.provider}`.toLowerCase();
+      const haystack = `${entry.title}\n${entry.cwd}\n${entry.sessionId}\n${entry.trashId}\n${entry.provider ?? ""}`.toLowerCase();
       return terms.every((term) => haystack.includes(term));
     });
   }, [allEntries, provider, search]);
@@ -146,9 +148,19 @@ export function TrashView({ theme, hostId, compact }: Props) {
         const result = await restore.mutateAsync(ids);
         const ok = result.results.filter((item) => item.ok).length;
         const failed = result.results.length - ok;
+        const recoveredPaths = result.results.flatMap((item) => item.recoveredPaths ?? []);
+        const restoredPaths = result.results.flatMap((item) => item.restoredPaths ?? []);
+        const splitPaths = result.results.flatMap((item) => item.splitPaths ?? []);
+        const notices: string[] = [];
+        if (recoveredPaths.length > 0) notices.push(t("trash.restoredToSibling", { paths: recoveredPaths.join(", ") }));
+        if (restoredPaths.length > 0) notices.push(t("trash.restoredCleanupPending", { paths: restoredPaths.join(", ") }));
+        if (splitPaths.length > 0) notices.push(t("trash.restoreSplitLocations", { paths: splitPaths.join(", ") }));
+        const noticeSuffix = notices.length > 0 ? ` ${notices.join(" ")}` : "";
         if (failed) {
           const reason = result.results.find((item) => !item.ok)?.reason;
-          toast.show(`${t("trash.restorePartial", { ok, failed })}${reason ? ` ${t(`reason.${reason}`)}` : ""}`, { variant: "warning", durationMs: 5000 });
+          toast.show(`${t("trash.restorePartial", { ok, failed })}${reason ? ` ${t(`reason.${reason}`)}` : ""}${noticeSuffix}`, { variant: "warning", durationMs: 6000 });
+        } else if (notices.length > 0) {
+          toast.show(`${t("trash.restored", { count: ok })}${noticeSuffix}`, { variant: "warning", durationMs: 6000 });
         } else toast.show(t("trash.restored", { count: ok }), { variant: "success" });
         prune(result);
       } catch (error) {
@@ -339,7 +351,7 @@ export function TrashView({ theme, hostId, compact }: Props) {
               <View key={`${listRenderKey}:${search}`}>
                 {pageEntries.map((entry) => (
                   <TrashRow
-                    key={`${entry.provider}:${entry.trashId}`}
+                    key={`${entry.provider ?? "unknown"}:${entry.trashId}`}
                     theme={theme}
                     compact={compact}
                     entry={entry}
@@ -447,9 +459,27 @@ const TrashRow = memo(function TrashRow({
         <Checkbox theme={theme} checked={selected} label={t("list.select", { title })} onToggle={() => onToggle(entry.trashId)} />
       </View>
       <View style={{ flex: 1, minWidth: 200, gap: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <ProviderTag theme={theme} provider={entry.provider} />
-          <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 13.5, fontWeight: "600" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+          {entry.provider ? (
+            <ProviderTag theme={theme} provider={entry.provider} />
+          ) : (
+            <View
+              style={{
+                width: 22,
+                height: 22,
+                borderRadius: 5,
+                borderWidth: 1,
+                borderColor: c.border,
+                backgroundColor: c.surface1,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <Icon name="FileQuestion" size={13} color={c.foregroundMuted} />
+            </View>
+          )}
+          <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13.5, fontWeight: "600" }}>
             {title}
           </Text>
         </View>
