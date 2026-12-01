@@ -3,7 +3,7 @@ import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Modal as NativeModal, Pressable, Text, View, useWindowDimensions, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
-import { PROVIDER_BRAND } from "./icons/brands";
+import { ALL_PROVIDERS_ACCENT, PROVIDER_BRAND } from "./icons/brands";
 
 /**
  * Clean industrial React Native primitives styled with Paseo theme tokens and official provider
@@ -31,9 +31,9 @@ export function providerBrandColor(provider: ProviderId): string {
   return PROVIDER_BRAND[provider].color;
 }
 
-/** Returns the active provider's brand color when scoped to one agent, or the host theme accent for "all". */
-export function activeAccentColor(theme: PluginTheme, provider: ProviderFilter): string {
-  return provider === "all" ? theme.colors.accent : providerBrandColor(provider);
+/** Returns the active provider's brand color when scoped to one agent, or the distinct unified accent for "all". */
+export function activeAccentColor(_theme: PluginTheme, provider: ProviderFilter): string {
+  return provider === "all" ? ALL_PROVIDERS_ACCENT : providerBrandColor(provider);
 }
 
 /** Renders the official SVG brand logo for Claude Code, Codex, or Antigravity. */
@@ -772,10 +772,10 @@ export const ProviderBar = memo(function ProviderBar({
             borderWidth: 1,
             borderColor: allActive ? c.border : "transparent",
             borderBottomWidth: allActive ? 2 : 1,
-            borderBottomColor: allActive ? c.accent : "transparent",
+            borderBottomColor: allActive ? ALL_PROVIDERS_ACCENT : "transparent",
           })}
         >
-          <Icon name="Layers" size={13} color={allActive ? c.foreground : c.foregroundMuted} />
+          <Icon name="Layers" size={13} color={allActive ? ALL_PROVIDERS_ACCENT : c.foregroundMuted} />
           <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: allActive ? "700" : "500" }}>{labels.all}</Text>
           <Text style={{ color: allActive ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>{total}</Text>
         </Pressable>

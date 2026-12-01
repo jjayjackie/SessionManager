@@ -1,17 +1,20 @@
 {
   "id": "session-manager",
   "name": "SessionManager",
-  "description": "Manage native Claude Code, Codex, and Antigravity sessions, usage analytics, /context & /status telemetry, Skills, MCP servers, and agent plugins on each Paseo host.",
+  "description": "Manage native Claude Code, Codex, and Antigravity sessions, subagent & swarm trees, usage analytics & heatmaps, /context & /status telemetry, Skills, MCP servers, and agent plugins on each Paseo host.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshots/sessions-en-light.png",
     "assets/screenshots/sessions-en-dark.png",
+    "assets/screenshots/sessions-en-light.png",
+    "assets/screenshots/usage-en-dark.png",
+    "assets/screenshots/extensions-en-dark.png",
+    "assets/screenshots/sessions-zh-dark.png",
     "assets/screenshots/sessions-zh-light.png"
   ],
   "translations": {
     "zh-CN": {
       "name": "SessionManager",
-      "description": "在每台 Paseo 主机上统一管理 Claude Code、Codex 与 Antigravity 的原生会话、用量统计、/context 与 /status 遥测，以及 Skills、MCP 服务与插件开关。"
+      "description": "在每台 Paseo 主机上统一管理 Claude Code、Codex 与 Antigravity 的原生会话与父子蜂群树、用量统计与热力图、/context 与 /status 遥测，以及 Skills、MCP 服务与插件开关。"
     }
   },
   "requirements": { "paseo": ">=0.13.0" }

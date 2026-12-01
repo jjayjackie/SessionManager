@@ -1754,7 +1754,7 @@ const BreakdownTable = memo(function BreakdownTable({
       {rows.map((row, idx) => {
         const active = selectedId === row.id;
         const sub = formatSub ? formatSub(row) : row.sublabel;
-        const barColor = row.provider ? providerBrandColor(row.provider) : c.accent;
+        const barColor = row.provider ? providerBrandColor(row.provider) : activeAccentColor(theme, "all");
         return (
           <Pressable
             key={row.id}

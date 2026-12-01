@@ -5,7 +5,7 @@ import { Pressable, Text, View, type ScrollView as NativeScrollView } from "reac
 import { PROVIDERS, type ProviderId } from "../shared/schema";
 import type { SpeedPoint } from "../shared/usage-schema";
 import { formatPercentValue, formatTimeSeconds } from "./format";
-import { ProviderLogo, providerBrandColor } from "./ui";
+import { ProviderLogo, activeAccentColor, providerBrandColor } from "./ui";
 
 /**
  * Zero-dependency cross-platform React Native visualization primitives styled strictly with
@@ -803,7 +803,7 @@ export const DistributionBars = memo(function DistributionBars({
   return (
     <View style={{ gap: 8 }}>
       {items.map((item) => {
-        const barColor = item.provider ? providerBrandColor(item.provider) : c.accent;
+        const barColor = item.provider ? providerBrandColor(item.provider) : activeAccentColor(theme, "all");
         const inner = (
           <View
             style={{
@@ -997,8 +997,9 @@ export const UsageHeatmap = memo(function UsageHeatmap({
   endDate,
 }: UsageHeatmapProps) {
   const c = theme.colors;
-  const heatAccent = accentColor ?? c.accent;
+  const heatAccent = accentColor ?? activeAccentColor(theme, "all");
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const [scrollViewportW, setScrollViewportW] = useState(0);
   const [measuredContent, setMeasuredContent] = useState<{ gridKey: string; width: number } | null>(null);
@@ -1189,20 +1190,46 @@ export const UsageHeatmap = memo(function UsageHeatmap({
   }, [locale]);
 
   const hasValidSelection = Boolean(selectedDate && selectedDate >= grid.firstDateKey && selectedDate <= grid.endDateKey);
+  const hasValidHover = Boolean(hoveredDate && hoveredDate >= grid.firstDateKey && hoveredDate <= grid.endDateKey);
   const activeDate = hasValidSelection && selectedDate ? selectedDate : grid.defaultDate;
+  const displayedDate = hasValidHover && hoveredDate ? hoveredDate : activeDate;
   const activeWeekIdx = useMemo(() => {
     const idx = grid.weeks.findIndex((week) => week.days.some((cell) => !cell.isOutsideWindow && cell.dateKey === activeDate));
     return idx >= 0 ? idx : grid.defaultWeekIdx;
   }, [activeDate, grid.defaultWeekIdx, grid.weeks]);
 
-  const cellSize = compact ? 10 : 12;
-  const cellGap = compact ? 2 : 3;
+  const weekCount = Math.max(1, grid.weeks.length);
+  const minCell = compact ? 11 : 13;
+  const maxCell = compact ? 16 : 26;
+  const targetStep = scrollViewportW > 0 ? Math.floor((scrollViewportW - 2) / weekCount) : compact ? 14 : 18;
+  const cellGap = targetStep >= 22 ? 4 : targetStep >= 16 ? 3 : compact ? 2 : 3;
+  const cellSize = Math.max(minCell, Math.min(maxCell, targetStep - cellGap));
   const colStep = cellSize + cellGap;
-  const monthHeaderHeight = 16;
-  const gridWidth = Math.max(cellSize, grid.weeks.length * colStep - cellGap);
+  const cellRadius = cellSize >= 20 ? 4 : cellSize >= 14 ? 3 : 2.5;
+  const monthHeaderHeight = cellSize >= 18 ? 20 : 17;
+  const monthGridGap = 6;
+  const labelFontSize = cellSize >= 18 ? 11 : 10;
+  const legendCellSize = Math.max(11, Math.min(14, Math.round(cellSize * 0.68)));
+  const unavailableDotSize = Math.max(4, Math.min(6, Math.round(cellSize * 0.28)));
+  const gridWidth = Math.max(cellSize, weekCount * colStep - cellGap);
+  const needsHorizontalScroll = scrollViewportW > 0 && gridWidth > scrollViewportW + 1;
   const gridKey = `${activeYear ?? "recent"}:${grid.firstDateKey}:${grid.endDateKey}:${grid.weeks.length}:${colStep}`;
   const scrollSig = `${activeYear ?? "recent"}:${grid.firstDateKey}:${grid.endDateKey}:${grid.weeks.length}`;
   const measuredContentW = measuredContent && measuredContent.gridKey === gridKey ? measuredContent.width : 0;
+
+  const visibleMonthLabels = useMemo(() => {
+    const placed: { weekIdx: number; label: string; left: number }[] = [];
+    const charW = cellSize >= 18 ? 8 : 7;
+    let lastRight = -Infinity;
+    for (const entry of grid.monthLabels) {
+      const estW = Math.max(24, entry.label.length * charW);
+      const left = Math.min(entry.weekIdx * colStep, Math.max(0, gridWidth - estW));
+      if (left < lastRight + 6) continue;
+      placed.push({ weekIdx: entry.weekIdx, label: entry.label, left });
+      lastRight = left + estW;
+    }
+    return placed;
+  }, [cellSize, colStep, grid.monthLabels, gridWidth]);
 
   // Unified scroll decision: key initial/year-switch scrolling strictly by year/grid span (not defaultDate);
   // keep explicit selections stationary across refreshes/metric switches, reveal changed defaultDate when
@@ -1246,6 +1273,16 @@ export const UsageHeatmap = memo(function UsageHeatmap({
       prevLayoutRef.current.contentW !== measuredContentW;
     prevLayoutRef.current = { viewportW: scrollViewportW, colStep, contentW: measuredContentW };
 
+    if (!needsHorizontalScroll) {
+      scrolledSigRef.current = scrollSig;
+      awaitingContentForGridKeyRef.current = "";
+      if (scrollXRef.current !== 0) {
+        scrollXRef.current = 0;
+        scrollRef.current?.scrollTo({ x: 0, animated: false });
+      }
+      return;
+    }
+
     if (sigChanged) {
       const wasInitialized = scrolledSigRef.current !== "";
       scrolledSigRef.current = scrollSig;
@@ -1285,12 +1322,13 @@ export const UsageHeatmap = memo(function UsageHeatmap({
     hasValidSelection,
     items.length,
     measuredContentW,
+    needsHorizontalScroll,
     parsed.hasAnyActivity,
     scrollSig,
     scrollViewportW,
   ]);
 
-  const activeItem = parsed.byDate.get(activeDate) ?? null;
+  const activeItem = parsed.byDate.get(displayedDate) ?? null;
   const activeHasActivity = Boolean(activeItem && (activeItem.hasActivity ?? activeItem.hasData ?? activeItem.value > 0));
   const activeHasMetric = Boolean(activeItem && (activeItem.hasData ?? activeItem.value > 0));
   const resolvedActiveDaysLabel = formatActiveDays ? formatActiveDays(grid.activeDayCount) : activeDaysLabel;
@@ -1316,18 +1354,33 @@ export const UsageHeatmap = memo(function UsageHeatmap({
 
   return (
     <View style={{ gap: 10 }}>
-      {/* Selected Day Summary Readout + Optional Multi-Year Switcher */}
+      {/* Selected / Hovered Day Summary Readout + Optional Multi-Year Switcher */}
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, flexShrink: 1, minWidth: 0 }}>
-          <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-            {activeItem?.fullLabel ?? activeDate}
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            flexShrink: 1,
+            minWidth: 0,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: 5,
+            borderWidth: 1,
+            borderColor: c.border,
+            backgroundColor: c.surface0,
+          }}
+        >
+          <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700", fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            {activeItem?.fullLabel ?? displayedDate}
           </Text>
           {activeHasActivity && activeItem ? (
             <>
               <Text
                 style={{
                   color: activeHasMetric ? heatAccent : c.foregroundMuted,
-                  fontSize: 12,
+                  fontSize: 12.5,
                   fontWeight: "700",
                   fontFamily: "monospace",
                   fontVariant: ["tabular-nums"],
@@ -1336,13 +1389,13 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                 {activeItem.valueText}
               </Text>
               {activeItem.detailText ? (
-                <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                <Text style={{ color: c.foregroundMuted, fontSize: 12, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
                   {activeItem.detailText}
                 </Text>
               ) : null}
             </>
           ) : (
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5 }}>{noActivityLabel}</Text>
+            <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{noActivityLabel}</Text>
           )}
         </View>
 
@@ -1363,10 +1416,11 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                   onPress={() => {
                     setSelectedYear(yr);
                     setSelectedDate(null);
+                    setHoveredDate(null);
                   }}
                   style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: 3,
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
                     borderRadius: 4,
                     borderWidth: 1,
                     borderColor: active ? heatAccent : c.border,
@@ -1376,7 +1430,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                   <Text
                     style={{
                       color: active ? c.foreground : c.foregroundMuted,
-                      fontSize: 11,
+                      fontSize: 11.5,
                       fontWeight: active ? "700" : "500",
                       fontFamily: "monospace",
                       fontVariant: ["tabular-nums"],
@@ -1391,15 +1445,28 @@ export const UsageHeatmap = memo(function UsageHeatmap({
         ) : null}
       </View>
 
-      {/* Weekday Axis + Horizontally Scrollable 7xN Contribution Grid */}
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
-        <View style={{ paddingTop: monthHeaderHeight + 4, gap: cellGap, width: compact ? 22 : 28, alignItems: "flex-end" }}>
+      {/* Recessed Heatmap Surface: Weekday Axis + Responsive Full-Width 7xN Contribution Grid */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: compact ? 6 : 8,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: c.border,
+          backgroundColor: c.surface0,
+          paddingHorizontal: compact ? 10 : 14,
+          paddingVertical: compact ? 10 : 12,
+          minWidth: 0,
+        }}
+      >
+        <View style={{ paddingTop: monthHeaderHeight + monthGridGap, gap: cellGap, width: compact ? 22 : 28, alignItems: "flex-end" }}>
           {weekdayLabels.map((lbl, dow) => (
-            <View key={dow} style={{ height: cellSize, justifyContent: "center" }}>
+            <View key={dow} style={{ height: cellSize, justifyContent: "center", alignItems: "flex-end" }}>
               {lbl ? (
                 <Text
                   numberOfLines={1}
-                  style={{ color: c.foregroundMuted, fontSize: 9.5, lineHeight: cellSize, fontFamily: "monospace" }}
+                  style={{ color: c.foregroundMuted, fontSize: labelFontSize, lineHeight: cellSize, fontFamily: "monospace" }}
                 >
                   {lbl}
                 </Text>
@@ -1411,9 +1478,15 @@ export const UsageHeatmap = memo(function UsageHeatmap({
         <ScrollView
           ref={scrollRef}
           horizontal
+          scrollEnabled={needsHorizontalScroll}
           showsHorizontalScrollIndicator={false}
           scrollEventThrottle={16}
           style={{ flex: 1, minWidth: 0 }}
+          contentContainerStyle={
+            needsHorizontalScroll
+              ? undefined
+              : { flexGrow: 1, alignItems: "center", justifyContent: "center" }
+          }
           onScroll={(event) => {
             scrollXRef.current = event.nativeEvent.contentOffset.x;
             hasObservedScrollRef.current = true;
@@ -1425,26 +1498,26 @@ export const UsageHeatmap = memo(function UsageHeatmap({
           }}
           onContentSizeChange={(width) => {
             const contentW = Math.floor(width);
-            if (contentW >= gridWidth - 2 && contentW <= gridWidth + 10) {
+            if (contentW >= gridWidth - 2) {
               setMeasuredContent((cur) =>
                 cur && cur.gridKey === gridKey && cur.width === contentW ? cur : { gridKey, width: contentW },
               );
             }
           }}
         >
-          <View style={{ width: gridWidth, gap: 4, paddingBottom: 2 }}>
+          <View style={{ width: gridWidth, gap: monthGridGap, paddingBottom: 2 }}>
             {/* Month Labels */}
             <View style={{ position: "relative", height: monthHeaderHeight, width: gridWidth }}>
-              {grid.monthLabels.map((entry) => (
+              {visibleMonthLabels.map((entry) => (
                 <Text
                   key={`${entry.weekIdx}-${entry.label}`}
                   numberOfLines={1}
                   style={{
                     position: "absolute",
-                    left: entry.weekIdx * colStep,
+                    left: entry.left,
                     top: 0,
                     color: c.foregroundMuted,
-                    fontSize: 10,
+                    fontSize: labelFontSize,
                     lineHeight: monthHeaderHeight,
                     fontFamily: "monospace",
                   }}
@@ -1463,6 +1536,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                       return <View key={cell.dateKey} style={{ width: cellSize, height: cellSize }} />;
                     }
                     const isSelected = cell.dateKey === activeDate;
+                    const isHovered = hasValidHover && cell.dateKey === hoveredDate;
                     const tierOpacity = HEATMAP_TIER_OPACITY[cell.level];
                     const showUnavailableDot = cell.hasActivity && !cell.hasMetric;
                     return (
@@ -1476,13 +1550,15 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                             : `${cell.dateKey}: ${noActivityLabel}`
                         }
                         onPress={() => setSelectedDate(cell.dateKey)}
+                        onHoverIn={() => setHoveredDate(cell.dateKey)}
+                        onHoverOut={() => setHoveredDate((cur) => (cur === cell.dateKey ? null : cur))}
                         style={{
                           width: cellSize,
                           height: cellSize,
-                          borderRadius: 2.5,
+                          borderRadius: cellRadius,
                           backgroundColor: c.surface2,
-                          borderWidth: isSelected ? 1.5 : 1,
-                          borderColor: isSelected ? c.foreground : c.border,
+                          borderWidth: isSelected || isHovered ? 1.5 : 1,
+                          borderColor: isSelected ? c.foreground : isHovered ? heatAccent : c.border,
                           alignItems: "center",
                           justifyContent: "center",
                           overflow: "hidden",
@@ -1505,9 +1581,9 @@ export const UsageHeatmap = memo(function UsageHeatmap({
                           <View
                             pointerEvents="none"
                             style={{
-                              width: 4,
-                              height: 4,
-                              borderRadius: 2,
+                              width: unavailableDotSize,
+                              height: unavailableDotSize,
+                              borderRadius: unavailableDotSize / 2,
                               backgroundColor: c.foregroundMuted,
                               opacity: 0.72,
                             }}
@@ -1526,23 +1602,23 @@ export const UsageHeatmap = memo(function UsageHeatmap({
       {/* Footer Legend (Active Days + Less □□□□□ More) */}
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         {resolvedActiveDaysLabel ? (
-          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
             {resolvedActiveDaysLabel}
           </Text>
         ) : (
           <View />
         )}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{lessLabel}</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{lessLabel}</Text>
           {HEATMAP_TIERS.map((tier) => {
             const tierOpacity = HEATMAP_TIER_OPACITY[tier];
             return (
               <View
                 key={tier}
                 style={{
-                  width: 10,
-                  height: 10,
-                  borderRadius: 2,
+                  width: legendCellSize,
+                  height: legendCellSize,
+                  borderRadius: cellRadius >= 4 ? 3 : 2,
                   backgroundColor: c.surface2,
                   borderWidth: 1,
                   borderColor: c.border,
@@ -1565,7 +1641,7 @@ export const UsageHeatmap = memo(function UsageHeatmap({
               </View>
             );
           })}
-          <Text style={{ color: c.foregroundMuted, fontSize: 10.5 }}>{moreLabel}</Text>
+          <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>{moreLabel}</Text>
         </View>
       </View>
     </View>
