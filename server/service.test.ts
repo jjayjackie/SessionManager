@@ -59,7 +59,7 @@ describe("session manager", () => {
     const claudeId = await writeFullSession(host, PROJECT);
     const otherClaudeId = randomUUID();
     await writeTranscript(host, OTHER, otherClaudeId, [user(otherClaudeId, "Write docs", { cwd: "/work/other" }), assistant(otherClaudeId, "Sure")]);
-    await writeFileDeep(join(host.claude, "projects", OTHER, "agent-legacy1.jsonl"), `${JSON.stringify(user(otherClaudeId, "legacy subtask", { isSidechain: true }))}\n`);
+    await writeFileDeep(join(host.claude, "projects", OTHER, "agent-legacy1.jsonl"), `${JSON.stringify(user(otherClaudeId, "legacy subtask", { isSidechain: true, cwd: "/work/other" }))}\n`);
     await writeFileDeep(join(host.claude, "projects", PROJECT, "memory", "MEMORY.md"), "memory");
     await writeFileDeep(join(host.claude, "projects", PROJECT, "sessions-index.json"), JSON.stringify({ version: 1, entries: [] }));
     await writeFileDeep(join(host.claude, "projects", PROJECT, "notes.txt"), "not a session");
@@ -1704,9 +1704,9 @@ describe("Parent-child swarm and subagent session hierarchy", () => {
       const claudeList = ListOutputSchema.parse(await m.list(query({ provider: "claude" })));
       assert.equal(claudeList.total, 1);
       const parent = claudeList.items[0];
-      assert.equal(parent.childCount, 3, "deep/agent-a.jsonl and deep_agent-a.jsonl do not collide");
+      assert.equal(parent.childCount, 4, "agent-a1 plus agent-err1, deep/agent-a.jsonl and deep_agent-a.jsonl do not collide");
       const claudeChildren = claudeList.childrenByParent[parent.key] ?? [];
-      assert.equal(claudeChildren.length, 3);
+      assert.equal(claudeChildren.length, 4);
       const errChild = claudeChildren.find((c) => c.sessionId === "agent-err1");
       const flatChild = claudeChildren.find((c) => c.firstPrompt.includes("Flat deep_agent-a"));
       const nestedChild = claudeChildren.find((c) => c.firstPrompt.includes("Nested deep/agent-a"));
@@ -2808,7 +2808,7 @@ describe("Parent-child swarm and subagent session hierarchy", () => {
           `${JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-30T23:01:00.000Z", content: "<USER_REQUEST>Second session</USER_REQUEST>" })}\n`,
         );
 
-        let clockMs = Date.parse("2026-11-30T23:05:00.000Z");
+        let clockMs = Date.now() + 3_600_000;
         const revMgr = manager(agyHost, { now: () => clockMs });
         const list1 = ListOutputSchema.parse(await revMgr.list(query({ provider: "antigravity" })));
         const keys1 = await revMgr.listMatchingKeys(query({ provider: "antigravity" }));
@@ -2834,7 +2834,8 @@ describe("Parent-child swarm and subagent session hierarchy", () => {
         const extraItem = list2.items.find((i) => i.sessionId === extraId);
         assert.ok(extraItem);
         const extraPrev = await revMgr.previewDelete([extraItem.key]);
-        await revMgr.deleteSessions([{ key: extraItem.key, fingerprint: extraPrev.items[0].fingerprint }]);
+        const extraDel = await revMgr.deleteSessions([{ key: extraItem.key, fingerprint: extraPrev.items[0].fingerprint }]);
+        assert.equal(extraDel.results[0]?.ok, true);
         const list3 = ListOutputSchema.parse(await revMgr.list(query({ provider: "antigravity" })));
         assert.notEqual(list3.matchRevision, list1.matchRevision);
       } finally {
