@@ -5184,7 +5184,7 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
       //    when `expectedRootKey: null` finds a root now on disk, and MUST reject mismatched session keys!
       const r6RootHost = await makeHost("cascade-r6-expected-root-key");
       try {
-        const codexBDir = join(r6RootHost.dir, "codex-profile-b");
+        const codexBDir = join(r6RootHost.base, "codex-profile-b");
         await mkdir(codexBDir, { recursive: true });
         const codexBReal = await realpath(codexBDir);
         const codexBRoot: AgentRoot = {
@@ -5192,7 +5192,9 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
           provider: "codex",
           path: codexBReal,
           real: codexBReal,
-          label: "Codex B",
+          isDefault: false,
+          source: "paseo-provider",
+          available: true,
         };
         const dupCodexId = randomUUID();
         const rootACodex = await writeFullCodexSession(r6RootHost, {
@@ -5608,7 +5610,7 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
         const symDirParentId = await writeFullSession(r7DirGuardHost, PROJECT, randomUUID(), "Symlinked dir parent");
         const symDirParentTx = join(r7DirGuardHost.claude, "projects", PROJECT, `${symDirParentId}.jsonl`);
         const symDirPath = join(r7DirGuardHost.claude, "projects", PROJECT, symDirParentId);
-        const symAsideDir = join(r7DirGuardHost.dir, "claude-dir-aside");
+        const symAsideDir = join(r7DirGuardHost.base, "claude-dir-aside");
 
         const r7DirMgr = manager(r7DirGuardHost, { recentMs: 60_000 });
         // Populate group catalog while `symDirParentId` has a real `sessionDir`.
@@ -5794,7 +5796,7 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
       const unstablePaseoHost = await makeHost("cascade-r8-unstable-paseo");
       const unstableDirsToRestore: string[] = [];
       try {
-        const absentIndex = await createPaseoLiveIndex(join(unstablePaseoHost.dir, "missing-paseo-home"));
+        const absentIndex = await createPaseoLiveIndex(join(unstablePaseoHost.base, "missing-paseo-home"));
         assert.equal(
           await absentIndex.isSessionRunningNow(randomUUID(), undefined, { directOnly: true, cwd: "/work/nonexistent" }),
           false,
