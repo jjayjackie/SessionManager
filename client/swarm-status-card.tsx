@@ -12,12 +12,14 @@ import type {
 import { formatAge } from "./format";
 import { messages } from "./messages";
 import { Badge, Button, Divider, ProviderLogo, providerBrandColor, type Tone } from "./ui";
+import { withAlpha } from "./web";
 
 export interface SwarmStatusCardProps {
   theme: PluginTheme;
   swarm: SwarmStatusOutput | null;
   locale: string;
   compact?: boolean;
+  hideHeader?: boolean;
   onInspectSession?: (sessionKey: string) => void;
 }
 
@@ -91,6 +93,7 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
   swarm,
   locale,
   compact = false,
+  hideHeader = false,
   onInspectSession,
 }: SwarmStatusCardProps) {
   const { t } = useTranslation(messages);
@@ -163,10 +166,10 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
     return (
       <View
         style={{
-          padding: compact ? 14 : 20,
-          borderRadius: 6,
+          padding: compact ? 18 : 22,
+          borderRadius: 10,
           borderWidth: 1,
-          borderColor: c.border,
+          borderColor: withAlpha(c.border, 0.85),
           backgroundColor: c.surface1,
           alignItems: "center",
           gap: 8,
@@ -180,8 +183,10 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
     );
   }
 
-  const cardPad = compact ? 10 : 12;
-  const cardGap = compact ? 8 : 10;
+  const cardPad = compact ? 12 : 14;
+  const cardGap = compact ? 10 : 12;
+  const cardBorder = withAlpha(c.border, 0.85);
+  const hairline = withAlpha(c.border, 0.65);
   const collapsedPostLimit = compact ? 4 : 8;
   const visiblePosts = showAllPosts ? newestPosts : newestPosts.slice(0, collapsedPostLimit);
   const tasksMap = swarm.plan?.tasks ?? {};
@@ -208,56 +213,58 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
   );
 
   return (
-    <View style={{ gap: compact ? 8 : 12 }}>
+    <View style={{ gap: compact ? 10 : 12 }}>
       {/* Header & Goal + Status Counts */}
       <View
         style={{
-          borderRadius: 6,
+          borderRadius: 10,
           borderWidth: 1,
-          borderColor: c.border,
+          borderColor: cardBorder,
           backgroundColor: c.surface1,
           padding: cardPad,
           gap: cardGap,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
-            <ProviderLogo provider="antigravity" size={14} />
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={{ color: c.foreground, fontSize: compact ? 12.5 : 13.5, fontWeight: "700", flexShrink: 1, minWidth: 0 }}
-            >
-              {swarm.title || t("swarm.title")}
-            </Text>
+        {!hideHeader ? (
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+              <ProviderLogo provider="antigravity" size={14} />
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{ color: c.foreground, fontSize: compact ? 12.5 : 13.5, fontWeight: "700", flexShrink: 1, minWidth: 0 }}
+              >
+                {swarm.title || t("swarm.title")}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
+              <Badge
+                theme={theme}
+                label={t("swarm.headSeq", {
+                  seq: swarm.headSeqUnknown || swarm.headSeq == null ? "—" : swarm.headSeq,
+                })}
+                tone={swarm.headSeqUnknown || swarm.headSeq == null ? "neutral" : "accent"}
+                icon="Activity"
+              />
+            </View>
           </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 0 }}>
-            <Badge
-              theme={theme}
-              label={t("swarm.headSeq", {
-                seq: swarm.headSeqUnknown || swarm.headSeq == null ? "—" : swarm.headSeq,
-              })}
-              tone={swarm.headSeqUnknown || swarm.headSeq == null ? "neutral" : "accent"}
-              icon="Activity"
-            />
-          </View>
-        </View>
+        ) : null}
 
         {swarm.plan?.goal ? (
           <View
             style={{
-              paddingHorizontal: 10,
-              paddingVertical: compact ? 7 : 8,
-              borderRadius: 5,
+              paddingHorizontal: 11,
+              paddingVertical: compact ? 8 : 10,
+              borderRadius: 8,
               borderWidth: 1,
-              borderColor: c.border,
+              borderColor: withAlpha(agyAccent, 0.24),
               borderLeftWidth: 3,
               borderLeftColor: agyAccent,
-              backgroundColor: c.surface2,
+              backgroundColor: withAlpha(agyAccent, 0.08),
               gap: 3,
             }}
           >
-            <Text style={{ color: c.foregroundMuted, fontSize: 9.5, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>
+            <Text style={{ color: agyAccent, fontSize: 9.5, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" }}>
               {t("swarm.goalLabel")}
             </Text>
             {swarm.plan.goal.title ? (
@@ -276,18 +283,19 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
           </View>
         ) : null}
 
-        {/* Live Member State Count Strip */}
+        {/* Compact Live Member State Count Strip */}
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
+            justifyContent: "space-between",
             flexWrap: "wrap",
-            gap: compact ? 8 : 12,
-            paddingHorizontal: 9,
-            paddingVertical: 6,
-            borderRadius: 5,
+            gap: compact ? 8 : 10,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 8,
             borderWidth: 1,
-            borderColor: c.border,
+            borderColor: hairline,
             backgroundColor: c.surface0,
           }}
         >
@@ -323,9 +331,9 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
       {/* Member Roster (grouped by plan threads when present) */}
       <View
         style={{
-          borderRadius: 6,
+          borderRadius: 10,
           borderWidth: 1,
-          borderColor: c.border,
+          borderColor: cardBorder,
           backgroundColor: c.surface1,
           padding: cardPad,
           gap: cardGap,
@@ -334,7 +342,7 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="Users" size={13} color={agyAccent} />
-            <Text style={{ color: c.foreground, fontSize: compact ? 12 : 12.5, fontWeight: "700" }}>
+            <Text style={{ color: c.foreground, fontSize: compact ? 12 : 12.5, fontWeight: "600" }}>
               {t("swarm.rosterTitle")}
             </Text>
           </View>
@@ -359,9 +367,9 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
                 key={group.id}
                 style={{
                   gap: 6,
-                  paddingTop: 6,
+                  paddingTop: 7,
                   borderTopWidth: 1,
-                  borderTopColor: c.border,
+                  borderTopColor: hairline,
                 }}
               >
                 <View style={{ gap: 2 }}>
@@ -391,9 +399,9 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
       {/* Collapsible Recent Board Posts */}
       <View
         style={{
-          borderRadius: 6,
+          borderRadius: 10,
           borderWidth: 1,
-          borderColor: c.border,
+          borderColor: cardBorder,
           backgroundColor: c.surface1,
           padding: cardPad,
           gap: cardGap,
@@ -413,7 +421,7 @@ export const SwarmStatusCard = memo(function SwarmStatusCard({
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="MessageSquare" size={13} color={agyAccent} />
-            <Text style={{ color: c.foreground, fontSize: compact ? 12 : 12.5, fontWeight: "700" }}>
+            <Text style={{ color: c.foreground, fontSize: compact ? 12 : 12.5, fontWeight: "600" }}>
               {t("swarm.boardTitle")}
             </Text>
           </View>
@@ -495,15 +503,15 @@ const SwarmMemberRow = memo(function SwarmMemberRow({
   return (
     <View
       style={{
-        paddingHorizontal: compact ? 8 : 10,
-        paddingVertical: compact ? 7 : 8,
-        borderRadius: 5,
+        paddingHorizontal: compact ? 9 : 11,
+        paddingVertical: compact ? 8 : 9,
+        borderRadius: 8,
         borderWidth: 1,
-        borderColor: isViewer ? agyAccent : c.border,
-        borderLeftWidth: isViewer ? 3 : 2,
+        borderColor: isViewer ? withAlpha(agyAccent, 0.5) : withAlpha(c.border, 0.72),
+        borderLeftWidth: isViewer ? 3 : 2.5,
         borderLeftColor: isViewer ? agyAccent : dotColor,
-        backgroundColor: isViewer ? c.surface2 : c.surface0,
-        gap: 4,
+        backgroundColor: isViewer ? withAlpha(agyAccent, 0.06) : c.surface0,
+        gap: 5,
         opacity: killed ? 0.62 : 1,
       }}
     >
@@ -668,11 +676,11 @@ const SwarmBoardPostRow = memo(function SwarmBoardPostRow({
       accessibilityRole="button"
       onPress={() => onToggleExpand(post.seq)}
       style={({ pressed }) => ({
-        paddingVertical: compact ? 7 : 8,
+        paddingVertical: compact ? 8 : 9,
         gap: 4,
         borderBottomWidth: isLast ? 0 : 1,
-        borderBottomColor: c.border,
-        opacity: pressed ? 0.85 : 1,
+        borderBottomColor: withAlpha(c.border, 0.6),
+        opacity: pressed ? 0.82 : 1,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

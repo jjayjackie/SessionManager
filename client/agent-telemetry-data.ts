@@ -1,12 +1,16 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   EXACT_AGENT_ID_PATTERN,
+  paseoAgentsDeleteStatusRpc,
+  paseoAgentsPreviewDeleteRpc,
   type PaseoAgentControlAction,
   type PaseoAgentDeleteResult,
   type PaseoAgentDeleteTarget,
+  type PaseoAgentSessionOutcome,
   type PaseoAgentsDeleteOutput,
+  type PaseoAgentsPreviewDeleteOutput,
 } from "../shared/agents-schema";
 import {
   agentSwarm,
@@ -20,6 +24,11 @@ import type { SwarmStatusOutput } from "../shared/swarm-schema";
 import type { AgentTelemetryOutput } from "../shared/usage-schema";
 
 const DELETE_BATCH_SIZE = 8;
+const PREVIEW_DELETE_BATCH_SIZE = 500;
+const MAX_DELETE_PREVIEW_TOKENS = 16;
+const DELETE_STATUS_POLL_INTERVAL_MS = 1_500;
+const DELETE_STATUS_PER_POLL_TIMEOUT_MS = 4_000;
+const DELETE_STATUS_MAX_WAIT_MS = 20_000;
 const MAX_DEFERRED_ROUNDS = 4;
 const MAX_ZERO_PROGRESS_DEFERRED_ROUNDS = 2;
 const ZERO_PROGRESS_RETRY_DELAY_MS = 300;
@@ -835,21 +844,319 @@ export interface DeleteAgentsProgress {
   totalBatches: number;
 }
 
+export type ClientPreviewDeleteOutput = PaseoAgentsPreviewDeleteOutput & {
+  previewTokens: string[];
+};
+
+function mixHash32(h: number): string {
+  let x = h >>> 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x85ebca6b) >>> 0;
+  x ^= x >>> 13;
+  x = Math.imul(x, 0xc2b2ae35) >>> 0;
+  x ^= x >>> 16;
+  return (x >>> 0).toString(16).padStart(8, "0");
+}
+
+function computeSelectionSignature(sortedIds: readonly string[]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca6b;
+  let h4 = 0xc2b2ae35;
+  for (const id of sortedIds) {
+    const len = id.length;
+    h1 = Math.imul(h1 ^ len, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ len, 0x85ebca77) >>> 0;
+    h3 = Math.imul(h3 ^ len, 0xc2b2ae3d) >>> 0;
+    h4 = Math.imul(h4 ^ len, 0x27d4eb2f) >>> 0;
+    for (let i = 0; i < len; i += 1) {
+      const code = id.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (code + 0x1f), 0x85ebca77) >>> 0;
+      h3 = Math.imul(h3 ^ (code + 0x3d), 0xc2b2ae3d) >>> 0;
+      h4 = Math.imul(h4 ^ (code + 0x61), 0x27d4eb2f) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ 0xff, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ 0xfe, 0x85ebca77) >>> 0;
+    h3 = Math.imul(h3 ^ 0xfd, 0xc2b2ae3d) >>> 0;
+    h4 = Math.imul(h4 ^ 0xfc, 0x27d4eb2f) >>> 0;
+  }
+  return `${sortedIds.length}:${mixHash32(h1)}:${mixHash32(h2)}:${mixHash32(h3)}:${mixHash32(h4)}`;
+}
+
+export function usePreviewDeletePaseoAgents(
+  hostId: string,
+  agentIds: readonly string[],
+  enabled = true,
+  revision = 0,
+) {
+  const preview = useRpc(paseoAgentsPreviewDeleteRpc);
+  const sortedIds = useMemo(
+    () => [...new Set(agentIds.filter((id) => id.length > 0))].sort(),
+    [agentIds],
+  );
+  const selectionSignature = useMemo(() => computeSelectionSignature(sortedIds), [sortedIds]);
+  const queryKey = useMemo(
+    () => hostKey(hostId, "paseo-agents-preview-delete", revision, selectionSignature),
+    [hostId, revision, selectionSignature],
+  );
+  return useQuery({
+    queryKey,
+    queryFn: async (): Promise<ClientPreviewDeleteOutput> => {
+      if (sortedIds.length === 0) {
+        return {
+          uniqueSessionsCount: 0,
+          uniqueSubagentCount: 0,
+          swarmCount: 0,
+          sessionKeys: [],
+          rootSessionKeys: [],
+          subagentSessionKeys: [],
+          swarmIds: [],
+          byAgent: {},
+          treesByRootKey: {},
+          previewTokens: [],
+        };
+      }
+      if (sortedIds.length <= PREVIEW_DELETE_BATCH_SIZE) {
+        const res = await preview({ agentIds: sortedIds });
+        return {
+          ...res,
+          previewTokens: res.previewToken ? [res.previewToken] : [],
+        };
+      }
+      const sessionKeySet = new Set<string>();
+      const rootKeySet = new Set<string>();
+      const subagentKeySet = new Set<string>();
+      const swarmIdSet = new Set<string>();
+      const byAgent: PaseoAgentsPreviewDeleteOutput["byAgent"] = {};
+      const mergedTreesByRoot = new Map<string, Set<string>>();
+      const previewTokenSet = new Set<string>();
+      let allChunksHaveToken = true;
+      for (let i = 0; i < sortedIds.length; i += PREVIEW_DELETE_BATCH_SIZE) {
+        const chunk = sortedIds.slice(i, i + PREVIEW_DELETE_BATCH_SIZE);
+        const res = await preview({ agentIds: chunk });
+        for (const key of res.sessionKeys) sessionKeySet.add(key);
+        for (const key of res.rootSessionKeys) rootKeySet.add(key);
+        for (const key of res.subagentSessionKeys) subagentKeySet.add(key);
+        for (const id of res.swarmIds) swarmIdSet.add(id);
+        Object.assign(byAgent, res.byAgent);
+        for (const [rootKey, treeKeys] of Object.entries(res.treesByRootKey ?? {})) {
+          let bucket = mergedTreesByRoot.get(rootKey);
+          if (!bucket) {
+            bucket = new Set<string>();
+            mergedTreesByRoot.set(rootKey, bucket);
+          }
+          for (const key of treeKeys) {
+            if (key.length > 0) bucket.add(key);
+          }
+        }
+        if (res.previewToken) {
+          previewTokenSet.add(res.previewToken);
+        } else {
+          allChunksHaveToken = false;
+        }
+      }
+      for (const key of sessionKeySet) {
+        if (!rootKeySet.has(key)) subagentKeySet.add(key);
+      }
+      for (const rootKey of rootKeySet) {
+        subagentKeySet.delete(rootKey);
+      }
+      const sessionKeys = [...sessionKeySet].sort();
+      const rootSessionKeys = [...rootKeySet].sort();
+      const subagentSessionKeys = [...subagentKeySet].sort();
+      const swarmIds = [...swarmIdSet].sort();
+      const treesByRootKey: Record<string, string[]> = Object.fromEntries(
+        [...mergedTreesByRoot.entries()].map(([rootKey, keys]) => [rootKey, [...keys].sort()]),
+      );
+      const previewTokens =
+        allChunksHaveToken && previewTokenSet.size <= MAX_DELETE_PREVIEW_TOKENS
+          ? [...previewTokenSet]
+          : [];
+      return {
+        uniqueSessionsCount: sessionKeys.length,
+        uniqueSubagentCount: subagentSessionKeys.length,
+        swarmCount: swarmIds.length,
+        sessionKeys,
+        rootSessionKeys,
+        subagentSessionKeys,
+        swarmIds,
+        byAgent,
+        treesByRootKey,
+        previewTokens,
+      };
+    },
+    enabled: enabled && sortedIds.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+}
+
 export interface DeletePaseoAgentsRequest {
   targets: readonly PaseoAgentDeleteTarget[];
+  deleteSessions?: boolean;
+  previewTokens?: readonly string[];
+  treesByRootKey?: Readonly<Record<string, readonly string[]>>;
+  expectedSessionKeys?: readonly string[];
+  expectedRootKeysByAgent?: Readonly<Record<string, string | null>>;
   onProgress?: (progress: DeleteAgentsProgress) => void;
 }
 
-function summarizeDeleteResults(results: readonly PaseoAgentDeleteResult[]): PaseoAgentsDeleteOutput {
+const SESSION_OUTCOME_RANK: Record<PaseoAgentSessionOutcome, number> = {
+  deleted: 7,
+  embedded: 6,
+  partial_trash: 5,
+  blocked: 4,
+  plan_changed: 3,
+  timed_out: 2,
+  failed: 1,
+};
+
+interface SessionCleanupTotals {
+  deletedSessionsCount: number;
+  blockedSessionsCount: number;
+  failedSessionsCount: number;
+  sessionOutcomes?: Record<string, PaseoAgentSessionOutcome>;
+}
+
+let nextDeleteOperationSeq = 0;
+let nextCleanupBatchGroupSeq = 0;
+
+function createDeleteOperationId(): string {
+  nextDeleteOperationSeq = (nextDeleteOperationSeq + 1) % 1_000_000;
+  const rand = Math.random().toString(36).slice(2, 10);
+  const rand2 = Math.random().toString(36).slice(2, 8);
+  return `del_${Date.now().toString(36)}_${nextDeleteOperationSeq.toString(36)}_${rand}${rand2}`;
+}
+
+function createCleanupBatchGroupId(): string {
+  nextCleanupBatchGroupSeq = (nextCleanupBatchGroupSeq + 1) % 1_000_000;
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `grp_${Date.now().toString(36)}_${nextCleanupBatchGroupSeq.toString(36)}_${rand}`;
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  const ms = Math.max(1, timeoutMs);
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Status recovery poll timed out"));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function countOutcomes(outcomes: Iterable<PaseoAgentSessionOutcome>): {
+  deleted: number;
+  blocked: number;
+  planChanged: number;
+  failed: number;
+} {
+  let deleted = 0;
+  let blocked = 0;
+  let planChanged = 0;
+  let failed = 0;
+  for (const outcome of outcomes) {
+    if (outcome === "deleted" || outcome === "embedded") deleted += 1;
+    else if (outcome === "blocked") blocked += 1;
+    else if (outcome === "plan_changed") planChanged += 1;
+    else if (outcome === "failed" || outcome === "partial_trash") failed += 1;
+  }
+  return { deleted, blocked, planChanged, failed };
+}
+
+interface SessionOutcomeCounters {
+  deleted: number;
+  embedded: number;
+  blocked: number;
+  planChanged: number;
+  failed: number;
+  partialTrash: number;
+  timedOut: number;
+}
+
+function adjustOutcomeCounter(
+  counters: SessionOutcomeCounters,
+  outcome: PaseoAgentSessionOutcome,
+  delta: 1 | -1,
+): void {
+  switch (outcome) {
+    case "deleted":
+      counters.deleted += delta;
+      break;
+    case "embedded":
+      counters.embedded += delta;
+      break;
+    case "blocked":
+      counters.blocked += delta;
+      break;
+    case "plan_changed":
+      counters.planChanged += delta;
+      break;
+    case "failed":
+      counters.failed += delta;
+      break;
+    case "partial_trash":
+      counters.partialTrash += delta;
+      break;
+    case "timed_out":
+      counters.timedOut += delta;
+      break;
+  }
+}
+
+function mergeSessionOutcomes(
+  target: Map<string, PaseoAgentSessionOutcome>,
+  counters: SessionOutcomeCounters,
+  incoming: Readonly<Record<string, PaseoAgentSessionOutcome>> | undefined,
+): void {
+  if (!incoming) return;
+  for (const [key, outcome] of Object.entries(incoming)) {
+    const existing = target.get(key);
+    if (!existing) {
+      target.set(key, outcome);
+      adjustOutcomeCounter(counters, outcome, 1);
+    } else if (SESSION_OUTCOME_RANK[outcome] > SESSION_OUTCOME_RANK[existing]) {
+      adjustOutcomeCounter(counters, existing, -1);
+      target.set(key, outcome);
+      adjustOutcomeCounter(counters, outcome, 1);
+    }
+  }
+}
+
+function summarizeDeleteResults(
+  results: readonly PaseoAgentDeleteResult[],
+  sessionTotals?: SessionCleanupTotals,
+): PaseoAgentsDeleteOutput {
   let deletedCount = 0;
   let skippedCount = 0;
   let deferredCount = 0;
   let failedCount = 0;
+  let deletedSessionsCount = 0;
+  let blockedSessionsCount = 0;
+  let failedSessionsCount = 0;
   for (const entry of results) {
     if (entry.outcome === "deleted" || entry.ok) deletedCount += 1;
     else if (entry.outcome === "skipped") skippedCount += 1;
     else if (entry.outcome === "deferred") deferredCount += 1;
     else failedCount += 1;
+    if (!sessionTotals && entry.sessionCleanup) {
+      deletedSessionsCount += entry.sessionCleanup.deletedCount;
+      blockedSessionsCount += entry.sessionCleanup.blockedCount;
+      failedSessionsCount += entry.sessionCleanup.failedCount;
+    }
   }
   return {
     results: [...results],
@@ -857,19 +1164,68 @@ function summarizeDeleteResults(results: readonly PaseoAgentDeleteResult[]): Pas
     skippedCount,
     deferredCount,
     failedCount,
+    deletedSessionsCount: sessionTotals ? sessionTotals.deletedSessionsCount : deletedSessionsCount,
+    blockedSessionsCount: sessionTotals ? sessionTotals.blockedSessionsCount : blockedSessionsCount,
+    failedSessionsCount: sessionTotals ? sessionTotals.failedSessionsCount : failedSessionsCount,
+    ...(sessionTotals?.sessionOutcomes ? { sessionOutcomes: sessionTotals.sessionOutcomes } : {}),
   };
 }
 
 export function useDeletePaseoAgents(hostId: string) {
   const remove = useRpc(deletePaseoAgents);
+  const deleteStatus = useRpc(paseoAgentsDeleteStatusRpc);
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (request: DeletePaseoAgentsRequest): Promise<PaseoAgentsDeleteOutput> => {
-      const { targets, onProgress } = request;
+      const {
+        targets,
+        deleteSessions = true,
+        previewTokens,
+        treesByRootKey,
+        expectedSessionKeys,
+        expectedRootKeysByAgent,
+        onProgress,
+      } = request;
+      const cleanupBatchGroupId = deleteSessions ? createCleanupBatchGroupId() : undefined;
+      const normalizedPreviewTokens =
+        deleteSessions && previewTokens !== undefined
+          ? [...new Set(previewTokens.map((tok) => tok.trim()).filter((tok) => tok.length > 0))]
+          : [];
+      const usePreviewTokens =
+        deleteSessions &&
+        normalizedPreviewTokens.length > 0 &&
+        normalizedPreviewTokens.length <= MAX_DELETE_PREVIEW_TOKENS;
+      let normalizedExpectedKeysCache: string[] | undefined;
+      const getFallbackExpectedKeys = (): string[] | undefined => {
+        if (!deleteSessions || expectedSessionKeys === undefined) return undefined;
+        if (normalizedExpectedKeysCache === undefined) {
+          normalizedExpectedKeysCache = [
+            ...new Set(expectedSessionKeys.filter((key) => key.length > 0)),
+          ];
+        }
+        return normalizedExpectedKeysCache;
+      };
       const orderedIds: string[] = [];
       const targetById = new Map<string, PaseoAgentDeleteTarget>();
       const finalResultsById = new Map<string, PaseoAgentDeleteResult>();
       const validQueue: PaseoAgentDeleteTarget[] = [];
+
+      let agentDeletedCount = 0;
+      let agentSkippedCount = 0;
+      let agentDeferredCount = 0;
+      let agentFailedCount = 0;
+      const adjustAgentCounter = (entry: PaseoAgentDeleteResult, delta: 1 | -1) => {
+        if (entry.outcome === "deleted" || entry.ok) agentDeletedCount += delta;
+        else if (entry.outcome === "skipped") agentSkippedCount += delta;
+        else if (entry.outcome === "deferred") agentDeferredCount += delta;
+        else agentFailedCount += delta;
+      };
+      const setFinalResult = (agentId: string, entry: PaseoAgentDeleteResult) => {
+        const previous = finalResultsById.get(agentId);
+        if (previous) adjustAgentCounter(previous, -1);
+        finalResultsById.set(agentId, entry);
+        adjustAgentCounter(entry, 1);
+      };
 
       for (const target of targets) {
         if (!target.id || targetById.has(target.id)) continue;
@@ -882,20 +1238,22 @@ export function useDeletePaseoAgents(hostId: string) {
         orderedIds.push(target.id);
         targetById.set(target.id, normalized);
         if (!EXACT_AGENT_ID_PATTERN.test(target.id)) {
-          finalResultsById.set(target.id, {
+          setFinalResult(target.id, {
             agentId: target.id,
             ok: false,
             outcome: "skipped",
             reason: "id_mismatch",
             error: null,
+            sessionCleanup: null,
           });
         } else if (!trimmedArchivedAt) {
-          finalResultsById.set(target.id, {
+          setFinalResult(target.id, {
             agentId: target.id,
             ok: false,
             outcome: "skipped",
             reason: "not_archived",
             error: null,
+            sessionCleanup: null,
           });
         } else {
           validQueue.push(normalized);
@@ -903,19 +1261,106 @@ export function useDeletePaseoAgents(hostId: string) {
       }
 
       if (orderedIds.length === 0) {
-        return { results: [], deletedCount: 0, skippedCount: 0, deferredCount: 0, failedCount: 0 };
+        return {
+          results: [],
+          deletedCount: 0,
+          skippedCount: 0,
+          deferredCount: 0,
+          failedCount: 0,
+          deletedSessionsCount: 0,
+          blockedSessionsCount: 0,
+          failedSessionsCount: 0,
+        };
       }
+
+      const mergedSessionOutcomes = new Map<string, PaseoAgentSessionOutcome>();
+      const mergedOutcomeCounters: SessionOutcomeCounters = {
+        deleted: 0,
+        embedded: 0,
+        blocked: 0,
+        planChanged: 0,
+        failed: 0,
+        partialTrash: 0,
+        timedOut: 0,
+      };
+      let sawSessionOutcomes = false;
+      let unkeyedDeletedSessions = 0;
+      let unkeyedBlockedSessions = 0;
+      let unkeyedFailedSessions = 0;
+
+      const buildSessionTotals = (): SessionCleanupTotals => ({
+        deletedSessionsCount:
+          mergedOutcomeCounters.deleted + mergedOutcomeCounters.embedded + unkeyedDeletedSessions,
+        blockedSessionsCount:
+          mergedOutcomeCounters.blocked +
+          mergedOutcomeCounters.planChanged +
+          unkeyedBlockedSessions,
+        failedSessionsCount:
+          mergedOutcomeCounters.failed +
+          mergedOutcomeCounters.partialTrash +
+          unkeyedFailedSessions,
+        ...(sawSessionOutcomes
+          ? { sessionOutcomes: Object.fromEntries(mergedSessionOutcomes) }
+          : {}),
+      });
+
+      const recordBatchSessionOutcomes = (res: PaseoAgentsDeleteOutput) => {
+        if (res.sessionOutcomes) {
+          sawSessionOutcomes = true;
+          mergeSessionOutcomes(mergedSessionOutcomes, mergedOutcomeCounters, res.sessionOutcomes);
+          const batchCounts = countOutcomes(Object.values(res.sessionOutcomes));
+          unkeyedDeletedSessions += Math.max(0, (res.deletedSessionsCount ?? 0) - batchCounts.deleted);
+          unkeyedBlockedSessions += Math.max(
+            0,
+            (res.blockedSessionsCount ?? 0) - (batchCounts.blocked + batchCounts.planChanged),
+          );
+          unkeyedFailedSessions += Math.max(0, (res.failedSessionsCount ?? 0) - batchCounts.failed);
+        } else {
+          unkeyedDeletedSessions += res.deletedSessionsCount ?? 0;
+          unkeyedBlockedSessions += res.blockedSessionsCount ?? 0;
+          unkeyedFailedSessions += res.failedSessionsCount ?? 0;
+        }
+      };
+
+      const recoverOperationResult = async (
+        operationId: string,
+      ): Promise<PaseoAgentsDeleteOutput | null> => {
+        const recoveryDeadline = Date.now() + DELETE_STATUS_MAX_WAIT_MS;
+        let consecutiveErrors = 0;
+        while (Date.now() < recoveryDeadline) {
+          const pollTimeoutMs = Math.min(
+            DELETE_STATUS_PER_POLL_TIMEOUT_MS,
+            Math.max(1, recoveryDeadline - Date.now()),
+          );
+          try {
+            const statusRes = await raceWithTimeout(deleteStatus({ operationId }), pollTimeoutMs);
+            consecutiveErrors = 0;
+            if (statusRes.status === "completed" && statusRes.result) {
+              return statusRes.result;
+            }
+            if (statusRes.status === "not_found") {
+              return null;
+            }
+          } catch {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 3 || Date.now() >= recoveryDeadline) return null;
+          }
+          const remainingAfter = recoveryDeadline - Date.now();
+          if (remainingAfter <= 0) break;
+          await delayMs(Math.min(DELETE_STATUS_POLL_INTERVAL_MS, remainingAfter));
+        }
+        return null;
+      };
 
       const emitProgress = (batchIndex: number, totalBatches: number) => {
         if (!onProgress) return;
-        const partial = summarizeDeleteResults([...finalResultsById.values()]);
         onProgress({
           total: orderedIds.length,
-          completed: partial.deletedCount + partial.skippedCount + partial.failedCount,
-          deleted: partial.deletedCount,
-          skipped: partial.skippedCount,
-          deferred: partial.deferredCount,
-          failed: partial.failedCount,
+          completed: agentDeletedCount + agentSkippedCount + agentFailedCount,
+          deleted: agentDeletedCount,
+          skipped: agentSkippedCount,
+          deferred: agentDeferredCount,
+          failed: agentFailedCount,
           batchIndex,
           totalBatches,
         });
@@ -937,40 +1382,107 @@ export function useDeletePaseoAgents(hostId: string) {
           );
           emitProgress(batchIdx + 1, totalBatches);
 
-          let res: PaseoAgentsDeleteOutput;
-          try {
-            res = await remove({ targets: chunk, confirm: true });
-          } catch (error) {
-            if (finalResultsById.size === 0) {
-              throw error;
-            }
-            const errMsg = error instanceof Error ? error.message : String(error);
-            const remainingTargets = [
-              ...queue.slice(batchIdx * DELETE_BATCH_SIZE),
-              ...nextDeferred,
-            ];
-            for (const rem of remainingTargets) {
-              if (!finalResultsById.has(rem.id) || finalResultsById.get(rem.id)?.outcome === "deferred") {
-                finalResultsById.set(rem.id, {
-                  agentId: rem.id,
-                  ok: false,
-                  outcome: "failed",
-                  reason: "daemon_unavailable",
-                  error: errMsg,
-                });
+          const operationId = createDeleteOperationId();
+          let batchExpectedSessionKeys: string[] | undefined;
+          let batchExpectedRootKeys: Record<string, string | null> | undefined;
+          if (deleteSessions && !usePreviewTokens) {
+            const batchRootEntries: [string, string | null][] = [];
+            let allChunkHaveRootEntry = expectedRootKeysByAgent !== undefined;
+            const uniqueChunkRootKeys = new Set<string>();
+            if (expectedRootKeysByAgent !== undefined) {
+              for (const item of chunk) {
+                if (Object.prototype.hasOwnProperty.call(expectedRootKeysByAgent, item.id)) {
+                  const raw = expectedRootKeysByAgent[item.id];
+                  const normalizedRoot = typeof raw === "string" && raw.length > 0 ? raw : null;
+                  batchRootEntries.push([item.id, normalizedRoot]);
+                  if (normalizedRoot !== null) uniqueChunkRootKeys.add(normalizedRoot);
+                } else {
+                  allChunkHaveRootEntry = false;
+                }
               }
             }
-            emitProgress(totalBatches, totalBatches);
-            const orderedResults = orderedIds
-              .map((id) => finalResultsById.get(id))
-              .filter((entry): entry is PaseoAgentDeleteResult => entry !== undefined);
-            return summarizeDeleteResults(orderedResults);
+            if (batchRootEntries.length > 0) {
+              batchExpectedRootKeys = Object.fromEntries(batchRootEntries);
+            }
+
+            if (
+              allChunkHaveRootEntry &&
+              treesByRootKey !== undefined &&
+              [...uniqueChunkRootKeys].every((rootKey) =>
+                Object.prototype.hasOwnProperty.call(treesByRootKey, rootKey),
+              )
+            ) {
+              const keySet = new Set<string>();
+              for (const rootKey of uniqueChunkRootKeys) {
+                const treeKeys = treesByRootKey[rootKey];
+                if (!treeKeys) continue;
+                for (const key of treeKeys) {
+                  if (key.length > 0) keySet.add(key);
+                }
+              }
+              batchExpectedSessionKeys = [...keySet];
+            } else {
+              batchExpectedSessionKeys = getFallbackExpectedKeys();
+            }
           }
+          let res: PaseoAgentsDeleteOutput;
+          try {
+            res = await remove({
+              targets: chunk,
+              confirm: true,
+              deleteSessions,
+              operationId,
+              ...(cleanupBatchGroupId ? { cleanupBatchGroupId } : {}),
+              ...(usePreviewTokens
+                ? { previewTokens: normalizedPreviewTokens }
+                : {
+                    ...(batchExpectedSessionKeys !== undefined
+                      ? { expectedSessionKeys: batchExpectedSessionKeys }
+                      : {}),
+                    ...(batchExpectedRootKeys !== undefined
+                      ? { expectedRootKeysByAgent: batchExpectedRootKeys }
+                      : {}),
+                  }),
+            });
+          } catch (error) {
+            const recovered = await recoverOperationResult(operationId);
+            if (recovered) {
+              res = recovered;
+            } else {
+              if (finalResultsById.size === 0) {
+                throw error;
+              }
+              const errMsg = error instanceof Error ? error.message : String(error);
+              const remainingTargets = [
+                ...queue.slice(batchIdx * DELETE_BATCH_SIZE),
+                ...nextDeferred,
+              ];
+              for (const rem of remainingTargets) {
+                if (!finalResultsById.has(rem.id) || finalResultsById.get(rem.id)?.outcome === "deferred") {
+                  setFinalResult(rem.id, {
+                    agentId: rem.id,
+                    ok: false,
+                    outcome: "failed",
+                    reason: "daemon_unavailable",
+                    error: errMsg,
+                    sessionCleanup: null,
+                  });
+                }
+              }
+              emitProgress(totalBatches, totalBatches);
+              const orderedResults = orderedIds
+                .map((id) => finalResultsById.get(id))
+                .filter((entry): entry is PaseoAgentDeleteResult => entry !== undefined);
+              return summarizeDeleteResults(orderedResults, buildSessionTotals());
+            }
+          }
+
+          recordBatchSessionOutcomes(res);
 
           const returnedIds = new Set<string>();
           for (const entry of res.results) {
             returnedIds.add(entry.agentId);
-            finalResultsById.set(entry.agentId, entry);
+            setFinalResult(entry.agentId, entry);
             if (entry.outcome === "deferred") {
               const original = targetById.get(entry.agentId);
               if (original) nextDeferred.push(original);
@@ -981,12 +1493,13 @@ export function useDeletePaseoAgents(hostId: string) {
           for (const sent of chunk) {
             if (!returnedIds.has(sent.id)) {
               madeProgressInRound = true;
-              finalResultsById.set(sent.id, {
+              setFinalResult(sent.id, {
                 agentId: sent.id,
                 ok: false,
                 outcome: "failed",
                 reason: "failed",
                 error: null,
+                sessionCleanup: null,
               });
             }
           }
@@ -1017,11 +1530,35 @@ export function useDeletePaseoAgents(hostId: string) {
       const orderedResults = orderedIds
         .map((id) => finalResultsById.get(id))
         .filter((entry): entry is PaseoAgentDeleteResult => entry !== undefined);
-      return summarizeDeleteResults(orderedResults);
+      return summarizeDeleteResults(orderedResults, buildSessionTotals());
     },
-    onSettled: () => {
+    onSettled: (data, _error, variables) => {
       void queryClient.invalidateQueries({ queryKey: hostKey(hostId, "paseo-agents") });
       void queryClient.invalidateQueries({ queryKey: hostKey(hostId, "list") });
+      if (variables.deleteSessions !== false) {
+        const shouldInvalidateSessions =
+          !data ||
+          data.deletedCount > 0 ||
+          data.deletedSessionsCount > 0 ||
+          Boolean(data.sessionOutcomes && Object.keys(data.sessionOutcomes).length > 0) ||
+          data.results.some(
+            (entry) =>
+              Boolean(entry.sessionCleanup?.trashedAny) ||
+              Boolean(entry.sessionCleanup?.partialTrash) ||
+              Boolean(entry.sessionCleanup?.timedOut) ||
+              (entry.sessionCleanup?.planChangedCount ?? 0) > 0 ||
+              (entry.sessionCleanup?.deletedCount ?? 0) > 0 ||
+              (entry.sessionCleanup?.embeddedCount ?? 0) > 0 ||
+              entry.sessionCleanup?.skippedReason === "timeout_budget" ||
+              entry.sessionCleanup?.skippedReason === "partial_trash" ||
+              entry.sessionCleanup?.skippedReason === "plan_changed",
+          );
+        if (shouldInvalidateSessions) {
+          void queryClient.invalidateQueries({ queryKey: hostKey(hostId, "trash") });
+          void queryClient.invalidateQueries({ queryKey: hostKey(hostId, "detail") });
+          void queryClient.invalidateQueries({ queryKey: hostKey(hostId, "usage") });
+        }
+      }
     },
   });
 }

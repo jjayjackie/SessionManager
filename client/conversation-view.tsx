@@ -39,6 +39,7 @@ import {
 import { MarkdownView } from "./markdown-view";
 import { messages } from "./messages";
 import { Badge, Banner, Button, ProviderLogo, ProviderTag, providerBrandColor, toneColor, type Tone } from "./ui";
+import { webFocuslessInputStyle } from "./web";
 
 /**
  * CCSwitch & Magpie-inspired zero-omission conversation viewer.
@@ -144,6 +145,7 @@ const ConversationSearchInput = memo(function ConversationSearchInput({
   onCommit(next: string): void;
 }) {
   const [draft, setDraft] = useState(value);
+  const [focused, setFocused] = useState(false);
   const c = theme.colors;
 
   useEffect(() => {
@@ -169,7 +171,7 @@ const ConversationSearchInput = memo(function ConversationSearchInput({
         paddingHorizontal: 8,
         borderRadius: 5,
         borderWidth: 1,
-        borderColor: draft ? accentColor : c.border,
+        borderColor: focused || draft ? accentColor : c.border,
         backgroundColor: c.surface1,
         overflow: "hidden",
       }}
@@ -178,13 +180,18 @@ const ConversationSearchInput = memo(function ConversationSearchInput({
       <TextInput
         value={draft}
         onChangeText={setDraft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         placeholder={placeholder}
         placeholderTextColor={c.foregroundMuted}
         accessibilityLabel={placeholder}
         autoCapitalize="none"
         autoCorrect={false}
         returnKeyType="search"
-        style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 4 }}
+        style={[
+          { flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 4 },
+          webFocuslessInputStyle(),
+        ]}
       />
       {draft ? (
         <Pressable

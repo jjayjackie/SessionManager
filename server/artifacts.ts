@@ -39,10 +39,16 @@ export interface Plan {
 
 export interface PlanContext {
   dirNames: Map<string, Promise<ReadonlySet<string> | null>>;
+  claudeTodoIndex: Map<string, Promise<ReadonlyMap<string, readonly string[]> | null>>;
+  codexSnapshotIndex: Map<string, Promise<ReadonlyMap<string, readonly string[]> | null>>;
 }
 
 export function createPlanContext(): PlanContext {
-  return { dirNames: new Map() };
+  return {
+    dirNames: new Map(),
+    claudeTodoIndex: new Map(),
+    codexSnapshotIndex: new Map(),
+  };
 }
 
 function listDirNames(dirPath: string, context?: PlanContext): Promise<ReadonlySet<string> | null> {
@@ -60,27 +66,122 @@ function listDirNames(dirPath: string, context?: PlanContext): Promise<ReadonlyS
   return promise;
 }
 
+function buildClaudeTodoIndex(names: ReadonlySet<string>): ReadonlyMap<string, readonly string[]> {
+  const index = new Map<string, string[]>();
+  const add = (key: string, fileName: string) => {
+    const bucket = index.get(key);
+    if (bucket) bucket.push(fileName);
+    else index.set(key, [fileName]);
+  };
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const stem = name.slice(0, -5);
+    if (stem) add(stem, name);
+    let pos = stem.indexOf("-agent-");
+    while (pos > 0) {
+      add(stem.slice(0, pos), name);
+      pos = stem.indexOf("-agent-", pos + 1);
+    }
+  }
+  return index;
+}
+
+function getClaudeTodoIndex(
+  dirPath: string,
+  context?: PlanContext,
+): Promise<ReadonlyMap<string, readonly string[]> | null> {
+  if (!context) {
+    return listDirNames(dirPath).then((names) => (names ? buildClaudeTodoIndex(names) : null));
+  }
+  const cached = context.claudeTodoIndex.get(dirPath);
+  if (cached) return cached;
+  const promise = listDirNames(dirPath, context).then((names) => (names ? buildClaudeTodoIndex(names) : null));
+  context.claudeTodoIndex.set(dirPath, promise);
+  return promise;
+}
+
+function buildCodexSnapshotIndex(names: ReadonlySet<string>): ReadonlyMap<string, readonly string[]> {
+  const index = new Map<string, string[]>();
+  const add = (key: string, fileName: string) => {
+    const bucket = index.get(key);
+    if (bucket) bucket.push(fileName);
+    else index.set(key, [fileName]);
+  };
+  for (const name of names) {
+    if (!name.endsWith(".sh")) continue;
+    const stem = name.slice(0, -3);
+    if (stem) add(stem, name);
+    let dot = stem.indexOf(".");
+    while (dot > 0) {
+      add(stem.slice(0, dot), name);
+      dot = stem.indexOf(".", dot + 1);
+    }
+  }
+  return index;
+}
+
+function getCodexSnapshotIndex(
+  dirPath: string,
+  context?: PlanContext,
+): Promise<ReadonlyMap<string, readonly string[]> | null> {
+  if (!context) {
+    return listDirNames(dirPath).then((names) => (names ? buildCodexSnapshotIndex(names) : null));
+  }
+  const cached = context.codexSnapshotIndex.get(dirPath);
+  if (cached) return cached;
+  const promise = listDirNames(dirPath, context).then((names) => (names ? buildCodexSnapshotIndex(names) : null));
+  context.codexSnapshotIndex.set(dirPath, promise);
+  return promise;
+}
+
+function errorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+}
+
 async function entry(root: string, absolute: string, kind: FileKind): Promise<PlannedFile | null> {
+  let info;
   try {
-    const info = await lstat(absolute);
-    // Symbolic links are never followed or moved.
-    if (info.isSymbolicLink()) return null;
-    const size = info.isDirectory() ? await treeSize(absolute) : { bytes: info.size, newestMs: info.mtimeMs };
-    return { absolute, rel: toRelative(root, absolute), kind, bytes: size.bytes, newestMs: size.newestMs };
-  } catch {
+    info = await lstat(absolute);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    // Non-ENOENT errors (e.g. EACCES/EPERM) on a Claude `session-dir` MUST NOT silently drop the
+    // directory from the move plan (which would otherwise allow the parent transcript to move alone!).
+    if (kind === "session-dir") {
+      return { absolute, rel: toRelative(root, absolute), kind, bytes: 0, newestMs: 0 };
+    }
     return null;
+  }
+  // Symbolic links are never followed or moved, and a Claude `session-dir` MUST be a real directory
+  // (never emit a regular file or symlink as `"session-dir"` so `assertClaudeSessionDirConfirmedAbsent` fails closed!).
+  if (info.isSymbolicLink()) return null;
+  if (kind === "session-dir" && !info.isDirectory()) return null;
+  if (!info.isDirectory()) {
+    return { absolute, rel: toRelative(root, absolute), kind, bytes: info.size, newestMs: info.mtimeMs };
+  }
+  try {
+    const size = await treeSize(absolute);
+    return { absolute, rel: toRelative(root, absolute), kind, bytes: size.bytes, newestMs: size.newestMs };
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    // Directory exists (`lstat` succeeded) but `treeSize`/`readdir` failed (e.g. EACCES on chmod 0o000):
+    // preserve it in the plan so delete/Trash pre-claim readability guards NEVER silently omit it!
+    return { absolute, rel: toRelative(root, absolute), kind, bytes: info.size, newestMs: info.mtimeMs };
   }
 }
 
 async function claudeSharedArtifacts(root: string, sessionId: string, context?: PlanContext): Promise<PlannedFile[]> {
   if (!SAFE_SEGMENT.test(sessionId)) return [];
-  const todoNames = await listDirNames(join(root, "todos"), context);
+  const todoDir = join(root, "todos");
+  const todoIndex = await getClaudeTodoIndex(todoDir, context);
   const checks: Promise<PlannedFile | null>[] = [];
-  if (todoNames) {
-    for (const name of todoNames) {
-      if (name === `${sessionId}.json` || (name.startsWith(`${sessionId}-agent-`) && name.endsWith(".json"))) {
-        checks.push(entry(root, join(root, "todos", name), "todo"));
-      }
+  const matchedTodos = todoIndex?.get(sessionId);
+  if (matchedTodos) {
+    for (const name of matchedTodos) {
+      checks.push(entry(root, join(todoDir, name), "todo"));
     }
   }
   checks.push(
@@ -94,15 +195,15 @@ async function claudeSharedArtifacts(root: string, sessionId: string, context?: 
 
 async function codexSharedArtifacts(root: string, sessionId: string, context?: PlanContext): Promise<PlannedFile[]> {
   if (!SAFE_SEGMENT.test(sessionId)) return [];
-  const snapshotNames = await listDirNames(join(root, "shell_snapshots"), context);
+  const snapshotsDir = join(root, "shell_snapshots");
+  const snapshotIndex = await getCodexSnapshotIndex(snapshotsDir, context);
   const checks: Promise<PlannedFile | null>[] = [
     entry(root, join(root, "tui-thread-reference-capabilities", sessionId), "codex-capabilities"),
   ];
-  if (snapshotNames) {
-    for (const name of snapshotNames) {
-      if (name === `${sessionId}.sh` || (name.startsWith(`${sessionId}.`) && name.endsWith(".sh"))) {
-        checks.push(entry(root, join(root, "shell_snapshots", name), "shell-snapshot"));
-      }
+  const matchedSnapshots = snapshotIndex?.get(sessionId);
+  if (matchedSnapshots) {
+    for (const name of matchedSnapshots) {
+      checks.push(entry(root, join(snapshotsDir, name), "shell-snapshot"));
     }
   }
   return (await Promise.all(checks)).filter((item): item is PlannedFile => Boolean(item));

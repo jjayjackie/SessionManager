@@ -3,14 +3,25 @@ import type {
   PluginButtonContentProps,
   PluginButtonRegistration,
   PluginClientContext,
+  PluginIcon,
   PluginText,
 } from "@getpaseo/plugin/client";
-import { useAgent, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { type ComponentType, useCallback, useState } from "react";
+import { useAgent, useSettings, useTranslation } from "@getpaseo/plugin/client";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { type ComponentType, useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { agentSwarm, agentTelemetry, watchPreferences } from "../shared/contracts";
-import { DEFAULT_PREFERENCES, type Preferences } from "../shared/settings";
+import {
+  CONTEXT_PILL_SLOTS,
+  DEFAULT_PREFERENCES,
+  formatContextPillPlan,
+  preferencesSettings,
+  type ContextPillEntry,
+  type ContextPillPlan,
+  type ContextPillSlot,
+  type PillMetricKey,
+  type Preferences,
+} from "../shared/settings";
 import type { SwarmStatusOutput } from "../shared/swarm-schema";
 import type { AgentTelemetryOutput } from "../shared/usage-schema";
 import {
@@ -21,21 +32,37 @@ import {
   useAgentSwarm,
   useAgentTelemetry,
 } from "./agent-telemetry-data";
-import { errorText, formatCompactCount } from "./format";
+import { errorText } from "./format";
 import { messages } from "./messages";
-import { SessionStatusPillBar, SessionTelemetryCards } from "./session-telemetry";
+import { SessionTelemetryCards, contextUsageColor } from "./session-telemetry";
 import { SwarmStatusCard } from "./swarm-status-card";
 import { Badge, Banner, Button, ProviderLogo, providerBrandColor } from "./ui";
+import {
+  isDarkColor,
+  supportsStickyFloatingFab,
+  webLiquidGlassFabStyle,
+  webStickyFabContainerStyle,
+  webTitleProps,
+  withAlpha,
+} from "./web";
 
 type PaseoAgentListResult = Awaited<ReturnType<PluginClientContext["paseo"]["agents"]["list"]>>;
 type PaseoAgent = PaseoAgentListResult["entries"][number]["agent"];
 type PaseoAgentSubscription = { release(): Promise<void> };
 
 export const AGENT_PANEL_ID = "agent-telemetry";
+export const AGENT_SWARM_PANEL_ID = "agent-swarm";
 export const CONTEXT_PILL_ID = "session-context";
+export const CONTEXT_STATS_PILL_ID = "session-context-stats";
+export const CONTEXT_COST_PILL_ID = "session-context-cost";
 export const SWARM_PILL_ID = "agy-swarm";
 
-const MAX_PILL_LABEL_CHARS = 18;
+function contextPillIdForSlot(slot: ContextPillSlot): string {
+  if (slot === "context") return CONTEXT_PILL_ID;
+  if (slot === "stats") return CONTEXT_STATS_PILL_ID;
+  return CONTEXT_COST_PILL_ID;
+}
+
 const RUNNING_POLL_MS = 3_800;
 const ACTIVE_SWARM_POLL_MS = 15_000;
 const IDLE_BACKOFF_DELAYS_MS = [10_000, 20_000, 45_000, 90_000, 180_000] as const;
@@ -45,69 +72,135 @@ const MAX_CONSECUTIVE_HIGH_PRIORITY_POPS = 4;
 const MAX_AGENT_PAGES = 20;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 
+const contextRingIconCache = new Map<string, { svg: string }>();
+
+/**
+ * Builds a pure geometric cross-platform circular context-usage ring SVG (`{ svg: string }`) using
+ * `currentColor` (zero hardcoded colors, compliant with Paseo's `findSvgIconProblem` contract).
+ */
+export function buildContextRingIcon(percent: number | null): { svg: string } {
+  const bucket =
+    percent != null && Number.isFinite(percent)
+      ? Math.max(0, Math.min(100, Math.round(percent)))
+      : null;
+  const cacheKey = bucket === null ? "empty" : String(bucket);
+  const cached = contextRingIconCache.get(cacheKey);
+  if (cached) return cached;
+
+  const track = '<circle cx="8" cy="8" r="5.5" stroke-opacity="0.22"/>';
+  let inner: string;
+  if (bucket === null) {
+    inner = `${track}<circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" fill-opacity="0.5"/>`;
+  } else if (bucket <= 0) {
+    inner = `${track}<circle cx="8" cy="2.5" r="1" fill="currentColor" stroke="none"/>`;
+  } else if (bucket >= 100) {
+    inner =
+      '<circle cx="8" cy="8" r="5.5"/>' +
+      '<circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none"/>';
+  } else {
+    const angle = -Math.PI / 2 + (bucket / 100) * Math.PI * 2;
+    const endX = (8 + 5.5 * Math.cos(angle)).toFixed(2);
+    const endY = (8 + 5.5 * Math.sin(angle)).toFixed(2);
+    const largeArc = bucket > 50 ? 1 : 0;
+    const arc = `<path d="M8 2.5A5.5 5.5 0 ${largeArc} 1 ${endX} ${endY}"/>`;
+    const highDot =
+      bucket >= 80
+        ? '<circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>'
+        : "";
+    inner = `${track}${arc}${highDot}`;
+  }
+
+  const icon: { svg: string } = {
+    svg:
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+      inner +
+      "</svg>",
+  };
+  contextRingIconCache.set(cacheKey, icon);
+  return icon;
+}
+
+/** Static ring emblem used for sidebar tab and Command Center registration. */
+export const CONTEXT_RING_STATIC_ICON: PluginIcon = buildContextRingIcon(65);
+
+function resolveContextRing(data: AgentTelemetryOutput | null): {
+  key: string;
+  icon: { svg: string };
+} {
+  const pct = data?.found
+    ? (data.summary?.contextUsedPercent ?? data.telemetry?.context.usedPercent ?? null)
+    : null;
+  const bucket =
+    pct != null && Number.isFinite(pct)
+      ? Math.max(0, Math.min(100, Math.round(pct)))
+      : null;
+  return {
+    key: bucket === null ? "empty" : String(bucket),
+    icon: buildContextRingIcon(bucket),
+  };
+}
+
+function resolvePillEntryIcon(
+  entry: ContextPillEntry | null,
+  data: AgentTelemetryOutput | null,
+): { key: string; icon: { svg: string } | "Zap" | "Coins" | "Activity" } {
+  if (!entry || entry.icon === "ring") {
+    const ring = resolveContextRing(data);
+    return { key: `ring:${ring.key}`, icon: ring.icon };
+  }
+  return { key: `lucide:${entry.icon}`, icon: entry.icon };
+}
+
+export type AgentPillKind = ContextPillSlot | "swarm";
+
 export interface AgentWidgetActions {
-  openPanel(workspaceId: string, agentId: string): void;
+  openContextSidebar(workspaceId: string, agentId: string): void;
+  openSwarmSidebar(workspaceId: string, agentId: string): void;
   openScreen(params?: Record<string, string>): void;
   openSettings(): void;
+  retainPillInstance(agentId: string, kind: AgentPillKind, instanceId: number): () => void;
   hub: AgentTelemetryHub;
 }
 
-function formatShortUsd(usd: number): string {
-  if (usd > 0 && usd < 0.01) return "<$0.01";
-  if (usd < 100) return `$${usd.toFixed(2)}`;
-  return `$${Math.round(usd)}`;
+function positiveFinite(value: number | null | undefined): number | null {
+  return value != null && Number.isFinite(value) && value > 0 ? value : null;
 }
 
 /**
- * Compact live label for Paseo's composer pill (<= 18 chars so it never truncates inside
- * Paseo's `maxWidth: 160` pill container).
+ * Computes the proportional-width-budgeted composer pill plan (1–3 companion pills,
+ * each guaranteed `<= 88px` text width to avoid Paseo's 160px single-pill truncation).
  */
-export function formatContextPillLabel(
+function formatContextPillPlanForTelemetry(
   data: AgentTelemetryOutput | null,
   locale: string,
-): string | null {
-  if (!data || !data.found) return null;
-  const pct = data.summary?.contextUsedPercent ?? data.telemetry?.context.usedPercent ?? null;
-  const usedTokens = data.summary?.contextUsedTokens ?? data.telemetry?.context.usedTokens ?? null;
-  const totalTokens = data.summary?.totalTokens ?? data.telemetry?.stats.tokens.total ?? null;
-  const costUsd = data.summary?.estimatedCostUsd ?? data.telemetry?.stats.estimatedCostUsd ?? null;
-
-  const secondary =
-    costUsd != null && Number.isFinite(costUsd) && costUsd > 0
-      ? formatShortUsd(costUsd)
-      : totalTokens != null && Number.isFinite(totalTokens) && totalTokens > 0
-        ? formatCompactCount(totalTokens, locale)
-        : null;
-
-  if (pct != null && Number.isFinite(pct)) {
-    const primary = `Ctx ${Math.round(pct)}%`;
-    if (secondary) {
-      const combined = `${primary} · ${secondary}`;
-      if (combined.length <= MAX_PILL_LABEL_CHARS) return combined;
-    }
-    return primary;
+  prefs: Pick<Preferences, PillMetricKey> = DEFAULT_PREFERENCES,
+): ContextPillPlan {
+  if (!data || !data.found) {
+    return {
+      pills: [],
+      fullLabel: null,
+      split: false,
+      usingFallback: false,
+    };
   }
+  const speedTokPerSec =
+    positiveFinite(data.telemetry?.stats.latestSpeedTokPerSec) ??
+    positiveFinite(data.summary?.avgSpeedTokPerSec) ??
+    positiveFinite(data.telemetry?.stats.avgSpeedTokPerSec);
 
-  if (usedTokens != null && Number.isFinite(usedTokens) && usedTokens > 0) {
-    const usedText = formatCompactCount(usedTokens, locale);
-    const primary = `Ctx ${usedText}`;
-    if (secondary && secondary !== usedText) {
-      const combined = `${primary} · ${secondary}`;
-      if (combined.length <= MAX_PILL_LABEL_CHARS) return combined;
-    }
-    return primary.length <= MAX_PILL_LABEL_CHARS ? primary : usedText;
-  }
-
-  if (totalTokens != null && Number.isFinite(totalTokens) && totalTokens > 0) {
-    const primary = formatCompactCount(totalTokens, locale);
-    if (costUsd != null && Number.isFinite(costUsd) && costUsd > 0) {
-      const combined = `${primary} · ${formatShortUsd(costUsd)}`;
-      if (combined.length <= MAX_PILL_LABEL_CHARS) return combined;
-    }
-    return primary;
-  }
-
-  return null;
+  return formatContextPillPlan(
+    {
+      usedTokens: data.summary?.contextUsedTokens ?? data.telemetry?.context.usedTokens,
+      windowTokens: data.summary?.contextWindowTokens ?? data.telemetry?.context.windowTokens,
+      usedPercent: data.summary?.contextUsedPercent ?? data.telemetry?.context.usedPercent,
+      speedTokPerSec,
+      cacheHitRate: data.summary?.cacheHitRate ?? data.telemetry?.stats.cacheHitRate,
+      costUsd: data.summary?.estimatedCostUsd ?? data.telemetry?.stats.estimatedCostUsd,
+      totalTokens: data.summary?.totalTokens ?? data.telemetry?.stats.tokens.total,
+      locale,
+    },
+    prefs,
+  );
 }
 
 export function formatSwarmPillLabel(swarm: SwarmStatusOutput | null): string | null {
@@ -224,6 +317,20 @@ interface WakeHeapEntry {
   version: number;
 }
 
+interface ContextPillState {
+  instanceId: number;
+  registration: PluginButtonRegistration<PluginText>;
+  label: string | null;
+  fullLabel: string | null;
+  iconKey: string;
+}
+
+interface SwarmPillState {
+  instanceId: number;
+  registration: PluginButtonRegistration<PluginText>;
+  label: string | null;
+}
+
 interface TrackedAgent {
   id: string;
   workspaceId: string;
@@ -234,12 +341,10 @@ interface TrackedAgent {
   generation: number;
   status: string;
   updatedAt: string;
-  contextPill: PluginButtonRegistration<PluginText> | null;
-  swarmPill: PluginButtonRegistration<PluginText> | null;
+  contextPills: Map<ContextPillSlot, ContextPillState>;
+  swarmPill: SwarmPillState | null;
   lastTelemetry: AgentTelemetryOutput | null;
   lastSwarm: SwarmStatusOutput | null;
-  lastContextLabel: string | null;
-  lastSwarmLabel: string | null;
   /** Independent refresh timestamps so opening one popover never masks staleness of the other pill. */
   lastTelemetryFetchedAt: number;
   lastSwarmFetchedAt: number;
@@ -278,7 +383,8 @@ function isAntigravityRecord(record: TrackedAgent): boolean {
 export interface AgentWidgetController {
   ContextPopover: ComponentType<PluginButtonContentProps>;
   SwarmPopover: ComponentType<PluginButtonContentProps>;
-  TelemetryPanel: ComponentType<PluginAgentPanelProps>;
+  ContextSidebarPanel: ComponentType<PluginAgentPanelProps>;
+  SwarmSidebarPanel: ComponentType<PluginAgentPanelProps>;
   dispose(): Promise<void>;
 }
 
@@ -288,7 +394,7 @@ export interface AgentWidgetController {
  */
 export function attachAgentWidgets(
   client: PluginClientContext,
-  baseActions: Omit<AgentWidgetActions, "hub">,
+  baseActions: Omit<AgentWidgetActions, "hub" | "retainPillInstance">,
 ): AgentWidgetController {
   let disposed = false;
   let prefs: Preferences = { ...DEFAULT_PREFERENCES };
@@ -296,7 +402,10 @@ export function attachAgentWidgets(
   let consecutiveHighPriorityPops = 0;
   let consecutiveBucket2Pops = 0;
   let nextFairLowBucket: 2 | 3 = 2;
+  let nextPillInstanceId = 0;
   const tracked = new Map<string, TrackedAgent>();
+  /** Ref-counted retention leases keyed strictly by unique pill registration `instanceId`. */
+  const retainedPillInstances = new Map<number, number>();
   /** True O(1) V8-safe FIFO priority-bucket queues replacing full-map scans in `drainQueue()`. */
   const dueQueues: [FifoQueue, FifoQueue, FifoQueue, FifoQueue] = [
     createFifoQueue(),
@@ -312,28 +421,81 @@ export function attachAgentWidgets(
   let agentSub: PaseoAgentSubscription | null = null;
   let unsubAgentObserver: (() => void) | null = null;
 
+  function isActivePillInstance(
+    record: TrackedAgent,
+    kind: AgentPillKind,
+    instanceId: number,
+  ): boolean {
+    if (kind === "swarm") {
+      return record.swarmPill?.instanceId === instanceId;
+    }
+    return record.contextPills.get(kind)?.instanceId === instanceId;
+  }
+
+  function isPillInstanceRetained(instanceId: number): boolean {
+    return (retainedPillInstances.get(instanceId) ?? 0) > 0;
+  }
+
+  function retainPillInstance(
+    agentId: string,
+    kind: AgentPillKind,
+    instanceId: number,
+  ): () => void {
+    const currentRecord = tracked.get(agentId);
+    if (disposed || !currentRecord || !isActivePillInstance(currentRecord, kind, instanceId)) {
+      return () => undefined;
+    }
+    retainedPillInstances.set(instanceId, (retainedPillInstances.get(instanceId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const record = tracked.get(agentId);
+      if (disposed || !record || !isActivePillInstance(record, kind, instanceId)) {
+        retainedPillInstances.delete(instanceId);
+        return;
+      }
+      const remaining = (retainedPillInstances.get(instanceId) ?? 0) - 1;
+      if (remaining > 0) {
+        retainedPillInstances.set(instanceId, remaining);
+        return;
+      }
+      retainedPillInstances.delete(instanceId);
+      syncPillsFor(record);
+    };
+  }
+
   const actions: AgentWidgetActions = {
     ...baseActions,
+    retainPillInstance,
     hub,
   };
 
-  const ContextPopover = createAgentContextPopover(actions);
-  const SwarmPopover = createAgentSwarmPopover(actions);
-  const TelemetryPanel = createAgentTelemetryPanel(actions);
+  const ContextPopover = createAgentContextPopover(actions, "context", 0);
+  const SwarmPopover = createAgentSwarmPopover(actions, 0);
+  const ContextSidebarPanel = createAgentContextSidebarPanel(actions);
+  const SwarmSidebarPanel = createAgentSwarmSidebarPanel(actions);
 
-  function removeContextPill(record: TrackedAgent) {
-    if (record.contextPill) {
-      record.contextPill.remove();
-      record.contextPill = null;
-      record.lastContextLabel = null;
+  function removeContextPillSlot(record: TrackedAgent, slot: ContextPillSlot) {
+    const existing = record.contextPills.get(slot);
+    if (existing) {
+      retainedPillInstances.delete(existing.instanceId);
+      existing.registration.remove();
+      record.contextPills.delete(slot);
+    }
+  }
+
+  function removeAllContextPills(record: TrackedAgent) {
+    for (const slot of CONTEXT_PILL_SLOTS) {
+      removeContextPillSlot(record, slot);
     }
   }
 
   function removeSwarmPill(record: TrackedAgent) {
     if (record.swarmPill) {
-      record.swarmPill.remove();
+      retainedPillInstances.delete(record.swarmPill.instanceId);
+      record.swarmPill.registration.remove();
       record.swarmPill = null;
-      record.lastSwarmLabel = null;
     }
   }
 
@@ -348,29 +510,83 @@ export function attachAgentWidgets(
   function syncPillsFor(record: TrackedAgent) {
     if (disposed) return;
 
-    // 1. Context Window & Session Stats composer pill
+    // 1. Context Window & Session Stats composer pill(s) — auto-split across 1–3 companion pills (<= 88px each)
     if (!prefs.showAgentContextBar) {
-      removeContextPill(record);
+      for (const slot of CONTEXT_PILL_SLOTS) {
+        const existing = record.contextPills.get(slot);
+        if (existing && !isPillInstanceRetained(existing.instanceId)) {
+          removeContextPillSlot(record, slot);
+        }
+      }
     } else {
-      const label = formatContextPillLabel(record.lastTelemetry, client.i18n.locale);
-      if (!record.contextPill) {
-        record.contextPill = client.addComposerPill({
-          id: CONTEXT_PILL_ID,
-          workspaceId: record.workspaceId,
-          agentId: record.id,
-          button: {
-            title: messages.message("agentWidget.pillTitle"),
-            icon: "Gauge",
+      const plan = formatContextPillPlanForTelemetry(
+        record.lastTelemetry,
+        client.i18n.locale,
+        prefs,
+      );
+      const pillTitle = plan.fullLabel
+        ? messages.message("agentWidget.pillTitleWithSummary", { summary: plan.fullLabel })
+        : messages.message("agentWidget.pillTitle");
+
+      const desiredBySlot = new Map<ContextPillSlot, ContextPillEntry | null>();
+      if (plan.pills.length === 0) {
+        desiredBySlot.set("context", null);
+      } else {
+        for (const entry of plan.pills) {
+          desiredBySlot.set(entry.slot, entry);
+        }
+      }
+
+      for (const slot of CONTEXT_PILL_SLOTS) {
+        const existing = record.contextPills.get(slot);
+        if (!desiredBySlot.has(slot) && existing && !isPillInstanceRetained(existing.instanceId)) {
+          removeContextPillSlot(record, slot);
+        }
+      }
+
+      for (const slot of CONTEXT_PILL_SLOTS) {
+        if (!desiredBySlot.has(slot)) continue;
+        const entry = desiredBySlot.get(slot) ?? null;
+        const label = entry ? entry.label : null;
+        const { key: iconKey, icon } = resolvePillEntryIcon(entry, record.lastTelemetry);
+        const existing = record.contextPills.get(slot);
+        if (!existing) {
+          const instanceId = ++nextPillInstanceId;
+          const registration = client.addComposerPill({
+            id: contextPillIdForSlot(slot),
+            workspaceId: record.workspaceId,
+            agentId: record.id,
+            button: {
+              title: pillTitle,
+              icon,
+              label: label ?? messages.message("agentWidget.pillFallback"),
+              behavior: {
+                kind: "popover",
+                Content: createAgentContextPopover(actions, slot, instanceId),
+              },
+            },
+          });
+          record.contextPills.set(slot, {
+            instanceId,
+            registration,
+            label,
+            fullLabel: plan.fullLabel,
+            iconKey,
+          });
+        } else if (
+          label !== existing.label ||
+          plan.fullLabel !== existing.fullLabel ||
+          iconKey !== existing.iconKey
+        ) {
+          existing.registration.update({
+            title: pillTitle,
+            icon,
             label: label ?? messages.message("agentWidget.pillFallback"),
-            behavior: { kind: "popover", Content: ContextPopover },
-          },
-        });
-        record.lastContextLabel = label;
-      } else if (label !== record.lastContextLabel) {
-        record.contextPill.update({
-          label: label ?? messages.message("agentWidget.pillFallback"),
-        });
-        record.lastContextLabel = label;
+          });
+          existing.label = label;
+          existing.fullLabel = plan.fullLabel;
+          existing.iconKey = iconKey;
+        }
       }
     }
 
@@ -380,11 +596,14 @@ export function attachAgentWidgets(
         (record.lastTelemetry?.hasSwarm || record.lastSwarm?.active),
     );
     if (!swarmActive || (record.lastSwarm && !record.lastSwarm.active)) {
-      removeSwarmPill(record);
+      if (record.swarmPill && !isPillInstanceRetained(record.swarmPill.instanceId)) {
+        removeSwarmPill(record);
+      }
     } else {
       const swarmLabel = formatSwarmPillLabel(record.lastSwarm);
       if (!record.swarmPill) {
-        record.swarmPill = client.addComposerPill({
+        const instanceId = ++nextPillInstanceId;
+        const registration = client.addComposerPill({
           id: SWARM_PILL_ID,
           workspaceId: record.workspaceId,
           agentId: record.id,
@@ -392,15 +611,22 @@ export function attachAgentWidgets(
             title: messages.message("agentWidget.swarmPillTitle"),
             icon: "Users",
             label: swarmLabel ?? messages.message("agentWidget.swarmPillFallback"),
-            behavior: { kind: "popover", Content: SwarmPopover },
+            behavior: {
+              kind: "popover",
+              Content: createAgentSwarmPopover(actions, instanceId),
+            },
           },
         });
-        record.lastSwarmLabel = swarmLabel;
-      } else if (swarmLabel !== record.lastSwarmLabel) {
-        record.swarmPill.update({
+        record.swarmPill = {
+          instanceId,
+          registration,
+          label: swarmLabel,
+        };
+      } else if (swarmLabel !== record.swarmPill.label) {
+        record.swarmPill.registration.update({
           label: swarmLabel ?? messages.message("agentWidget.swarmPillFallback"),
         });
-        record.lastSwarmLabel = swarmLabel;
+        record.swarmPill.label = swarmLabel;
       }
     }
   }
@@ -835,7 +1061,7 @@ export function attachAgentWidgets(
     if (!existing) return;
     removeFromDueQueues(existing);
     cancelScheduledWake(existing);
-    removeContextPill(existing);
+    removeAllContextPills(existing);
     removeSwarmPill(existing);
     tracked.delete(agentId);
     hub.unregisterTrackedAgent(agentId);
@@ -1177,7 +1403,7 @@ export function attachAgentWidgets(
       existing.updatedAt = agent.updatedAt;
 
       if (workspaceChanged) {
-        removeContextPill(existing);
+        removeAllContextPills(existing);
         removeSwarmPill(existing);
       }
 
@@ -1221,12 +1447,10 @@ export function attachAgentWidgets(
       generation: metaResult.generation,
       status: agent.status,
       updatedAt: agent.updatedAt,
-      contextPill: null,
+      contextPills: new Map(),
       swarmPill: null,
       lastTelemetry: null,
       lastSwarm: null,
-      lastContextLabel: null,
-      lastSwarmLabel: null,
       lastTelemetryFetchedAt: 0,
       lastSwarmFetchedAt: 0,
       needsRefresh: true,
@@ -1255,10 +1479,11 @@ export function attachAgentWidgets(
     {},
     (next) => {
       if (disposed) return;
-      const contextTurnedOn = !prefs.showAgentContextBar && next.showAgentContextBar;
-      const swarmTurnedOn = !prefs.showAgentSwarmBadge && next.showAgentSwarmBadge;
+      const nextPrefs: Preferences = { ...DEFAULT_PREFERENCES, ...next };
+      const contextTurnedOn = !prefs.showAgentContextBar && nextPrefs.showAgentContextBar;
+      const swarmTurnedOn = !prefs.showAgentSwarmBadge && nextPrefs.showAgentSwarmBadge;
       const turnedOn = contextTurnedOn || swarmTurnedOn;
-      prefs = next;
+      prefs = nextPrefs;
       syncAllPills();
       const now = Date.now();
       if (!prefs.showAgentContextBar && !prefs.showAgentSwarmBadge) {
@@ -1375,7 +1600,8 @@ export function attachAgentWidgets(
   return {
     ContextPopover,
     SwarmPopover,
-    TelemetryPanel,
+    ContextSidebarPanel,
+    SwarmSidebarPanel,
     async dispose() {
       disposed = true;
       clearWakeTimer();
@@ -1391,9 +1617,10 @@ export function attachAgentWidgets(
       unsubSurfaceAcquired();
       unsubSurfaceReleased();
       for (const record of tracked.values()) {
-        removeContextPill(record);
+        removeAllContextPills(record);
         removeSwarmPill(record);
       }
+      retainedPillInstances.clear();
       tracked.clear();
       hub.clear();
       await Promise.allSettled([
@@ -1405,8 +1632,211 @@ export function attachAgentWidgets(
   };
 }
 
+function LiquidGlassExpandFab({
+  theme,
+  label,
+  compact = false,
+  onPress,
+}: {
+  theme: PluginButtonContentProps["theme"];
+  label: string;
+  compact?: boolean;
+  onPress(): void;
+}) {
+  const c = theme.colors;
+  const [hovered, setHovered] = useState(false);
+  const dark = isDarkColor(c.surface0);
+  const size = compact ? 30 : 38;
+  const radius = size / 2;
+
+  const bg = dark
+    ? withAlpha(c.surface2, hovered ? 0.84 : 0.68)
+    : withAlpha(c.surface1, hovered ? 0.90 : 0.76);
+  const border = dark
+    ? withAlpha(c.foreground, hovered ? 0.28 : 0.16)
+    : withAlpha(c.foreground, hovered ? 0.20 : 0.12);
+  const specular = dark
+    ? withAlpha(c.foreground, hovered ? 0.32 : 0.20)
+    : withAlpha(c.surface0, 0.94);
+  const shadow = dark
+    ? withAlpha(c.surface0, 0.58)
+    : withAlpha(c.foreground, 0.18);
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      hitSlop={6}
+      {...webTitleProps(label)}
+      style={({ pressed }) => [
+        {
+          width: size,
+          height: size,
+          borderRadius: radius,
+          borderWidth: 1,
+          alignItems: "center",
+          justifyContent: "center",
+          pointerEvents: "auto",
+        },
+        webLiquidGlassFabStyle({ bg, border, shadow, specular, hovered, pressed }),
+      ]}
+    >
+      <Icon name="Plus" size={compact ? 15 : 17} color={c.foreground} />
+    </Pressable>
+  );
+}
+
+function SidebarIconButton({
+  theme,
+  label,
+  name,
+  icon,
+  iconColor,
+  busy = false,
+  disabled = false,
+  onPress,
+}: {
+  theme: PluginButtonContentProps["theme"];
+  label: string;
+  name?: string;
+  icon?: PluginIcon;
+  iconColor?: string;
+  busy?: boolean;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const c = theme.colors;
+  const [hovered, setHovered] = useState(false);
+  const inactive = disabled || busy;
+  const color = iconColor ?? c.foregroundMuted;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled: inactive, busy }}
+      disabled={inactive}
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      hitSlop={4}
+      {...webTitleProps(label)}
+      style={({ pressed }) => ({
+        width: 28,
+        height: 28,
+        borderRadius: 7,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: hovered || pressed ? withAlpha(c.foreground, 0.08) : "transparent",
+        opacity: inactive ? 0.45 : pressed ? 0.72 : 1,
+      })}
+    >
+      {busy ? (
+        <ActivityIndicator size="small" color={color} />
+      ) : icon !== undefined ? (
+        <Icon icon={icon} size={14} color={color} />
+      ) : name ? (
+        <Icon name={name} size={14} color={color} />
+      ) : null}
+    </Pressable>
+  );
+}
+
+type FullPanelKind = "context" | "swarm";
+
+interface AgentSidebarPanelBodyProps {
+  theme: PluginAgentPanelProps["theme"];
+  host: PluginAgentPanelProps["host"];
+  layout: PluginAgentPanelProps["layout"];
+  workspaceId?: string;
+  params: { agentId?: string };
+  agentId?: string;
+  actions: AgentWidgetActions;
+  inModal?: boolean;
+  onSwitchPanel?: (next: FullPanelKind) => void;
+  onBeforeNavigate?: () => void;
+}
+
+function AgentFullPanelModal({
+  modalPanel,
+  theme,
+  host,
+  layout,
+  workspaceId,
+  agentId,
+  actions,
+  onSwitchPanel,
+  onCloseAll,
+}: {
+  modalPanel: FullPanelKind | null;
+  theme: PluginButtonContentProps["theme"];
+  host: PluginButtonContentProps["host"];
+  layout: PluginButtonContentProps["layout"];
+  workspaceId: string;
+  agentId: string;
+  actions: AgentWidgetActions;
+  onSwitchPanel(next: FullPanelKind): void;
+  onCloseAll(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const c = theme.colors;
+  const isSwarm = modalPanel === "swarm";
+
+  return (
+    <Modal
+      title={isSwarm ? t("agentWidget.swarmPanelTitle") : t("agentWidget.contextPanelTitle")}
+      icon={
+        isSwarm ? (
+          <ProviderLogo provider="antigravity" size={16} />
+        ) : (
+          <Icon icon={CONTEXT_RING_STATIC_ICON} size={16} color={c.accent} />
+        )
+      }
+      open={modalPanel !== null}
+      onOpenChange={(next) => {
+        if (!next) onCloseAll();
+      }}
+    >
+      <Modal.Content contentContainerStyle={{ padding: 0, gap: 0 }}>
+        {modalPanel === "context" ? (
+          <AgentContextSidebarPanelBody
+            theme={theme}
+            host={host}
+            layout={layout}
+            workspaceId={workspaceId}
+            params={{ agentId }}
+            agentId={agentId}
+            actions={actions}
+            inModal
+            onSwitchPanel={onSwitchPanel}
+            onBeforeNavigate={onCloseAll}
+          />
+        ) : modalPanel === "swarm" ? (
+          <AgentSwarmSidebarPanelBody
+            theme={theme}
+            host={host}
+            layout={layout}
+            workspaceId={workspaceId}
+            params={{ agentId }}
+            agentId={agentId}
+            actions={actions}
+            inModal
+            onSwitchPanel={onSwitchPanel}
+            onBeforeNavigate={onCloseAll}
+          />
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
 function createAgentContextPopover(
   actions: AgentWidgetActions,
+  pillKind: ContextPillSlot,
+  pillInstanceId: number,
 ): ComponentType<PluginButtonContentProps> {
   return function AgentContextPopover(props: PluginButtonContentProps) {
     if (props.context !== "agent") return null;
@@ -1417,6 +1847,8 @@ function createAgentContextPopover(
         layout={props.layout}
         workspaceId={props.workspaceId}
         agentId={props.agentId}
+        pillKind={pillKind}
+        pillInstanceId={pillInstanceId}
         close={props.close}
         actions={actions}
       />
@@ -1430,6 +1862,8 @@ function AgentContextPopoverBody({
   layout,
   workspaceId,
   agentId,
+  pillKind,
+  pillInstanceId,
   close,
   actions,
 }: {
@@ -1438,109 +1872,182 @@ function AgentContextPopoverBody({
   layout: PluginButtonContentProps["layout"];
   workspaceId: string;
   agentId: string;
+  pillKind: ContextPillSlot;
+  pillInstanceId: number;
   close(): void;
   actions: AgentWidgetActions;
 }) {
   const { t, locale } = useTranslation(messages);
   const c = theme.colors;
+  const { hub, openContextSidebar, openScreen, retainPillInstance } = actions;
+  const settings = useSettings(preferencesSettings);
+  const fullPanelMode = settings.status === "ready" ? settings.values.fullPanelMode : "modal";
+  const [modalPanel, setModalPanel] = useState<FullPanelKind | null>(null);
+  const modalOpen = modalPanel !== null;
   const agent = useAgent(agentId);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    return retainPillInstance(agentId, pillKind, pillInstanceId);
+  }, [agentId, modalOpen, pillInstanceId, pillKind, retainPillInstance]);
+
   const telemetryQuery = useAgentTelemetry(host.id, agentId, {
     provider: agent?.provider,
     cwd: agent?.cwd,
-    active: true,
-    hub: actions.hub,
+    active: !modalOpen,
+    hub,
   });
   const data = telemetryQuery.data ?? null;
   const { refetch: refetchTelemetry } = telemetryQuery;
 
   const model = data?.telemetry?.context.latestModel ?? data?.models[0] ?? agent?.model ?? null;
+  const pct = data?.telemetry?.context.usedPercent ?? data?.summary?.contextUsedPercent ?? null;
+  const isLive = data?.telemetry?.source === "live";
+  const expandLabel =
+    fullPanelMode === "modal" ? t("agentWidget.openFullModal") : t("agentWidget.openSidebar");
+
   const onManualRefresh = useCallback(() => {
-    actions.hub.invalidateCache(agentId);
+    hub.invalidateCache(agentId);
     void refetchTelemetry();
-  }, [actions.hub, agentId, refetchTelemetry]);
-  const openFullPanel = useCallback(() => {
+  }, [agentId, hub, refetchTelemetry]);
+
+  const onExpandPanel = useCallback(() => {
+    if (fullPanelMode === "explorer") {
+      close();
+      openContextSidebar(workspaceId, agentId);
+      return;
+    }
+    setModalPanel("context");
+  }, [agentId, close, fullPanelMode, openContextSidebar, workspaceId]);
+
+  const onCloseModalAll = useCallback(() => {
+    setModalPanel(null);
     close();
-    actions.openPanel(workspaceId, agentId);
-  }, [actions, agentId, close, workspaceId]);
-  const openInManager = useCallback(() => {
+  }, [close]);
+
+  const onOpenUsage = useCallback(() => {
     close();
-    actions.openScreen(
-      data?.sessionKey
-        ? { tab: "sessions", sessionKey: data.sessionKey }
-        : { tab: "sessions" },
-    );
-  }, [actions, close, data?.sessionKey]);
-  const openSettings = useCallback(() => {
-    close();
-    actions.openSettings();
-  }, [actions, close]);
+    openScreen({ tab: "usage" });
+  }, [close, openScreen]);
 
   return (
     <View
       style={{
-        width: layout.compact ? undefined : 388,
+        width: layout.compact ? undefined : 396,
         maxWidth: "100%",
-        maxHeight: layout.compact ? 520 : 580,
         backgroundColor: c.surface0,
       }}
     >
-      {/* Header */}
+      {/* Minimalist Top Bar */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 9,
+          gap: 9,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
           borderBottomWidth: 1,
-          borderBottomColor: c.border,
+          borderBottomColor: withAlpha(c.border, 0.72),
           backgroundColor: c.surface1,
         }}
       >
         {data?.provider ? (
-          <ProviderLogo provider={data.provider} size={14} />
+          <ProviderLogo provider={data.provider} size={15} />
         ) : (
-          <Icon name="Gauge" size={14} color={c.accent} />
+          <Icon
+            icon={buildContextRingIcon(pct)}
+            size={15}
+            color={contextUsageColor(theme, pct)}
+          />
         )}
-        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-          <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}
+          >
             {agent?.title || t("agentWidget.pillTitle")}
           </Text>
-          {model ? (
-            <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
-              {model}
-            </Text>
+          {model || data?.telemetry ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+              {model ? (
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: c.surface0,
+                    borderWidth: 1,
+                    borderColor: withAlpha(c.border, 0.75),
+                    maxWidth: "74%",
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
+                    style={{
+                      color: c.foregroundMuted,
+                      fontSize: 10,
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    {model}
+                  </Text>
+                </View>
+              ) : null}
+              {data?.telemetry ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 3,
+                      backgroundColor: isLive ? c.statusSuccess : c.foregroundMuted,
+                    }}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: isLive ? c.statusSuccess : c.foregroundMuted,
+                      fontSize: 10,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {isLive ? t("ctx.sourceLive") : t("ctx.sourceHistory")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           ) : null}
         </View>
-        {data?.telemetry ? (
-          <Badge
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <SidebarIconButton
             theme={theme}
-            label={data.telemetry.source === "live" ? t("ctx.sourceLive") : t("ctx.sourceHistory")}
-            tone={data.telemetry.source === "live" ? "success" : "neutral"}
+            name="RefreshCw"
+            label={t("agentWidget.refresh")}
+            busy={telemetryQuery.isFetching && !telemetryQuery.isPending}
+            onPress={onManualRefresh}
           />
-        ) : null}
-        <Button
-          theme={theme}
-          compact
-          iconOnly
-          variant="ghost"
-          icon="RefreshCw"
-          label={t("agentWidget.refresh")}
-          busy={telemetryQuery.isFetching && !telemetryQuery.isPending}
-          onPress={onManualRefresh}
-        />
+          {!supportsStickyFloatingFab ? (
+            <LiquidGlassExpandFab
+              theme={theme}
+              label={expandLabel}
+              compact
+              onPress={onExpandPanel}
+            />
+          ) : null}
+        </View>
       </View>
 
-      {/* Body */}
-      <ScrollView
-        style={{ flexShrink: 1 }}
-        contentContainerStyle={{ padding: 10, gap: 10 }}
-      >
+      {/* Body (no inner ScrollView — Paseo's outer popover container owns vertical scrolling) */}
+      <View style={{ padding: 12, paddingBottom: supportsStickyFloatingFab ? 56 : 14, gap: 10 }}>
         {telemetryQuery.isPending && !data ? (
-          <View style={{ paddingVertical: 28, alignItems: "center", justifyContent: "center" }}>
+          <View style={{ paddingVertical: 32, alignItems: "center", justifyContent: "center" }}>
             <ActivityIndicator color={c.foregroundMuted} />
           </View>
-        ) : telemetryQuery.isError && !data && !(telemetryQuery.error instanceof SupersededAgentQueryError) ? (
+        ) : telemetryQuery.isError &&
+          !data &&
+          !(telemetryQuery.error instanceof SupersededAgentQueryError) ? (
           <Banner
             theme={theme}
             tone="danger"
@@ -1555,22 +2062,7 @@ function AgentContextPopoverBody({
             }
           />
         ) : !data?.found || !data.telemetry ? (
-          <View
-            style={{
-              padding: 18,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: c.border,
-              backgroundColor: c.surface1,
-              alignItems: "center",
-              gap: 8,
-            }}
-          >
-            <Icon name="Activity" size={18} color={c.foregroundMuted} />
-            <Text style={{ color: c.foregroundMuted, fontSize: 12, textAlign: "center", lineHeight: 17 }}>
-              {t("agentWidget.waitingForTranscript")}
-            </Text>
-          </View>
+          <EmptyTelemetryNotice theme={theme} text={t("agentWidget.waitingForTranscript")} />
         ) : (
           <SessionTelemetryCards
             theme={theme}
@@ -1580,63 +2072,40 @@ function AgentContextPopoverBody({
             locale={locale}
             sections={["context", "stats"]}
             compact
-            onOpenUsage={
-              data.sessionKey
-                ? () => {
-                    close();
-                    actions.openScreen({ tab: "usage" });
-                  }
-                : undefined
-            }
+            onOpenUsage={data.sessionKey ? onOpenUsage : undefined}
           />
         )}
-      </ScrollView>
-
-      {/* Footer Action Bar */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          borderTopWidth: 1,
-          borderTopColor: c.border,
-          backgroundColor: c.surface1,
-        }}
-      >
-        <Button
-          theme={theme}
-          compact
-          variant="primary"
-          icon="PanelRight"
-          label={t("agentWidget.openPanel")}
-          onPress={openFullPanel}
-          style={{ flex: 1 }}
-        />
-        <Button
-          theme={theme}
-          compact
-          icon="ExternalLink"
-          label={t("agentWidget.openSessionManager")}
-          onPress={openInManager}
-        />
-        <Button
-          theme={theme}
-          compact
-          iconOnly
-          variant="ghost"
-          icon="Settings"
-          label={t("agentWidget.openSettings")}
-          onPress={openSettings}
-        />
       </View>
+
+      {/* Floating Bottom-Right Liquid-Glass Expand FAB (Web/Desktop sticky viewport pin) */}
+      {supportsStickyFloatingFab ? (
+        <View pointerEvents="box-none" style={webStickyFabContainerStyle()}>
+          <LiquidGlassExpandFab
+            theme={theme}
+            label={expandLabel}
+            onPress={onExpandPanel}
+          />
+        </View>
+      ) : null}
+
+      <AgentFullPanelModal
+        modalPanel={modalPanel}
+        theme={theme}
+        host={host}
+        layout={layout}
+        workspaceId={workspaceId}
+        agentId={agentId}
+        actions={actions}
+        onSwitchPanel={setModalPanel}
+        onCloseAll={onCloseModalAll}
+      />
     </View>
   );
 }
 
 function createAgentSwarmPopover(
   actions: AgentWidgetActions,
+  pillInstanceId: number,
 ): ComponentType<PluginButtonContentProps> {
   return function AgentSwarmPopover(props: PluginButtonContentProps) {
     if (props.context !== "agent") return null;
@@ -1647,6 +2116,7 @@ function createAgentSwarmPopover(
         layout={props.layout}
         workspaceId={props.workspaceId}
         agentId={props.agentId}
+        pillInstanceId={pillInstanceId}
         close={props.close}
         actions={actions}
       />
@@ -1660,6 +2130,7 @@ function AgentSwarmPopoverBody({
   layout,
   workspaceId,
   agentId,
+  pillInstanceId,
   close,
   actions,
 }: {
@@ -1668,88 +2139,129 @@ function AgentSwarmPopoverBody({
   layout: PluginButtonContentProps["layout"];
   workspaceId: string;
   agentId: string;
+  pillInstanceId: number;
   close(): void;
   actions: AgentWidgetActions;
 }) {
   const { t, locale } = useTranslation(messages);
   const c = theme.colors;
+  const { hub, openSwarmSidebar, openScreen, retainPillInstance } = actions;
+  const settings = useSettings(preferencesSettings);
+  const fullPanelMode = settings.status === "ready" ? settings.values.fullPanelMode : "modal";
+  const [modalPanel, setModalPanel] = useState<FullPanelKind | null>(null);
+  const modalOpen = modalPanel !== null;
   const agent = useAgent(agentId);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    return retainPillInstance(agentId, "swarm", pillInstanceId);
+  }, [agentId, modalOpen, pillInstanceId, retainPillInstance]);
+
   const swarmQuery = useAgentSwarm(host.id, agentId, true, {
     provider: agent?.provider,
     boardLimit: 20,
-    active: true,
-    hub: actions.hub,
+    active: !modalOpen,
+    hub,
   });
   const swarm = swarmQuery.data ?? null;
   const { refetch: refetchSwarm } = swarmQuery;
+  const expandLabel =
+    fullPanelMode === "modal" ? t("agentWidget.openFullModal") : t("agentWidget.openSidebar");
 
   const onManualRefresh = useCallback(() => {
-    actions.hub.invalidateCache(agentId);
+    hub.invalidateCache(agentId);
     void refetchSwarm();
-  }, [actions.hub, agentId, refetchSwarm]);
+  }, [agentId, hub, refetchSwarm]);
 
-  const openFullPanel = useCallback(() => {
+  const onExpandPanel = useCallback(() => {
+    if (fullPanelMode === "explorer") {
+      close();
+      openSwarmSidebar(workspaceId, agentId);
+      return;
+    }
+    setModalPanel("swarm");
+  }, [agentId, close, fullPanelMode, openSwarmSidebar, workspaceId]);
+
+  const onCloseModalAll = useCallback(() => {
+    setModalPanel(null);
     close();
-    actions.openPanel(workspaceId, agentId);
-  }, [actions, agentId, close, workspaceId]);
+  }, [close]);
+
   const inspectSession = useCallback(
     (sessionKey: string) => {
       close();
-      actions.openScreen({ tab: "sessions", sessionKey });
+      openScreen({ tab: "sessions", sessionKey });
     },
-    [actions, close],
+    [close, openScreen],
   );
-  const openSettings = useCallback(() => {
-    close();
-    actions.openSettings();
-  }, [actions, close]);
 
   return (
     <View
       style={{
-        width: layout.compact ? undefined : 424,
+        width: layout.compact ? undefined : 420,
         maxWidth: "100%",
-        maxHeight: layout.compact ? 520 : 580,
         backgroundColor: c.surface0,
       }}
     >
+      {/* Minimalist Top Bar */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 12,
-          paddingVertical: 9,
+          gap: 9,
+          paddingHorizontal: 14,
+          paddingVertical: 11,
           borderBottomWidth: 1,
-          borderBottomColor: c.border,
+          borderBottomColor: withAlpha(c.border, 0.72),
           backgroundColor: c.surface1,
         }}
       >
-        <ProviderLogo provider="antigravity" size={14} />
-        <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12.5, fontWeight: "700" }}>
+        <ProviderLogo provider="antigravity" size={15} />
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, fontWeight: "600" }}
+        >
           {swarm?.title || t("agentWidget.swarmPillTitle")}
         </Text>
-        <Button
-          theme={theme}
-          compact
-          iconOnly
-          variant="ghost"
-          icon="RefreshCw"
-          label={t("agentWidget.refresh")}
-          busy={swarmQuery.isFetching && !swarmQuery.isPending}
-          onPress={onManualRefresh}
-        />
+        {swarm?.active ? (
+          <Badge
+            theme={theme}
+            label={t("swarm.headSeq", {
+              seq: swarm.headSeqUnknown || swarm.headSeq == null ? "—" : swarm.headSeq,
+            })}
+            tone={swarm.headSeqUnknown || swarm.headSeq == null ? "neutral" : "accent"}
+            icon="Activity"
+          />
+        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <SidebarIconButton
+            theme={theme}
+            name="RefreshCw"
+            label={t("agentWidget.refresh")}
+            busy={swarmQuery.isFetching && !swarmQuery.isPending}
+            onPress={onManualRefresh}
+          />
+          {!supportsStickyFloatingFab ? (
+            <LiquidGlassExpandFab
+              theme={theme}
+              label={expandLabel}
+              compact
+              onPress={onExpandPanel}
+            />
+          ) : null}
+        </View>
       </View>
 
-      <ScrollView
-        style={{ flexShrink: 1 }}
-        contentContainerStyle={{ padding: 10, gap: 10 }}
-      >
+      {/* Body (no inner ScrollView — Paseo's outer popover container owns vertical scrolling) */}
+      <View style={{ padding: 12, paddingBottom: supportsStickyFloatingFab ? 56 : 14, gap: 10 }}>
         {swarmQuery.isPending && !swarm ? (
-          <View style={{ paddingVertical: 28, alignItems: "center", justifyContent: "center" }}>
+          <View style={{ paddingVertical: 32, alignItems: "center", justifyContent: "center" }}>
             <ActivityIndicator color={c.foregroundMuted} />
           </View>
-        ) : swarmQuery.isError && !swarm && !(swarmQuery.error instanceof SupersededAgentQueryError) ? (
+        ) : swarmQuery.isError &&
+          !swarm &&
+          !(swarmQuery.error instanceof SupersededAgentQueryError) ? (
           <Banner
             theme={theme}
             tone="danger"
@@ -1769,351 +2281,523 @@ function AgentSwarmPopoverBody({
             swarm={swarm}
             locale={locale}
             compact
+            hideHeader
             onInspectSession={inspectSession}
           />
         )}
-      </ScrollView>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          borderTopWidth: 1,
-          borderTopColor: c.border,
-          backgroundColor: c.surface1,
-        }}
-      >
-        <Button
-          theme={theme}
-          compact
-          variant="primary"
-          icon="PanelRight"
-          label={t("agentWidget.openPanel")}
-          onPress={openFullPanel}
-          style={{ flex: 1 }}
-        />
-        <Button
-          theme={theme}
-          compact
-          icon="ExternalLink"
-          label={t("agentWidget.openSessionManager")}
-          onPress={() => {
-            close();
-            actions.openScreen({ tab: "sessions" });
-          }}
-        />
-        <Button
-          theme={theme}
-          compact
-          iconOnly
-          variant="ghost"
-          icon="Settings"
-          label={t("agentWidget.openSettings")}
-          onPress={openSettings}
-        />
       </View>
+
+      {/* Floating Bottom-Right Liquid-Glass Expand FAB (Web/Desktop sticky viewport pin) */}
+      {supportsStickyFloatingFab ? (
+        <View pointerEvents="box-none" style={webStickyFabContainerStyle()}>
+          <LiquidGlassExpandFab
+            theme={theme}
+            label={expandLabel}
+            onPress={onExpandPanel}
+          />
+        </View>
+      ) : null}
+
+      <AgentFullPanelModal
+        modalPanel={modalPanel}
+        theme={theme}
+        host={host}
+        layout={layout}
+        workspaceId={workspaceId}
+        agentId={agentId}
+        actions={actions}
+        onSwitchPanel={setModalPanel}
+        onCloseAll={onCloseModalAll}
+      />
     </View>
   );
 }
 
-type PanelTab = "telemetry" | "swarm" | "status";
+type ContextSidebarTab = "context" | "stats" | "status";
 
-function createAgentTelemetryPanel(
+function createAgentContextSidebarPanel(
   actions: AgentWidgetActions,
 ): ComponentType<PluginAgentPanelProps> {
-  return function AgentTelemetryPanel({
-    theme,
-    host,
-    layout,
-    params,
-    agentId: deprecatedAgentId,
-  }: PluginAgentPanelProps) {
-    const { t, locale } = useTranslation(messages);
-    const c = theme.colors;
-    const agentId = params.agentId || deprecatedAgentId;
-    const agent = useAgent(agentId);
-    const [width, setWidth] = useState(0);
-    const [panelTab, setPanelTab] = useState<PanelTab>("telemetry");
+  return function AgentContextSidebarPanel(props: PluginAgentPanelProps) {
+    return <AgentContextSidebarPanelBody {...props} actions={actions} />;
+  };
+}
 
-    const telemetryQuery = useAgentTelemetry(host.id, agentId, {
-      provider: agent?.provider,
-      cwd: agent?.cwd,
-      active: true,
-      hub: actions.hub,
-    });
-    const data = telemetryQuery.data ?? null;
-    const hasSwarm = Boolean(data?.hasSwarm);
-    const swarmQuery = useAgentSwarm(host.id, agentId, hasSwarm, {
-      provider: agent?.provider,
-      boardLimit: 40,
-      active: true,
-      hub: actions.hub,
-    });
-    const swarm = swarmQuery.data ?? null;
-    const swarmVisible = hasSwarm && Boolean(swarm?.active ?? true);
+function AgentContextSidebarPanelBody({
+  theme,
+  host,
+  layout,
+  workspaceId,
+  params,
+  agentId: deprecatedAgentId,
+  actions,
+  inModal = false,
+  onSwitchPanel,
+  onBeforeNavigate,
+}: AgentSidebarPanelBodyProps) {
+  const { t, locale } = useTranslation(messages);
+  const c = theme.colors;
+  const { hub, openSwarmSidebar, openScreen, openSettings } = actions;
+  const agentId = params.agentId || deprecatedAgentId || "";
+  const agent = useAgent(agentId);
+  const resolvedWorkspaceId = workspaceId || agent?.workspaceId || "";
+  const [width, setWidth] = useState(0);
+  const [sidebarTab, setSidebarTab] = useState<ContextSidebarTab>("context");
 
-    const { refetch: refetchTelemetry } = telemetryQuery;
-    const { refetch: refetchSwarm } = swarmQuery;
+  const telemetryQuery = useAgentTelemetry(host.id, agentId, {
+    provider: agent?.provider,
+    cwd: agent?.cwd,
+    active: true,
+    hub,
+  });
+  const data = telemetryQuery.data ?? null;
+  const hasSwarm = Boolean(data?.hasSwarm);
+  const { refetch: refetchTelemetry } = telemetryQuery;
 
-    const onRefresh = useCallback(() => {
-      actions.hub.invalidateCache(agentId);
-      void refetchTelemetry();
-      if (hasSwarm) void refetchSwarm();
-    }, [actions.hub, agentId, hasSwarm, refetchSwarm, refetchTelemetry]);
+  const onRefresh = useCallback(() => {
+    hub.invalidateCache(agentId);
+    void refetchTelemetry();
+  }, [agentId, hub, refetchTelemetry]);
 
-    const onInspectSession = useCallback(
-      (sessionKey: string) => {
-        actions.openScreen({ tab: "sessions", sessionKey });
-      },
-      [actions],
-    );
+  const onOpenUsage = useCallback(() => {
+    onBeforeNavigate?.();
+    openScreen({ tab: "usage" });
+  }, [onBeforeNavigate, openScreen]);
 
-    const onOpenUsage = useCallback(() => {
-      actions.openScreen({ tab: "usage" });
-    }, [actions]);
+  const onJumpSwarm = useCallback(() => {
+    if (onSwitchPanel) {
+      onSwitchPanel("swarm");
+      return;
+    }
+    if (!resolvedWorkspaceId) return;
+    openSwarmSidebar(resolvedWorkspaceId, agentId);
+  }, [agentId, onSwitchPanel, openSwarmSidebar, resolvedWorkspaceId]);
 
-    const wide = !layout.compact && width >= 820;
-    const px = layout.compact ? 12 : 16;
-    const agyAccent = providerBrandColor("antigravity");
-    const resolvedTab: PanelTab = !swarmVisible && panelTab === "swarm" ? "telemetry" : panelTab;
+  const onOpenSettings = useCallback(() => {
+    onBeforeNavigate?.();
+    openSettings();
+  }, [onBeforeNavigate, openSettings]);
 
-    return (
+  const wide = !layout.compact && width >= 820;
+  const px = layout.compact ? 12 : 14;
+  const agyAccent = providerBrandColor("antigravity");
+  const model = data?.telemetry?.context.latestModel ?? data?.models[0] ?? agent?.model ?? null;
+  const pct = data?.telemetry?.context.usedPercent ?? data?.summary?.contextUsedPercent ?? null;
+  const isLive = data?.telemetry?.source === "live";
+
+  const tabs: ReadonlyArray<{ id: ContextSidebarTab; icon: string; label: string }> = [
+    { id: "context", icon: "Layers", label: t("agentWidget.tabContext") },
+    { id: "stats", icon: "BarChart3", label: t("agentWidget.tabStats") },
+    { id: "status", icon: "ShieldCheck", label: t("agentWidget.tabStatusShort") },
+  ];
+
+  const mainContent = (
+    <>
+      {telemetryQuery.isError &&
+      !(telemetryQuery.error instanceof SupersededAgentQueryError) ? (
+        <Banner
+          theme={theme}
+          tone="danger"
+          text={t("agentWidget.error", { message: errorText(telemetryQuery.error) })}
+          action={<Button theme={theme} compact label={t("status.retry")} onPress={onRefresh} />}
+        />
+      ) : null}
+
+      {!data?.found || !data.telemetry ? (
+        <EmptyTelemetryNotice theme={theme} text={t("agentWidget.waitingForTranscript")} />
+      ) : wide ? (
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 14 }}>
+          <View style={{ flex: 1.15, minWidth: 0 }}>
+            <SessionTelemetryCards
+              theme={theme}
+              provider={data.provider}
+              sessionKey={data.sessionKey}
+              telemetry={data.telemetry}
+              locale={locale}
+              sections={["context", "stats"]}
+              onOpenUsage={onOpenUsage}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <SessionTelemetryCards
+              theme={theme}
+              provider={data.provider}
+              sessionKey={data.sessionKey}
+              telemetry={data.telemetry}
+              locale={locale}
+              sections={["status"]}
+            />
+          </View>
+        </View>
+      ) : (
+        <SessionTelemetryCards
+          theme={theme}
+          provider={data.provider}
+          sessionKey={data.sessionKey}
+          telemetry={data.telemetry}
+          locale={locale}
+          sections={[sidebarTab]}
+          onOpenUsage={onOpenUsage}
+        />
+      )}
+    </>
+  );
+
+  return (
+    <View
+      style={inModal ? { backgroundColor: c.surface0 } : { flex: 1, backgroundColor: c.surface0 }}
+      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+    >
+      {/* Minimalist Right-Drawer / In-Chat Modal Header */}
       <View
-        style={{ flex: 1, backgroundColor: c.surface0 }}
-        onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+        style={{
+          gap: 10,
+          paddingHorizontal: px,
+          paddingVertical: 12,
+          borderBottomWidth: 1,
+          borderBottomColor: withAlpha(c.border, 0.72),
+          backgroundColor: c.surface1,
+        }}
       >
-        {/* Panel Top Bar */}
-        <View
-          style={{
-            gap: 8,
-            paddingHorizontal: px,
-            paddingVertical: 10,
-            borderBottomWidth: 1,
-            borderBottomColor: c.border,
-            backgroundColor: c.surface1,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            {data?.provider ? (
-              <ProviderLogo provider={data.provider} size={15} />
-            ) : (
-              <Icon name="Gauge" size={15} color={c.accent} />
-            )}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
+          {data?.provider ? (
+            <ProviderLogo provider={data.provider} size={16} />
+          ) : (
+            <Icon
+              icon={buildContextRingIcon(pct)}
+              size={16}
+              color={contextUsageColor(theme, pct)}
+            />
+          )}
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <Text
               numberOfLines={1}
               ellipsizeMode="tail"
-              style={{ flex: 1, minWidth: 120, color: c.foreground, fontSize: 14, fontWeight: "700" }}
+              style={{ color: c.foreground, fontSize: 13.5, fontWeight: "700" }}
             >
               {agent?.title || t("agentWidget.untitledAgent")}
             </Text>
-            <Button
-              theme={theme}
-              compact
-              icon="RefreshCw"
-              iconOnly={layout.compact}
-              label={t("agentWidget.refresh")}
-              busy={(telemetryQuery.isFetching && !telemetryQuery.isPending) || (swarmQuery.isFetching && !swarmQuery.isPending)}
-              onPress={onRefresh}
-            />
-            <Button
-              theme={theme}
-              compact
-              icon="ExternalLink"
-              label={t("agentWidget.openSessionManager")}
-              onPress={() =>
-                actions.openScreen(
-                  data?.sessionKey
-                    ? { tab: "sessions", sessionKey: data.sessionKey }
-                    : { tab: "sessions" },
-                )
-              }
-            />
-            <Button
-              theme={theme}
-              compact
-              iconOnly
-              variant="ghost"
-              icon="Settings"
-              label={t("agentWidget.openSettings")}
-              onPress={() => actions.openSettings()}
-            />
-          </View>
-
-          <SessionStatusPillBar
-            theme={theme}
-            telemetry={data?.telemetry ?? null}
-            fallbackModel={agent?.model ?? data?.models[0]}
-            locale={locale}
-          />
-
-          {/* Narrow layout tab switcher */}
-          {!wide ? (
-            <View
-              accessibilityRole="tablist"
-              style={{
-                flexDirection: "row",
-                padding: 2,
-                borderRadius: 5,
-                borderWidth: 1,
-                borderColor: c.border,
-                backgroundColor: c.surface0,
-                gap: 2,
-              }}
-            >
-              {(
-                [
-                  { id: "telemetry" as const, icon: "Layers", label: t("agentWidget.tabTelemetry") },
-                  ...(swarmVisible
-                    ? [
-                        {
-                          id: "swarm" as const,
-                          icon: "Users",
-                          label: swarm?.active
-                            ? `${t("agentWidget.tabSwarm")} (${swarm.counts.working}/${Math.max(1, swarm.counts.total - swarm.counts.killed)})`
-                            : t("agentWidget.tabSwarm"),
-                        },
-                      ]
-                    : []),
-                  { id: "status" as const, icon: "ShieldCheck", label: t("agentWidget.tabStatus") },
-                ] as const
-              ).map((item) => {
-                const selected = resolvedTab === item.id;
-                return (
-                  <Pressable
-                    key={item.id}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    onPress={() => setPanelTab(item.id)}
+            {model || data?.telemetry ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                {model ? (
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="tail"
                     style={{
-                      flex: 1,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      paddingHorizontal: 8,
-                      paddingVertical: 5,
-                      borderRadius: 4,
-                      backgroundColor: selected ? c.surface2 : "transparent",
-                      borderWidth: 1,
-                      borderColor: selected ? c.border : "transparent",
+                      color: c.foregroundMuted,
+                      fontSize: 10.5,
+                      fontFamily: "monospace",
+                      flexShrink: 1,
+                      minWidth: 0,
                     }}
                   >
-                    <Icon
-                      name={item.icon}
-                      size={12}
-                      color={selected ? (item.id === "swarm" ? agyAccent : c.foreground) : c.foregroundMuted}
+                    {model}
+                  </Text>
+                ) : null}
+                {data?.telemetry ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: isLive ? c.statusSuccess : c.foregroundMuted,
+                      }}
                     />
                     <Text
                       numberOfLines={1}
                       style={{
-                        color: selected ? c.foreground : c.foregroundMuted,
-                        fontSize: 11.5,
-                        fontWeight: selected ? "700" : "500",
+                        color: isLive ? c.statusSuccess : c.foregroundMuted,
+                        fontSize: 10,
+                        fontWeight: "600",
                       }}
                     >
-                      {item.label}
+                      {isLive ? t("ctx.sourceLive") : t("ctx.sourceHistory")}
                     </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
-        </View>
-
-        {/* Main Content */}
-        {telemetryQuery.isPending && !data ? (
-          <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-            <ActivityIndicator color={c.foregroundMuted} />
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </View>
-        ) : (
-          <ScrollView
-            style={{ flex: 1 }}
-            contentContainerStyle={{ padding: px, gap: 12 }}
-          >
-            {telemetryQuery.isError && !(telemetryQuery.error instanceof SupersededAgentQueryError) ? (
-              <Banner
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            {hasSwarm && (onSwitchPanel || resolvedWorkspaceId) ? (
+              <SidebarIconButton
                 theme={theme}
-                tone="danger"
-                text={t("agentWidget.error", { message: errorText(telemetryQuery.error) })}
-                action={<Button theme={theme} compact label={t("status.retry")} onPress={onRefresh} />}
+                name="Users"
+                iconColor={agyAccent}
+                label={t("agentWidget.switchToSwarm")}
+                onPress={onJumpSwarm}
               />
             ) : null}
+            <SidebarIconButton
+              theme={theme}
+              name="RefreshCw"
+              label={t("agentWidget.refresh")}
+              busy={telemetryQuery.isFetching && !telemetryQuery.isPending}
+              onPress={onRefresh}
+            />
+            <SidebarIconButton
+              theme={theme}
+              name="Settings"
+              label={t("agentWidget.openSettings")}
+              onPress={onOpenSettings}
+            />
+          </View>
+        </View>
 
-            {wide && swarmVisible ? (
-              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 14 }}>
-                <View style={{ flex: 1.15, minWidth: 0 }}>
-                  {data?.found && data.telemetry ? (
-                    <SessionTelemetryCards
-                      theme={theme}
-                      provider={data.provider}
-                      sessionKey={data.sessionKey}
-                      telemetry={data.telemetry}
-                      locale={locale}
-                      onOpenUsage={onOpenUsage}
-                    />
-                  ) : (
-                    <EmptyTelemetryNotice theme={theme} text={t("agentWidget.waitingForTranscript")} />
-                  )}
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  {swarmQuery.isError && !swarm && !(swarmQuery.error instanceof SupersededAgentQueryError) ? (
-                    <Banner
-                      theme={theme}
-                      tone="danger"
-                      text={t("agentWidget.swarmError", { message: errorText(swarmQuery.error) })}
-                    />
-                  ) : (
-                    <SwarmStatusCard
-                      theme={theme}
-                      swarm={swarm}
-                      locale={locale}
-                      onInspectSession={onInspectSession}
-                    />
-                  )}
-                </View>
-              </View>
-            ) : !wide && resolvedTab === "swarm" && swarmVisible ? (
-              swarmQuery.isError && !swarm && !(swarmQuery.error instanceof SupersededAgentQueryError) ? (
-                <Banner
-                  theme={theme}
-                  tone="danger"
-                  text={t("agentWidget.swarmError", { message: errorText(swarmQuery.error) })}
-                />
-              ) : (
-                <SwarmStatusCard
-                  theme={theme}
-                  swarm={swarm}
-                  locale={locale}
-                  onInspectSession={onInspectSession}
-                />
-              )
-            ) : data?.found && data.telemetry ? (
-              <SessionTelemetryCards
-                theme={theme}
-                provider={data.provider}
-                sessionKey={data.sessionKey}
-                telemetry={data.telemetry}
-                locale={locale}
-                sections={
-                  wide
-                    ? undefined
-                    : resolvedTab === "status"
-                      ? ["status"]
-                      : ["context", "stats"]
-                }
-                onOpenUsage={onOpenUsage}
-              />
-            ) : (
-              <EmptyTelemetryNotice theme={theme} text={t("agentWidget.waitingForTranscript")} />
-            )}
-          </ScrollView>
-        )}
+        {/* Sleek Segmented Pill Switcher (shown in right-drawer & modal widths < 820px) */}
+        {!wide ? (
+          <View
+            accessibilityRole="tablist"
+            style={{
+              flexDirection: "row",
+              padding: 3,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: withAlpha(c.border, 0.78),
+              backgroundColor: c.surface0,
+              gap: 3,
+            }}
+          >
+            {tabs.map((item) => {
+              const selected = sidebarTab === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
+                  onPress={() => setSidebarTab(item.id)}
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    backgroundColor: selected ? c.surface2 : "transparent",
+                    borderWidth: 1,
+                    borderColor: selected ? withAlpha(c.foreground, 0.12) : "transparent",
+                    opacity: pressed && !selected ? 0.75 : 1,
+                  })}
+                >
+                  <Icon
+                    name={item.icon}
+                    size={12}
+                    color={selected ? c.foreground : c.foregroundMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: selected ? c.foreground : c.foregroundMuted,
+                      fontSize: 11.5,
+                      fontWeight: selected ? "600" : "500",
+                    }}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
       </View>
-    );
+
+      {/* Main Content (single outer scroll owned by Modal.Content when inModal, or ScrollView in sidebar) */}
+      {telemetryQuery.isPending && !data ? (
+        <View
+          style={
+            inModal
+              ? { paddingVertical: 40, alignItems: "center", justifyContent: "center" }
+              : { flex: 1, alignItems: "center", justifyContent: "center" }
+          }
+        >
+          <ActivityIndicator color={c.foregroundMuted} />
+        </View>
+      ) : inModal ? (
+        <View style={{ padding: px, paddingBottom: 20, gap: 12 }}>{mainContent}</View>
+      ) : (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ padding: px, paddingBottom: 24, gap: 12 }}
+        >
+          {mainContent}
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+function createAgentSwarmSidebarPanel(
+  actions: AgentWidgetActions,
+): ComponentType<PluginAgentPanelProps> {
+  return function AgentSwarmSidebarPanel(props: PluginAgentPanelProps) {
+    return <AgentSwarmSidebarPanelBody {...props} actions={actions} />;
   };
+}
+
+function AgentSwarmSidebarPanelBody({
+  theme,
+  host,
+  layout,
+  workspaceId,
+  params,
+  agentId: deprecatedAgentId,
+  actions,
+  inModal = false,
+  onSwitchPanel,
+  onBeforeNavigate,
+}: AgentSidebarPanelBodyProps) {
+  const { t, locale } = useTranslation(messages);
+  const c = theme.colors;
+  const { hub, openContextSidebar, openScreen } = actions;
+  const agentId = params.agentId || deprecatedAgentId || "";
+  const agent = useAgent(agentId);
+  const resolvedWorkspaceId = workspaceId || agent?.workspaceId || "";
+
+  const swarmQuery = useAgentSwarm(host.id, agentId, true, {
+    provider: agent?.provider,
+    boardLimit: 40,
+    active: true,
+    hub,
+  });
+  const swarm = swarmQuery.data ?? null;
+  const { refetch: refetchSwarm } = swarmQuery;
+
+  const onRefresh = useCallback(() => {
+    hub.invalidateCache(agentId);
+    void refetchSwarm();
+  }, [agentId, hub, refetchSwarm]);
+
+  const onJumpContext = useCallback(() => {
+    if (onSwitchPanel) {
+      onSwitchPanel("context");
+      return;
+    }
+    if (!resolvedWorkspaceId) return;
+    openContextSidebar(resolvedWorkspaceId, agentId);
+  }, [agentId, onSwitchPanel, openContextSidebar, resolvedWorkspaceId]);
+
+  const onInspectSession = useCallback(
+    (sessionKey: string) => {
+      onBeforeNavigate?.();
+      openScreen({ tab: "sessions", sessionKey });
+    },
+    [onBeforeNavigate, openScreen],
+  );
+
+  const px = layout.compact ? 12 : 14;
+  const titleText = swarm?.title || t("swarm.title");
+  const subtitleText =
+    agent?.title && agent.title !== titleText ? agent.title : null;
+
+  const mainContent =
+    swarmQuery.isError &&
+    !swarm &&
+    !(swarmQuery.error instanceof SupersededAgentQueryError) ? (
+      <Banner
+        theme={theme}
+        tone="danger"
+        text={t("agentWidget.swarmError", { message: errorText(swarmQuery.error) })}
+        action={<Button theme={theme} compact label={t("status.retry")} onPress={onRefresh} />}
+      />
+    ) : (
+      <SwarmStatusCard
+        theme={theme}
+        swarm={swarm}
+        locale={locale}
+        hideHeader
+        onInspectSession={onInspectSession}
+      />
+    );
+
+  return (
+    <View style={inModal ? { backgroundColor: c.surface0 } : { flex: 1, backgroundColor: c.surface0 }}>
+      {/* Minimalist Right-Drawer / In-Chat Modal Swarm Header */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 9,
+          paddingHorizontal: px,
+          paddingVertical: 12,
+          borderBottomWidth: 1,
+          borderBottomColor: withAlpha(c.border, 0.72),
+          backgroundColor: c.surface1,
+        }}
+      >
+        <ProviderLogo provider="antigravity" size={16} />
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{ color: c.foreground, fontSize: 13.5, fontWeight: "700" }}
+          >
+            {titleText}
+          </Text>
+          {subtitleText ? (
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={{ color: c.foregroundMuted, fontSize: 10.5 }}
+            >
+              {subtitleText}
+            </Text>
+          ) : null}
+        </View>
+        {swarm?.active ? (
+          <Badge
+            theme={theme}
+            label={t("swarm.headSeq", {
+              seq: swarm.headSeqUnknown || swarm.headSeq == null ? "—" : swarm.headSeq,
+            })}
+            tone={swarm.headSeqUnknown || swarm.headSeq == null ? "neutral" : "accent"}
+            icon="Activity"
+          />
+        ) : null}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          {onSwitchPanel || resolvedWorkspaceId ? (
+            <SidebarIconButton
+              theme={theme}
+              icon={CONTEXT_RING_STATIC_ICON}
+              label={t("agentWidget.switchToContext")}
+              onPress={onJumpContext}
+            />
+          ) : null}
+          <SidebarIconButton
+            theme={theme}
+            name="RefreshCw"
+            label={t("agentWidget.refresh")}
+            busy={swarmQuery.isFetching && !swarmQuery.isPending}
+            onPress={onRefresh}
+          />
+        </View>
+      </View>
+
+      {/* Main Content (single outer scroll owned by Modal.Content when inModal, or ScrollView in sidebar) */}
+      {swarmQuery.isPending && !swarm ? (
+        <View
+          style={
+            inModal
+              ? { paddingVertical: 40, alignItems: "center", justifyContent: "center" }
+              : { flex: 1, alignItems: "center", justifyContent: "center" }
+          }
+        >
+          <ActivityIndicator color={c.foregroundMuted} />
+        </View>
+      ) : inModal ? (
+        <View style={{ padding: px, paddingBottom: 20, gap: 12 }}>{mainContent}</View>
+      ) : (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{ padding: px, paddingBottom: 24, gap: 12 }}
+        >
+          {mainContent}
+        </ScrollView>
+      )}
+    </View>
+  );
 }
 
 function EmptyTelemetryNotice({ theme, text }: { theme: PluginAgentPanelProps["theme"]; text: string }) {
@@ -2121,10 +2805,10 @@ function EmptyTelemetryNotice({ theme, text }: { theme: PluginAgentPanelProps["t
   return (
     <View
       style={{
-        padding: 24,
-        borderRadius: 6,
+        padding: 22,
+        borderRadius: 10,
         borderWidth: 1,
-        borderColor: c.border,
+        borderColor: withAlpha(c.border, 0.85),
         backgroundColor: c.surface1,
         alignItems: "center",
         gap: 8,

@@ -1,3 +1,4 @@
+import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { ProviderSchema } from "./usage-schema";
 
@@ -52,6 +53,9 @@ export const PaseoAgentItemSchema = z.object({
   archivedAt: nullableString,
   sessionId: nullableString,
   sessionKey: nullableString,
+  linkedSessionCount: count.default(0),
+  linkedSubagentCount: count.default(0),
+  hasSwarm: z.boolean().default(false),
   labels: z.record(z.string(), z.string()).default({}),
   background: z.boolean().default(false),
 });
@@ -100,8 +104,48 @@ export type PaseoAgentDeleteTarget = z.infer<typeof PaseoAgentDeleteTargetSchema
 export const PaseoAgentsDeleteInputSchema = z.object({
   targets: z.array(PaseoAgentDeleteTargetSchema).min(1).max(500),
   confirm: z.literal(true),
+  deleteSessions: z.boolean().default(false),
+  expectedSessionKeys: z.array(z.string().min(1)).optional(),
+  expectedRootKeysByAgent: z.record(z.string(), nullableString).optional(),
+  previewTokens: z.array(z.string().trim().min(1).max(128)).max(16).optional(),
+  operationId: z.string().trim().min(1).max(128).optional(),
+  cleanupBatchGroupId: z.string().trim().min(1).max(128).optional(),
 });
 export type PaseoAgentsDeleteInput = z.input<typeof PaseoAgentsDeleteInputSchema>;
+
+export const PaseoAgentsPreviewDeleteInputSchema = z.object({
+  agentIds: z.array(z.string().min(1)).max(500),
+});
+export type PaseoAgentsPreviewDeleteInput = z.input<typeof PaseoAgentsPreviewDeleteInputSchema>;
+
+export const PaseoAgentDeletePreviewEntrySchema = z.object({
+  linkedSessionCount: count,
+  linkedSubagentCount: count,
+  hasSwarm: z.boolean(),
+  ambiguousRoot: z.boolean().default(false),
+  rootSessionKey: nullableString.default(null),
+});
+export type PaseoAgentDeletePreviewEntry = z.infer<typeof PaseoAgentDeletePreviewEntrySchema>;
+
+export const PaseoAgentsPreviewDeleteOutputSchema = z.object({
+  uniqueSessionsCount: count,
+  uniqueSubagentCount: count,
+  swarmCount: count,
+  sessionKeys: z.array(z.string().min(1)),
+  rootSessionKeys: z.array(z.string()).default([]),
+  subagentSessionKeys: z.array(z.string()).default([]),
+  swarmIds: z.array(z.string()).default([]),
+  treesByRootKey: z.record(z.string(), z.array(z.string())).default({}),
+  previewToken: z.string().optional(),
+  byAgent: z.record(z.string(), PaseoAgentDeletePreviewEntrySchema),
+});
+export type PaseoAgentsPreviewDeleteOutput = z.infer<typeof PaseoAgentsPreviewDeleteOutputSchema>;
+
+export const paseoAgentsPreviewDeleteRpc = defineRpc({
+  name: "sm.agents.preview-delete",
+  input: PaseoAgentsPreviewDeleteInputSchema,
+  output: PaseoAgentsPreviewDeleteOutputSchema,
+});
 
 export const PaseoAgentDeleteReasonSchema = z.enum([
   "not_found",
@@ -118,12 +162,43 @@ export type PaseoAgentDeleteReason = z.infer<typeof PaseoAgentDeleteReasonSchema
 export const PaseoAgentDeleteOutcomeSchema = z.enum(["deleted", "skipped", "deferred", "failed"]);
 export type PaseoAgentDeleteOutcome = z.infer<typeof PaseoAgentDeleteOutcomeSchema>;
 
+export const PaseoAgentSessionOutcomeSchema = z.enum([
+  "deleted",
+  "embedded",
+  "partial_trash",
+  "blocked",
+  "failed",
+  "timed_out",
+  "plan_changed",
+]);
+export type PaseoAgentSessionOutcome = z.infer<typeof PaseoAgentSessionOutcomeSchema>;
+
+export const PaseoAgentSessionCleanupSchema = z.object({
+  matchedCount: count,
+  deletedCount: count,
+  embeddedCount: count.default(0),
+  blockedCount: count,
+  failedCount: count,
+  trashedAny: z.boolean().default(false),
+  partialTrash: z.boolean().default(false),
+  timedOut: z.boolean().default(false),
+  planChangedCount: count.default(0),
+  ambiguousRoot: z.boolean().default(false),
+  notFound: z.boolean().default(false),
+  invalidSessionId: z.boolean().default(false),
+  skippedReason: nullableString.default(null),
+  resolvedSessionKey: nullableString.optional(),
+  resolvedSessionKeys: z.array(z.string()).default([]),
+});
+export type PaseoAgentSessionCleanup = z.infer<typeof PaseoAgentSessionCleanupSchema>;
+
 export const PaseoAgentDeleteResultSchema = z.object({
   agentId: z.string(),
   ok: z.boolean(),
   outcome: PaseoAgentDeleteOutcomeSchema.default("failed"),
   reason: PaseoAgentDeleteReasonSchema.nullable(),
   error: nullableString,
+  sessionCleanup: PaseoAgentSessionCleanupSchema.nullable().default(null),
 });
 export type PaseoAgentDeleteResult = z.infer<typeof PaseoAgentDeleteResultSchema>;
 
@@ -137,5 +212,28 @@ export const PaseoAgentsDeleteOutputSchema = z.object({
   skippedCount: count.default(0),
   deferredCount: count.default(0),
   failedCount: count,
+  deletedSessionsCount: count.default(0),
+  blockedSessionsCount: count.default(0),
+  failedSessionsCount: count.default(0),
+  operationId: z.string().optional(),
+  sessionOutcomes: z.record(z.string(), PaseoAgentSessionOutcomeSchema).optional(),
 });
 export type PaseoAgentsDeleteOutput = z.infer<typeof PaseoAgentsDeleteOutputSchema>;
+
+export const PaseoAgentsDeleteStatusInputSchema = z.object({
+  operationId: z.string().trim().min(1).max(128),
+});
+export type PaseoAgentsDeleteStatusInput = z.input<typeof PaseoAgentsDeleteStatusInputSchema>;
+
+export const PaseoAgentsDeleteStatusOutputSchema = z.object({
+  operationId: z.string(),
+  status: z.enum(["running", "completed", "not_found"]),
+  result: PaseoAgentsDeleteOutputSchema.optional(),
+});
+export type PaseoAgentsDeleteStatusOutput = z.infer<typeof PaseoAgentsDeleteStatusOutputSchema>;
+
+export const paseoAgentsDeleteStatusRpc = defineRpc({
+  name: "sm.agents.delete-status",
+  input: PaseoAgentsDeleteStatusInputSchema,
+  output: PaseoAgentsDeleteStatusOutputSchema,
+});

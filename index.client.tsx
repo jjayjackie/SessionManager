@@ -1,6 +1,11 @@
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { AGENT_PANEL_ID, attachAgentWidgets } from "./client/agent-context-widget";
+import {
+  AGENT_PANEL_ID,
+  AGENT_SWARM_PANEL_ID,
+  CONTEXT_RING_STATIC_ICON,
+  attachAgentWidgets,
+} from "./client/agent-context-widget";
 import { SESSION_MANAGER_ICON } from "./client/icons/brands";
 import { messages } from "./client/messages";
 import { SessionManagerScreen } from "./client/screen";
@@ -26,8 +31,11 @@ function SidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 
 export default function contribute(client: PluginClientContext) {
   const agentWidgets = attachAgentWidgets(client, {
-    openPanel(workspaceId, agentId) {
-      client.openPanel(AGENT_PANEL_ID, { workspaceId, agentId });
+    openContextSidebar(workspaceId, agentId) {
+      client.openPanel(AGENT_PANEL_ID, { workspaceId, agentId, location: "explorer" });
+    },
+    openSwarmSidebar(workspaceId, agentId) {
+      client.openPanel(AGENT_SWARM_PANEL_ID, { workspaceId, agentId, location: "explorer" });
     },
     openScreen(params) {
       client.openScreen({ screenId: SCREEN, params });
@@ -42,10 +50,17 @@ export default function contribute(client: PluginClientContext) {
     client.addSidebarHeaderItem({ id: "session-manager", title: messages.message("app.sidebar"), Component: SidebarItem }),
     client.addAgentPanel({
       id: AGENT_PANEL_ID,
-      title: messages.message("agentWidget.panelTitle"),
-      icon: "Gauge",
-      locations: ["workspace", "explorer"],
-      Component: agentWidgets.TelemetryPanel,
+      title: messages.message("agentWidget.contextPanelTitle"),
+      icon: CONTEXT_RING_STATIC_ICON,
+      locations: ["explorer", "workspace"],
+      Component: agentWidgets.ContextSidebarPanel,
+    }),
+    client.addAgentPanel({
+      id: AGENT_SWARM_PANEL_ID,
+      title: messages.message("agentWidget.swarmPanelTitle"),
+      icon: "Users",
+      locations: ["explorer", "workspace"],
+      Component: agentWidgets.SwarmSidebarPanel,
     }),
     client.addSettingsScreen({
       id: SETTINGS_ID,
@@ -96,11 +111,21 @@ export default function contribute(client: PluginClientContext) {
     client.addCommandCenterItem({
       id: "open-agent-telemetry",
       title: messages.message("agentWidget.commandOpenPanel"),
-      icon: "Gauge",
+      icon: CONTEXT_RING_STATIC_ICON,
       context: "agent",
-      keywords: ["context", "window", "stats", "telemetry", "tokens", "cost", "swarm", "agy", "antigravity", "claude", "codex", "上下文", "统计", "蜂群"],
+      keywords: ["context", "window", "stats", "telemetry", "tokens", "cost", "speed", "claude", "codex", "antigravity", "agy", "上下文", "统计", "速度"],
       onSelect({ openPanel }) {
-        openPanel(AGENT_PANEL_ID);
+        openPanel(AGENT_PANEL_ID, { location: "explorer" });
+      },
+    }),
+    client.addCommandCenterItem({
+      id: "open-agent-swarm",
+      title: messages.message("agentWidget.commandOpenSwarmPanel"),
+      icon: "Users",
+      context: "agent",
+      keywords: ["swarm", "agy", "antigravity", "workers", "board", "roster", "蜂群", "协作", "成员"],
+      onSelect({ openPanel }) {
+        openPanel(AGENT_SWARM_PANEL_ID, { location: "explorer" });
       },
     }),
   ];

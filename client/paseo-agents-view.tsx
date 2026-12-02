@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useSettings, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useTranslation } from "@getpaseo/plugin/client";
+import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -15,34 +15,47 @@ import {
   type PaseoAgentControlAction,
   type PaseoAgentItem,
 } from "../shared/agents-schema";
-import type { ProviderCounts, ProviderFilter } from "../shared/schema";
-import { preferencesSettings } from "../shared/settings";
+import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
 import {
   type DeleteAgentsProgress,
   useControlPaseoAgent,
   useDeletePaseoAgents,
   usePaseoAgents,
+  usePreviewDeletePaseoAgents,
 } from "./agent-telemetry-data";
 import { ProgressMeter } from "./charts";
-import { errorText, formatAge } from "./format";
+import { errorText, formatAge, formatDateTime, formatTime } from "./format";
 import { messages } from "./messages";
 import {
   Badge,
   Banner,
   Button,
   Checkbox,
+  Divider,
+  Field,
   ProviderBar,
+  ProviderLogo,
   ProviderTag,
   SearchBox,
-  Switch,
+  SectionHeader,
+  Select,
   TelemetryDivider,
   TelemetryItem,
   TelemetryStrip,
   activeAccentColor,
+  type SelectOption,
   type Tone,
 } from "./ui";
 
 type BucketFilter = "all" | PaseoAgentBucket;
+type AgentSortKey = "updated" | "created" | "name" | "state";
+type SortDirection = "asc" | "desc";
+
+const AGENT_PAGE_SIZES = [25, 50, 100, 200] as const;
+const DEFAULT_SORT_KEY: AgentSortKey = "updated";
+const DEFAULT_SORT_DIRECTION: SortDirection = "desc";
+const DEFAULT_PAGE_SIZE = 50;
+const NO_PROJECT_KEY = "__no_project__";
 
 interface FrozenDeleteTarget {
   id: string;
@@ -50,6 +63,21 @@ interface FrozenDeleteTarget {
   cwd: string;
   resolvedProvider: PaseoAgentItem["resolvedProvider"];
   archivedAt: string;
+  sessionKey: string | null;
+  previewRootKey?: string | null;
+  linkedSessionCount: number;
+  linkedSubagentCount: number;
+  hasSwarm: boolean;
+}
+
+interface AgentProjectSummary {
+  key: string;
+  path: string;
+  name: string;
+  total: number;
+  matching: number;
+  providers: ProviderId[];
+  latestMs: number;
 }
 
 function snapshotArchivedItem(item: PaseoAgentItem): FrozenDeleteTarget | null {
@@ -61,10 +89,12 @@ function snapshotArchivedItem(item: PaseoAgentItem): FrozenDeleteTarget | null {
     cwd: item.cwd,
     resolvedProvider: item.resolvedProvider,
     archivedAt,
+    sessionKey: item.sessionKey ?? null,
+    linkedSessionCount: item.linkedSessionCount ?? 0,
+    linkedSubagentCount: item.linkedSubagentCount ?? 0,
+    hasSwarm: Boolean(item.hasSwarm),
   };
 }
-
-const AGENTS_PAGE_SIZE = 50;
 
 const BUCKET_ORDER: Record<PaseoAgentBucket, number> = {
   needs_input: 0,
@@ -79,20 +109,26 @@ function baseName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
-function bucketDotColor(theme: PluginTheme, bucket: PaseoAgentBucket): string {
-  const c = theme.colors;
-  switch (bucket) {
-    case "needs_input":
-      return c.statusWarning;
-    case "running":
-      return c.statusSuccess;
-    case "attention":
-      return c.accent;
-    case "done":
-      return c.foreground;
-    case "archived":
-      return c.foregroundMuted;
+function normalizeProjectPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed === "/" || /^[A-Za-z]:[\\/]+$/.test(trimmed)) {
+    return trimmed === "/" ? "/" : `${trimmed.slice(0, 2)}${trimmed[2]}`;
   }
+  return trimmed.replace(/[\\/]+$/, "");
+}
+
+function projectKeyForItem(item: PaseoAgentItem): string {
+  const normalized = normalizeProjectPath(item.cwd);
+  return normalized || NO_PROJECT_KEY;
+}
+
+function activityTimestamp(item: PaseoAgentItem): number {
+  return Date.parse(item.bucket === "archived" ? (item.archivedAt ?? item.updatedAt) : item.updatedAt) || 0;
+}
+
+function createdTimestamp(item: PaseoAgentItem): number {
+  return Date.parse(item.createdAt) || 0;
 }
 
 function agentBadgeSpec(item: PaseoAgentItem): {
@@ -155,10 +191,26 @@ function agentBadgeSpec(item: PaseoAgentItem): {
   }
 }
 
+function rowRailColor(theme: PluginTheme, item: PaseoAgentItem, selected: boolean): string {
+  const c = theme.colors;
+  if (selected) return c.accent;
+  switch (item.bucket) {
+    case "needs_input":
+      return c.statusWarning;
+    case "running":
+      return c.statusSuccess;
+    case "attention":
+      return item.attentionReason === "error" || item.status === "error" ? c.statusDanger : c.accent;
+    default:
+      return "transparent";
+  }
+}
+
 export interface PaseoAgentsViewProps {
   theme: PluginTheme;
   hostId: string;
-  compact: boolean;
+  mode: "compact" | "medium" | "wide";
+  extraWide?: boolean;
   openAgent?: (agentId: string) => void;
   onOpenSession?: (sessionKey: string) => void;
 }
@@ -166,28 +218,38 @@ export interface PaseoAgentsViewProps {
 export function PaseoAgentsView({
   theme,
   hostId,
-  compact,
+  mode,
+  extraWide = false,
   openAgent,
   onOpenSession,
 }: PaseoAgentsViewProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const c = theme.colors;
+  const compact = mode === "compact";
+  const wide = mode === "wide";
+  const sidebarWidth = wide ? (extraWide ? 248 : 216) : 204;
   const px = compact ? 12 : 16;
 
   const agentsQuery = usePaseoAgents(hostId, true);
   const controlMutation = useControlPaseoAgent(hostId);
   const deleteMutation = useDeletePaseoAgents(hostId);
-  const settings = useSettings(preferencesSettings);
 
   const [bucketFilter, setBucketFilter] = useState<BucketFilter>("all");
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>("all");
+  const [projectKey, setProjectKey] = useState<string | null>(null);
+  const [sortKey, setSortKey] = useState<AgentSortKey>(DEFAULT_SORT_KEY);
+  const [sortDirection, setSortDirection] = useState<SortDirection>(DEFAULT_SORT_DIRECTION);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
   const [page, setPage] = useState(0);
   const [selectedArchived, setSelectedArchived] = useState<ReadonlySet<string>>(new Set());
+  const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<{ agentId: string; action: PaseoAgentControlAction } | null>(null);
   const [deleteSnapshot, setDeleteSnapshot] = useState<readonly FrozenDeleteTarget[] | null>(null);
+  const [deleteSessions, setDeleteSessions] = useState(true);
+  const [deletePreviewRev, setDeletePreviewRev] = useState(0);
   const [deleteProgress, setDeleteProgress] = useState<DeleteAgentsProgress | null>(null);
   const scrollRef = useRef<NativeScrollView | null>(null);
 
@@ -200,6 +262,7 @@ export function PaseoAgentsView({
     done: 0,
     archived: 0,
   };
+  const accentColor = activeAccentColor(theme, providerFilter);
 
   const allArchivedItems = useMemo(
     () => allItems.filter((item) => item.bucket === "archived"),
@@ -227,6 +290,15 @@ export function PaseoAgentsView({
     return next;
   }, [allItems]);
 
+  const searchTerms = useMemo(
+    () =>
+      search
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean),
+    [search],
+  );
+
   const searchMatches = useCallback(
     (item: PaseoAgentItem, terms: readonly string[]) => {
       if (terms.length === 0) return true;
@@ -236,54 +308,170 @@ export function PaseoAgentsView({
     [],
   );
 
-  const filteredItems = useMemo(() => {
-    const terms = search
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    return allItems
-      .filter((item) => {
-        if (bucketFilter !== "all" && item.bucket !== bucketFilter) return false;
-        if (providerFilter !== "all" && item.resolvedProvider !== providerFilter) return false;
-        return searchMatches(item, terms);
-      })
-      .sort((a, b) => {
-        const bucketDiff = BUCKET_ORDER[a.bucket] - BUCKET_ORDER[b.bucket];
-        if (bucketDiff !== 0) return bucketDiff;
-        const tsA = Date.parse(a.archivedAt ?? a.updatedAt) || 0;
-        const tsB = Date.parse(b.archivedAt ?? b.updatedAt) || 0;
-        return tsB - tsA;
-      });
-  }, [allItems, bucketFilter, providerFilter, search, searchMatches]);
+  const providerScopedItems = useMemo(
+    () =>
+      providerFilter === "all"
+        ? allItems
+        : allItems.filter((item) => item.resolvedProvider === providerFilter),
+    [allItems, providerFilter],
+  );
 
-  const visibleArchivedItems = useMemo(() => {
-    const terms = search
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
-    return allArchivedItems.filter((item) => {
-      if (providerFilter !== "all" && item.resolvedProvider !== providerFilter) return false;
-      return searchMatches(item, terms);
+  // Group agents by normalized cwd for the Sessions-style left sidebar and compact project Select.
+  const projects = useMemo<AgentProjectSummary[]>(() => {
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        path: string;
+        total: number;
+        matching: number;
+        providerSet: Set<ProviderId>;
+        latestMs: number;
+      }
+    >();
+    for (const item of providerScopedItems) {
+      const normalized = normalizeProjectPath(item.cwd);
+      const key = normalized || NO_PROJECT_KEY;
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          path: normalized,
+          total: 0,
+          matching: 0,
+          providerSet: new Set<ProviderId>(),
+          latestMs: 0,
+        };
+        byKey.set(key, entry);
+      }
+      entry.total += 1;
+      if (item.resolvedProvider) entry.providerSet.add(item.resolvedProvider);
+      const ts = activityTimestamp(item);
+      if (ts > entry.latestMs) entry.latestMs = ts;
+      const matchesBucket = bucketFilter === "all" || item.bucket === bucketFilter;
+      if (matchesBucket && searchMatches(item, searchTerms)) {
+        entry.matching += 1;
+      }
+    }
+    const noProjectLabel = t("paseoAgents.noProject");
+    return [...byKey.values()]
+      .map((entry) => ({
+        key: entry.key,
+        path: entry.path,
+        name: entry.path ? baseName(entry.path) : noProjectLabel,
+        total: entry.total,
+        matching: entry.matching,
+        providers: PROVIDERS.filter((provider) => entry.providerSet.has(provider)),
+        latestMs: entry.latestMs,
+      }))
+      .sort((a, b) => {
+        if (a.key === NO_PROJECT_KEY && b.key !== NO_PROJECT_KEY) return 1;
+        if (b.key === NO_PROJECT_KEY && a.key !== NO_PROJECT_KEY) return -1;
+        if (b.latestMs !== a.latestMs) return b.latestMs - a.latestMs;
+        if (b.total !== a.total) return b.total - a.total;
+        return a.path.localeCompare(b.path);
+      });
+  }, [bucketFilter, providerScopedItems, searchMatches, searchTerms, t]);
+
+  const effectiveProjectKey = useMemo(
+    () => (projectKey && projects.some((project) => project.key === projectKey) ? projectKey : null),
+    [projectKey, projects],
+  );
+
+  // Scoped items ignoring bucket filter: drives live per-state dropdown counts and matching archived selection.
+  const itemsIgnoringBucket = useMemo(
+    () =>
+      providerScopedItems.filter((item) => {
+        if (effectiveProjectKey && projectKeyForItem(item) !== effectiveProjectKey) return false;
+        return searchMatches(item, searchTerms);
+      }),
+    [effectiveProjectKey, providerScopedItems, searchMatches, searchTerms],
+  );
+
+  const scopedBucketCounts = useMemo(() => {
+    const next: Record<BucketFilter, number> = {
+      all: 0,
+      needs_input: 0,
+      running: 0,
+      attention: 0,
+      done: 0,
+      archived: 0,
+    };
+    for (const item of itemsIgnoringBucket) {
+      next.all += 1;
+      next[item.bucket] += 1;
+    }
+    return next;
+  }, [itemsIgnoringBucket]);
+
+  const filteredItems = useMemo(() => {
+    const untitledLabel = t("paseoAgents.untitled");
+    const dir = sortDirection === "asc" ? 1 : -1;
+    const list =
+      bucketFilter === "all"
+        ? [...itemsIgnoringBucket]
+        : itemsIgnoringBucket.filter((item) => item.bucket === bucketFilter);
+
+    return list.sort((a, b) => {
+      let diff = 0;
+      switch (sortKey) {
+        case "updated":
+          diff = (activityTimestamp(a) - activityTimestamp(b)) * dir;
+          break;
+        case "created":
+          diff = (createdTimestamp(a) - createdTimestamp(b)) * dir;
+          break;
+        case "name": {
+          const nameA = a.title?.trim() || untitledLabel;
+          const nameB = b.title?.trim() || untitledLabel;
+          diff = nameA.localeCompare(nameB, locale, { numeric: true, sensitivity: "base" }) * dir;
+          break;
+        }
+        case "state": {
+          const orderDiff = BUCKET_ORDER[a.bucket] - BUCKET_ORDER[b.bucket];
+          diff = sortDirection === "desc" ? orderDiff : -orderDiff;
+          break;
+        }
+      }
+      if (diff !== 0) return diff;
+      const tsDiff = activityTimestamp(b) - activityTimestamp(a);
+      if (tsDiff !== 0) return tsDiff;
+      const bucketDiff = BUCKET_ORDER[a.bucket] - BUCKET_ORDER[b.bucket];
+      if (bucketDiff !== 0) return bucketDiff;
+      return a.id.localeCompare(b.id);
     });
-  }, [allArchivedItems, providerFilter, search, searchMatches]);
+  }, [bucketFilter, itemsIgnoringBucket, locale, sortDirection, sortKey, t]);
+
+  const visibleArchivedItems = useMemo(
+    () => itemsIgnoringBucket.filter((item) => item.bucket === "archived"),
+    [itemsIgnoringBucket],
+  );
 
   const allVisibleArchivedSelected = useMemo(() => {
     if (visibleArchivedItems.length === 0) return false;
     return visibleArchivedItems.every((item) => effectiveSelected.has(item.id));
   }, [effectiveSelected, visibleArchivedItems]);
 
-  const someVisibleArchivedSelected = useMemo(() => {
-    if (visibleArchivedItems.length === 0) return false;
-    return visibleArchivedItems.some((item) => effectiveSelected.has(item.id));
-  }, [effectiveSelected, visibleArchivedItems]);
-
-  const pages = Math.max(1, Math.ceil(filteredItems.length / AGENTS_PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
   const safePage = Math.min(page, pages - 1);
   const pageItems = useMemo(
-    () => filteredItems.slice(safePage * AGENTS_PAGE_SIZE, (safePage + 1) * AGENTS_PAGE_SIZE),
-    [filteredItems, safePage],
+    () => filteredItems.slice(safePage * pageSize, (safePage + 1) * pageSize),
+    [filteredItems, pageSize, safePage],
   );
-  const listRenderKey = `${hostId}:${bucketFilter}:${providerFilter}:${safePage}`;
+
+  const pageArchivedItems = useMemo(
+    () => pageItems.filter((item) => item.bucket === "archived"),
+    [pageItems],
+  );
+  const selectedOnPageCount = useMemo(
+    () => pageArchivedItems.filter((item) => effectiveSelected.has(item.id)).length,
+    [effectiveSelected, pageArchivedItems],
+  );
+  const allPageArchivedSelected =
+    pageArchivedItems.length > 0 && selectedOnPageCount === pageArchivedItems.length;
+  const somePageArchivedSelected = selectedOnPageCount > 0 && !allPageArchivedSelected;
+
+  const listRenderKey = `${hostId}:${providerFilter}:${effectiveProjectKey ?? ""}:${bucketFilter}:${sortKey}:${sortDirection}:${pageSize}:${safePage}`;
 
   useEffect(() => {
     if (listRenderKey || search) {
@@ -298,6 +486,50 @@ export function PaseoAgentsView({
       codex: t("provider.codex"),
       antigravity: t("provider.antigravity"),
     }),
+    [t],
+  );
+
+  const projectOptions = useMemo<SelectOption<string>[]>(
+    () => [
+      { value: "", label: t("projects.all") },
+      ...projects.map((project) => ({
+        value: project.key,
+        label: project.name,
+        hint: project.path || undefined,
+      })),
+    ],
+    [projects, t],
+  );
+
+  const stateOptions = useMemo<SelectOption<BucketFilter>[]>(
+    () =>
+      (["all", ...PASEO_AGENT_BUCKETS] as readonly BucketFilter[]).map((bucket) => {
+        const baseLabel = bucket === "all" ? t("paseoAgents.filterAll") : t(`paseoAgents.state.${bucket}`);
+        return {
+          value: bucket,
+          label: `${baseLabel} (${scopedBucketCounts[bucket]})`,
+        };
+      }),
+    [scopedBucketCounts, t],
+  );
+
+  const stateDisplayValue =
+    bucketFilter === "all"
+      ? t("paseoAgents.filterAll")
+      : `${t(`paseoAgents.state.${bucketFilter}`)} (${scopedBucketCounts[bucketFilter]})`;
+
+  const sortOptions = useMemo<SelectOption<AgentSortKey>[]>(
+    () => [
+      { value: "updated", label: t("paseoAgents.sort.updated") },
+      { value: "created", label: t("paseoAgents.sort.created") },
+      { value: "name", label: t("paseoAgents.sort.name") },
+      { value: "state", label: t("paseoAgents.sort.state") },
+    ],
+    [t],
+  );
+
+  const pageSizeOptions = useMemo<SelectOption<string>[]>(
+    () => AGENT_PAGE_SIZES.map((size) => ({ value: String(size), label: t("filter.pageSize", { count: size }) })),
     [t],
   );
 
@@ -316,18 +548,53 @@ export function PaseoAgentsView({
 
   const changeProvider = useCallback((next: ProviderFilter) => {
     setProviderFilter(next);
+    setProjectKey(null);
     setPage(0);
+  }, []);
+
+  const changeProject = useCallback((next: string | null) => {
+    setProjectKey(next);
+    setPage(0);
+  }, []);
+
+  const changeSortKey = useCallback((next: AgentSortKey) => {
+    setSortKey(next);
+    setPage(0);
+  }, []);
+
+  const toggleSortDirection = useCallback(() => {
+    setSortDirection((current) => (current === "desc" ? "asc" : "desc"));
+    setPage(0);
+  }, []);
+
+  const changePageSize = useCallback((raw: string) => {
+    const parsed = Number(raw);
+    if ((AGENT_PAGE_SIZES as readonly number[]).includes(parsed)) {
+      setPageSize(parsed);
+      setPage(0);
+    }
   }, []);
 
   const resetFilters = useCallback(() => {
     setBucketFilter("all");
     setProviderFilter("all");
+    setProjectKey(null);
+    setSortKey(DEFAULT_SORT_KEY);
+    setSortDirection(DEFAULT_SORT_DIRECTION);
+    setPageSize(DEFAULT_PAGE_SIZE);
     setSearch("");
     setSearchResetToken((token) => token + 1);
     setPage(0);
   }, []);
 
-  const hasActiveFilters = bucketFilter !== "all" || providerFilter !== "all" || Boolean(search);
+  const hasActiveFilters =
+    bucketFilter !== "all" ||
+    providerFilter !== "all" ||
+    Boolean(effectiveProjectKey) ||
+    Boolean(search.trim()) ||
+    sortKey !== DEFAULT_SORT_KEY ||
+    sortDirection !== DEFAULT_SORT_DIRECTION ||
+    pageSize !== DEFAULT_PAGE_SIZE;
 
   const toggleArchivedSelect = useCallback((agentId: string) => {
     setSelectedArchived((current) => {
@@ -337,6 +604,19 @@ export function PaseoAgentsView({
       return next;
     });
   }, []);
+
+  const toggleSelectPageArchived = useCallback(() => {
+    if (pageArchivedItems.length === 0) return;
+    setSelectedArchived((current) => {
+      const next = new Set(current);
+      const allSelected = pageArchivedItems.every((item) => next.has(item.id));
+      for (const item of pageArchivedItems) {
+        if (allSelected) next.delete(item.id);
+        else next.add(item.id);
+      }
+      return next;
+    });
+  }, [pageArchivedItems]);
 
   const toggleSelectAllArchived = useCallback(() => {
     if (visibleArchivedItems.length === 0) return;
@@ -353,6 +633,10 @@ export function PaseoAgentsView({
       return next;
     });
   }, [allVisibleArchivedSelected, bucketFilter, visibleArchivedItems]);
+
+  const clearArchivedSelection = useCallback(() => {
+    setSelectedArchived(new Set());
+  }, []);
 
   const runControl = useCallback(
     async (agentId: string, action: PaseoAgentControlAction) => {
@@ -387,14 +671,40 @@ export function PaseoAgentsView({
     return map;
   }, [allItems]);
 
+  const activeItem = useMemo(
+    () => (activeAgentId ? (liveItemsById.get(activeAgentId) ?? null) : null),
+    [activeAgentId, liveItemsById],
+  );
+
+  useEffect(() => {
+    if (activeAgentId && agentsQuery.data && !liveItemsById.has(activeAgentId)) {
+      setActiveAgentId(null);
+    }
+  }, [activeAgentId, agentsQuery.data, liveItemsById]);
+
+  const selectAgent = useCallback((agentId: string) => {
+    setActiveAgentId(agentId);
+  }, []);
+
+  const toggleDeleteSessions = useCallback(() => {
+    setDeleteSessions((current) => {
+      const next = !current;
+      if (next) setDeletePreviewRev((rev) => rev + 1);
+      return next;
+    });
+  }, []);
+
   const requestDeleteSingle = useCallback(
     (agentId: string) => {
       const match = allArchivedItems.find((item) => item.id === agentId);
       const snap = match ? snapshotArchivedItem(match) : null;
       if (!snap) return;
+      if (!wide) setActiveAgentId(null);
+      setDeleteSessions(true);
+      setDeletePreviewRev((rev) => rev + 1);
       setDeleteSnapshot([snap]);
     },
-    [allArchivedItems],
+    [allArchivedItems, wide],
   );
 
   const requestDeleteSelected = useCallback(() => {
@@ -403,16 +713,11 @@ export function PaseoAgentsView({
       .map(snapshotArchivedItem)
       .filter((item): item is FrozenDeleteTarget => item !== null);
     if (targets.length === 0) return;
+    if (!wide) setActiveAgentId(null);
+    setDeleteSessions(true);
+    setDeletePreviewRev((rev) => rev + 1);
     setDeleteSnapshot(targets);
-  }, [allArchivedItems, effectiveSelected]);
-
-  const requestPurgeAllArchived = useCallback(() => {
-    const targets = allArchivedItems
-      .map(snapshotArchivedItem)
-      .filter((item): item is FrozenDeleteTarget => item !== null);
-    if (targets.length === 0) return;
-    setDeleteSnapshot(targets);
-  }, [allArchivedItems]);
+  }, [allArchivedItems, effectiveSelected, wide]);
 
   // Freeze target set at dialog open: on 5s refreshes ONLY prune ineligible targets, NEVER add newly archived agents.
   const { confirmTargets, prunedCount } = useMemo(() => {
@@ -436,27 +741,104 @@ export function PaseoAgentsView({
     return { confirmTargets: eligible, prunedCount: pruned };
   }, [deleteSnapshot, liveItemsById]);
 
+  const confirmTargetIds = useMemo(
+    () => confirmTargets.map((item) => item.id),
+    [confirmTargets],
+  );
+
+  const previewEnabled =
+    Boolean(deleteSnapshot) &&
+    deleteSessions &&
+    confirmTargetIds.length > 0 &&
+    !deleteMutation.isPending;
+
+  const previewQuery = usePreviewDeletePaseoAgents(
+    hostId,
+    confirmTargetIds,
+    previewEnabled,
+    deletePreviewRev,
+  );
+
+  const deleteTreeSummary = useMemo(() => {
+    if (previewQuery.data) {
+      let ambiguousCount = 0;
+      for (const entry of Object.values(previewQuery.data.byAgent)) {
+        if (entry.ambiguousRoot) ambiguousCount += 1;
+      }
+      return {
+        sessions: previewQuery.data.uniqueSessionsCount,
+        subagents: previewQuery.data.uniqueSubagentCount,
+        swarms: previewQuery.data.swarmCount,
+        ambiguousCount,
+        fromServer: true,
+      };
+    }
+    let sessions = 0;
+    let subagents = 0;
+    let swarms = 0;
+    for (const target of confirmTargets) {
+      sessions += target.linkedSessionCount;
+      subagents += target.linkedSubagentCount;
+      if (target.hasSwarm) swarms += 1;
+    }
+    return { sessions, subagents, swarms, ambiguousCount: 0, fromServer: false };
+  }, [confirmTargets, previewQuery.data]);
+
   const runPermanentDelete = useCallback(async () => {
     if (confirmTargets.length === 0) {
       setDeleteSnapshot(null);
       return;
     }
+    if (
+      deleteSessions &&
+      (previewQuery.isPending || previewQuery.isFetching || previewQuery.isError || !previewQuery.data)
+    ) {
+      return;
+    }
+    const previewData = deleteSessions ? (previewQuery.data ?? null) : null;
+    const previewByAgent = previewData?.byAgent ?? null;
+    const frozenRunTargets: FrozenDeleteTarget[] = confirmTargets.map((item) => ({
+      ...item,
+      previewRootKey: previewByAgent
+        ? (Object.prototype.hasOwnProperty.call(previewByAgent, item.id)
+            ? (previewByAgent[item.id]?.rootSessionKey ?? null)
+            : null)
+        : item.sessionKey,
+    }));
+    const previewTokens =
+      previewData && previewData.previewTokens.length > 0 ? previewData.previewTokens : undefined;
+    const expectedRootKeysByAgent: Record<string, string | null> | undefined =
+      previewData && !previewTokens
+        ? Object.fromEntries(
+            frozenRunTargets.map((item) => [item.id, item.previewRootKey ?? null]),
+          )
+        : undefined;
     setDeleteProgress({
-      total: confirmTargets.length,
+      total: frozenRunTargets.length,
       completed: 0,
       deleted: 0,
       skipped: 0,
       deferred: 0,
       failed: 0,
       batchIndex: 1,
-      totalBatches: Math.max(1, Math.ceil(confirmTargets.length / 8)),
+      totalBatches: Math.max(1, Math.ceil(frozenRunTargets.length / 8)),
     });
     try {
       const res = await deleteMutation.mutateAsync({
-        targets: confirmTargets.map((item) => ({
+        targets: frozenRunTargets.map((item) => ({
           id: item.id,
           expectedArchivedAt: item.archivedAt,
         })),
+        deleteSessions,
+        ...(previewTokens
+          ? { previewTokens }
+          : previewData
+            ? {
+                expectedSessionKeys: previewData.sessionKeys,
+                treesByRootKey: previewData.treesByRootKey,
+                expectedRootKeysByAgent,
+              }
+            : {}),
         onProgress: setDeleteProgress,
       });
       const deletedSet = new Set(
@@ -468,20 +850,161 @@ export function PaseoAgentsView({
           for (const id of deletedSet) next.delete(id);
           return next;
         });
+        setActiveAgentId((current) => (current && deletedSet.has(current) ? null : current));
       }
       // Exact partition invariant: deletedCount + skippedCount + deferredCount + failedCount === results.length
       const deleted = res.deletedCount;
       const skipped = res.skippedCount;
       const deferred = res.deferredCount;
       const hardFailed = res.failedCount;
+      const deletedSessions = res.deletedSessionsCount;
+      const blockedSessions = res.blockedSessionsCount;
+      const failedSessions = res.failedSessionsCount;
+      const targetById = new Map(frozenRunTargets.map((target) => [target.id, target]));
+      const outcomesMap = res.sessionOutcomes ?? null;
+      const outcomeEntries = outcomesMap ? Object.values(outcomesMap) : null;
+      let partialTrashCount = 0;
+      let timedOutCount = 0;
+      let unkeyedPlanChanged = 0;
+      let ambiguousRootSessions = 0;
+      let notFoundSessions = 0;
+      let invalidSessionIds = 0;
+      if (deleteSessions) {
+        for (const entry of res.results) {
+          if (!(entry.ok || entry.outcome === "deleted")) continue;
+          const sc = entry.sessionCleanup;
+          if (!sc) continue;
+          const reason = sc.skippedReason;
+          const target = targetById.get(entry.agentId);
+          const previewEntry =
+            previewByAgent && Object.prototype.hasOwnProperty.call(previewByAgent, entry.agentId)
+              ? previewByAgent[entry.agentId]
+              : undefined;
+          // Exact per-agent root key for cross-batch not_found suppression:
+          // never suppress not_found when a different root sharing the same sessionId was deleted.
+          const exactRootKey =
+            previewEntry !== undefined
+              ? (target?.previewRootKey ??
+                (previewEntry.linkedSessionCount > 0 && !previewEntry.ambiguousRoot
+                  ? (sc.resolvedSessionKey ?? null)
+                  : null))
+              : (sc.resolvedSessionKey ?? target?.previewRootKey ?? null);
+
+          const alreadyCleanedInMerged =
+            outcomesMap !== null &&
+            exactRootKey !== null &&
+            Object.prototype.hasOwnProperty.call(outcomesMap, exactRootKey) &&
+            (outcomesMap[exactRootKey] === "deleted" ||
+              outcomesMap[exactRootKey] === "embedded");
+
+          const agentKeys = new Set<string>();
+          if (sc.resolvedSessionKey) agentKeys.add(sc.resolvedSessionKey);
+          for (const key of sc.resolvedSessionKeys ?? []) {
+            if (key) agentKeys.add(key);
+          }
+          if (exactRootKey) agentKeys.add(exactRootKey);
+          const anyKeyTrackedInOutcomes =
+            outcomesMap !== null &&
+            [...agentKeys].some((key) => Object.prototype.hasOwnProperty.call(outcomesMap, key));
+
+          if (sc.partialTrash || reason === "partial_trash") {
+            partialTrashCount += 1;
+          }
+          if (sc.timedOut || reason === "timeout_budget") {
+            timedOutCount += 1;
+          }
+          if (!anyKeyTrackedInOutcomes) {
+            if (sc.planChangedCount > 0) {
+              unkeyedPlanChanged += sc.planChangedCount;
+            } else if (reason === "plan_changed") {
+              unkeyedPlanChanged += 1;
+            }
+          }
+          if (sc.ambiguousRoot || reason === "ambiguous_root") {
+            ambiguousRootSessions += 1;
+          }
+          if ((sc.notFound || reason === "not_found") && !alreadyCleanedInMerged) {
+            notFoundSessions += 1;
+          }
+          if (sc.invalidSessionId || reason === "invalid_session_id") {
+            invalidSessionIds += 1;
+          }
+        }
+      }
+      const dedupedPlanChanged = outcomeEntries
+        ? outcomeEntries.filter((outcome) => outcome === "plan_changed").length
+        : 0;
+      const effectivePlanChanged = dedupedPlanChanged + unkeyedPlanChanged;
+      const hasPartialTrash =
+        deleteSessions &&
+        (partialTrashCount > 0 ||
+          Boolean(outcomeEntries?.some((outcome) => outcome === "partial_trash")) ||
+          (deletedSessions === 0 &&
+            res.results.some(
+              (entry) =>
+                (entry.ok || entry.outcome === "deleted") && Boolean(entry.sessionCleanup?.trashedAny),
+            )));
+      const hasSessionTimeout =
+        deleteSessions &&
+        (timedOutCount > 0 || Boolean(outcomeEntries?.some((outcome) => outcome === "timed_out")));
       const firstIssue = res.results.find((entry) => !entry.ok);
       const reasonHint = firstIssue?.reason
         ? ` (${t(`paseoAgents.deleteReason.${firstIssue.reason}`)})`
         : "";
 
+      const activeBlockedFromOutcomes = outcomeEntries
+        ? outcomeEntries.filter((outcome) => outcome === "blocked").length
+        : 0;
+      const activeBlockedSessions = outcomeEntries
+        ? Math.max(activeBlockedFromOutcomes, blockedSessions - effectivePlanChanged)
+        : Math.max(0, blockedSessions - effectivePlanChanged);
+
+      const sessionParts: string[] = [];
+      if (deletedSessions > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsTrashed", { count: deletedSessions }));
+      }
+      if (hasPartialTrash) {
+        sessionParts.push(t("paseoAgents.toast.sessionsPartialTrash"));
+      }
+      if (activeBlockedSessions > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsBlocked", { count: activeBlockedSessions }));
+      }
+      if (effectivePlanChanged > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsPlanChanged", { count: effectivePlanChanged }));
+      }
+      if (ambiguousRootSessions > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsAmbiguousRoot", { count: ambiguousRootSessions }));
+      }
+      if (notFoundSessions > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsNotFound", { count: notFoundSessions }));
+      }
+      if (invalidSessionIds > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsInvalidId", { count: invalidSessionIds }));
+      }
+      if (failedSessions > 0) {
+        sessionParts.push(t("paseoAgents.toast.sessionsFailed", { count: failedSessions }));
+      }
+      if (hasSessionTimeout) {
+        sessionParts.push(t("paseoAgents.toast.sessionsTimeout"));
+      }
+      const sessionNote =
+        sessionParts.length > 0
+          ? ` ${t("paseoAgents.toast.sessionSummary", { summary: sessionParts.join(" · ") })}`
+          : "";
+      const hasSessionIssues =
+        activeBlockedSessions > 0 ||
+        failedSessions > 0 ||
+        hasPartialTrash ||
+        effectivePlanChanged > 0 ||
+        ambiguousRootSessions > 0 ||
+        notFoundSessions > 0 ||
+        invalidSessionIds > 0 ||
+        hasSessionTimeout;
+
       if (deleted > 0 && skipped === 0 && deferred === 0 && hardFailed === 0) {
-        toast.show(t("paseoAgents.toast.deleted", { count: deleted }), {
-          variant: "success",
+        toast.show(`${t("paseoAgents.toast.deleted", { count: deleted })}${sessionNote}`, {
+          variant: hasSessionIssues ? "warning" : "success",
+          durationMs: hasSessionIssues ? 6500 : undefined,
         });
       } else if (deferred > 0) {
         if (deleted === 0 && skipped === 0 && hardFailed === 0) {
@@ -496,7 +1019,7 @@ export function PaseoAgentsView({
           parts.push(t("paseoAgents.toast.partDeferred", { count: deferred }));
           if (hardFailed > 0) parts.push(t("paseoAgents.toast.partFailed", { count: hardFailed }));
           toast.show(
-            `${t("paseoAgents.toast.deleteWithDeferred", { summary: parts.join(" · ") })}${reasonHint}`,
+            `${t("paseoAgents.toast.deleteWithDeferred", { summary: parts.join(" · ") })}${reasonHint}${sessionNote}`,
             { variant: "warning", durationMs: 7000 },
           );
         }
@@ -517,7 +1040,7 @@ export function PaseoAgentsView({
                   ok: deleted,
                   failed: hardFailed,
                 });
-        toast.show(`${message}${reasonHint}`, { variant: "warning", durationMs: 6000 });
+        toast.show(`${message}${reasonHint}${sessionNote}`, { variant: "warning", durationMs: 6500 });
       } else if (skipped > 0 && hardFailed === 0) {
         toast.show(
           `${t("paseoAgents.toast.deleteAllSkipped", { skipped })}${reasonHint}`,
@@ -535,7 +1058,17 @@ export function PaseoAgentsView({
       setDeleteProgress(null);
       setDeleteSnapshot(null);
     }
-  }, [confirmTargets, deleteMutation, t, toast]);
+  }, [
+    confirmTargets,
+    deleteMutation,
+    deleteSessions,
+    previewQuery.data,
+    previewQuery.isError,
+    previewQuery.isFetching,
+    previewQuery.isPending,
+    t,
+    toast,
+  ]);
 
   const pager =
     pages > 1 ? (
@@ -564,12 +1097,63 @@ export function PaseoAgentsView({
       </View>
     ) : null;
 
-  const contextBarEnabled = settings.status === "ready" ? settings.values.showAgentContextBar : true;
+  const pageIndicator =
+    filteredItems.length > 0 ? (
+      pages > 1 ? (
+        pager
+      ) : (
+        <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          {t("list.page", { page: 1, pages: 1 })}
+        </Text>
+      )
+    ) : null;
+
   const globalBusy = deleteMutation.isPending;
+  const previewBusy =
+    deleteSessions &&
+    !globalBusy &&
+    confirmTargets.length > 0 &&
+    (previewQuery.isPending || previewQuery.isFetching);
+  const previewFailed =
+    deleteSessions &&
+    !globalBusy &&
+    confirmTargets.length > 0 &&
+    previewQuery.isError;
+  const confirmDeleteDisabled =
+    confirmTargets.length === 0 ||
+    previewBusy ||
+    previewFailed ||
+    (deleteSessions && !globalBusy && !previewQuery.data);
+  const reserveCheckboxSlot = !compact || pageArchivedItems.length > 0;
+
+  const handleOpenSession = useMemo(
+    () =>
+      onOpenSession
+        ? (sessionKey: string) => {
+            if (!wide) setActiveAgentId(null);
+            onOpenSession(sessionKey);
+          }
+        : undefined,
+    [onOpenSession, wide],
+  );
+
+  const detailPane = (
+    <AgentDetailPane
+      theme={theme}
+      item={activeItem}
+      locale={locale}
+      busyAction={activeItem && busyAction?.agentId === activeItem.id ? busyAction.action : null}
+      deleting={globalBusy}
+      openAgent={openAgent}
+      onOpenSession={handleOpenSession}
+      onControl={runControl}
+      onDeletePermanent={requestDeleteSingle}
+    />
+  );
 
   return (
-    <View style={{ flex: 1, minHeight: 0 }}>
-      {/* Band 2: 5-State Telemetry Strip + Inline Composer Context Bar Toggle */}
+    <View style={{ flex: 1, minHeight: 0, backgroundColor: c.surface0 }}>
+      {/* Band 1: 5-State Industrial Telemetry Strip (matching Sessions) */}
       <TelemetryStrip theme={theme} compact={compact}>
         <TelemetryItem
           theme={theme}
@@ -601,28 +1185,14 @@ export function PaseoAgentsView({
           valueColor={counts.archived > 0 ? c.foregroundMuted : undefined}
         />
         <View style={{ flex: 1 }} />
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
-            {t("paseoAgents.contextBarToggle")}
+        {agentsQuery.data?.fetchedAt ? (
+          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+            {t("status.updated", { time: formatTime(agentsQuery.data.fetchedAt, locale) })}
           </Text>
-          <Switch
-            theme={theme}
-            value={contextBarEnabled}
-            disabled={settings.status !== "ready" || settings.saving}
-            busy={settings.saving}
-            label={t("paseoAgents.contextBarToggle")}
-            onValueChange={(next) => {
-              if (settings.status !== "ready") return;
-              void settings.save(
-                { ...settings.values, showAgentContextBar: next },
-                settings.revision,
-              );
-            }}
-          />
-        </View>
+        ) : null}
       </TelemetryStrip>
 
-      {/* Band 3: Interactive 5-State Filter Bar + Provider Filter + Search + Archived Danger Bar */}
+      {/* Band 2: Provider Switcher + Search & Compact Filter / Archived-Ops Bar (matching Sessions) */}
       <View
         style={{
           gap: 8,
@@ -633,86 +1203,7 @@ export function PaseoAgentsView({
           backgroundColor: c.surface0,
         }}
       >
-        {/* Row 1: 5-State Filter Tabs */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={{ flexGrow: 0 }}
-          contentContainerStyle={{ alignItems: "center", gap: 6 }}
-        >
-          <View
-            accessibilityRole="tablist"
-            style={{
-              flexDirection: "row",
-              padding: 2,
-              borderRadius: 5,
-              borderWidth: 1,
-              borderColor: c.border,
-              backgroundColor: c.surface1,
-              gap: 2,
-            }}
-          >
-            {(["all", ...PASEO_AGENT_BUCKETS] as readonly BucketFilter[]).map((bucket) => {
-              const selected = bucketFilter === bucket;
-              const bucketCount = bucket === "all" ? counts.total : counts[bucket];
-              const dot = bucket === "all" ? null : bucketDotColor(theme, bucket);
-              return (
-                <Pressable
-                  key={bucket}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected }}
-                  onPress={() => changeBucket(bucket)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    borderRadius: 4,
-                    backgroundColor: selected ? c.surface2 : pressed ? c.surface0 : "transparent",
-                    borderWidth: 1,
-                    borderColor: selected ? c.border : "transparent",
-                    borderBottomWidth: selected ? 2 : 1,
-                    borderBottomColor: selected ? (dot ?? c.foreground) : "transparent",
-                    opacity: !selected && bucketCount === 0 && bucket !== "all" ? 0.55 : 1,
-                  })}
-                >
-                  {dot ? (
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 3,
-                        backgroundColor: dot,
-                      }}
-                    />
-                  ) : null}
-                  <Text
-                    style={{
-                      color: selected ? c.foreground : c.foregroundMuted,
-                      fontSize: 12,
-                      fontWeight: selected ? "700" : "500",
-                    }}
-                  >
-                    {bucket === "all" ? t("paseoAgents.filterAll") : t(`paseoAgents.state.${bucket}`)}
-                  </Text>
-                  <Text
-                    style={{
-                      color: selected ? c.foreground : c.foregroundMuted,
-                      fontSize: 11,
-                      fontFamily: "monospace",
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {bucketCount}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </ScrollView>
-
-        {/* Row 2: Provider Switcher + Search Box + Reset */}
+        {/* Row 1: Provider Bar + Search Box */}
         <View
           style={{
             flexDirection: compact ? "column" : "row",
@@ -735,8 +1226,98 @@ export function PaseoAgentsView({
             clearLabel={t("toolbar.clearSearch")}
             resetToken={searchResetToken}
             onCommit={commitSearch}
-            accentColor={activeAccentColor(theme, providerFilter)}
+            accentColor={accentColor}
           />
+        </View>
+
+        {/* Row 2: Compact Horizontal Filter Dropdowns & Archived Bulk Actions */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: 6, alignItems: "center" }}
+          style={{ flexGrow: 0 }}
+        >
+          {compact ? (
+            <Select
+              theme={theme}
+              compact
+              label={t("filter.project")}
+              value={effectiveProjectKey ?? ""}
+              options={projectOptions}
+              highlighted={Boolean(effectiveProjectKey)}
+              accentColor={accentColor}
+              onChange={(value) => changeProject(value || null)}
+            />
+          ) : null}
+          <Select
+            theme={theme}
+            compact
+            label={t("filter.state")}
+            value={bucketFilter}
+            displayValue={stateDisplayValue}
+            options={stateOptions}
+            highlighted={bucketFilter !== "all"}
+            accentColor={accentColor}
+            onChange={changeBucket}
+          />
+          <Select
+            theme={theme}
+            compact
+            label={t("filter.sort")}
+            value={sortKey}
+            options={sortOptions}
+            accentColor={accentColor}
+            onChange={changeSortKey}
+          />
+          <Button
+            theme={theme}
+            compact
+            iconOnly
+            icon={sortDirection === "desc" ? "ArrowDownWideNarrow" : "ArrowUpNarrowWide"}
+            label={sortDirection === "desc" ? t("filter.descending") : t("filter.ascending")}
+            onPress={toggleSortDirection}
+          />
+          <Select
+            theme={theme}
+            compact
+            label={t("filter.perPage")}
+            value={String(pageSize)}
+            options={pageSizeOptions}
+            accentColor={accentColor}
+            onChange={changePageSize}
+          />
+          {counts.archived > 0 ? (
+            <>
+              <View style={{ width: 1, height: 16, backgroundColor: c.border, marginHorizontal: 2 }} />
+              {visibleArchivedItems.length > 0 ? (
+                <Button
+                  theme={theme}
+                  compact
+                  icon={allVisibleArchivedSelected ? "X" : "Check"}
+                  label={
+                    allVisibleArchivedSelected
+                      ? t("paseoAgents.deselectAllArchived")
+                      : t("paseoAgents.selectAllArchived")
+                  }
+                  disabled={globalBusy}
+                  onPress={toggleSelectAllArchived}
+                />
+              ) : null}
+              <Button
+                theme={theme}
+                compact
+                variant={effectiveSelected.size > 0 ? "danger" : "secondary"}
+                icon="Trash2"
+                label={
+                  effectiveSelected.size > 0
+                    ? t("paseoAgents.deleteSelectedCount", { count: effectiveSelected.size })
+                    : t("paseoAgents.deleteSelected")
+                }
+                disabled={effectiveSelected.size === 0 || globalBusy}
+                onPress={requestDeleteSelected}
+              />
+            </>
+          ) : null}
           {hasActiveFilters ? (
             <Button
               theme={theme}
@@ -747,74 +1328,11 @@ export function PaseoAgentsView({
               onPress={resetFilters}
             />
           ) : null}
-        </View>
+        </ScrollView>
+      </View>
 
-        {/* Row 3: Prominent Archived Permanent-Deletion Danger Action Bar */}
-        {counts.archived > 0 ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 7,
-              borderRadius: 5,
-              borderWidth: 1,
-              borderColor: c.border,
-              borderLeftWidth: 3,
-              borderLeftColor: c.statusDanger,
-              backgroundColor: c.surface1,
-            }}
-          >
-            <Checkbox
-              theme={theme}
-              checked={allVisibleArchivedSelected}
-              mixed={someVisibleArchivedSelected && !allVisibleArchivedSelected}
-              label={t("paseoAgents.selectAllArchived")}
-              disabled={visibleArchivedItems.length === 0 || globalBusy}
-              onToggle={toggleSelectAllArchived}
-            />
-            <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-              {effectiveSelected.size > 0
-                ? t("list.selected", { count: effectiveSelected.size })
-                : t("paseoAgents.archivedBarSummary", { count: counts.archived })}
-            </Text>
-            <View style={{ flex: 1 }} />
-            <Button
-              theme={theme}
-              compact
-              icon="Check"
-              label={t("paseoAgents.selectAllArchived")}
-              disabled={visibleArchivedItems.length === 0 || globalBusy}
-              onPress={toggleSelectAllArchived}
-            />
-            <Button
-              theme={theme}
-              compact
-              variant="danger"
-              icon="Trash2"
-              label={
-                effectiveSelected.size > 0
-                  ? t("paseoAgents.deleteSelectedCount", { count: effectiveSelected.size })
-                  : t("paseoAgents.deleteSelected")
-              }
-              disabled={effectiveSelected.size === 0 || globalBusy}
-              onPress={requestDeleteSelected}
-            />
-            <Button
-              theme={theme}
-              compact
-              variant="danger"
-              icon="Flame"
-              label={t("paseoAgents.purgeAllArchived", { count: counts.archived })}
-              disabled={allArchivedItems.length === 0 || globalBusy}
-              onPress={requestPurgeAllArchived}
-            />
-          </View>
-        ) : null}
-
-        {agentsQuery.isError ? (
+      {agentsQuery.isError ? (
+        <View style={{ paddingHorizontal: px, paddingVertical: 8 }}>
           <Banner
             theme={theme}
             tone="danger"
@@ -828,89 +1346,160 @@ export function PaseoAgentsView({
               />
             }
           />
-        ) : null}
-      </View>
+        </View>
+      ) : null}
 
-      {/* Band 4: Paginated Agent List */}
+      {/* Band 3: 3-Pane Master-Detail Layout (Left Project Sidebar + Center List + Right Detail Pane) */}
       {agentsQuery.isPending && !agentsQuery.data ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
           <ActivityIndicator color={c.foregroundMuted} />
         </View>
       ) : (
-        <View style={{ flex: 1, minHeight: 0 }}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              paddingHorizontal: compact ? 10 : 14,
-              paddingVertical: 7,
-              borderBottomWidth: 1,
-              borderBottomColor: c.border,
-              backgroundColor: c.surface1,
-            }}
-          >
-            <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-              {t("list.showing", { shown: pageItems.length, total: filteredItems.length })}
-            </Text>
-            {pager}
-          </View>
+        <View style={{ flex: 1, flexDirection: "row", minHeight: 0, minWidth: 0 }}>
+          {!compact ? (
+            <AgentProjectNav
+              theme={theme}
+              width={sidebarWidth}
+              projects={projects}
+              total={providerScopedItems.length}
+              active={effectiveProjectKey}
+              onSelect={changeProject}
+            />
+          ) : null}
 
-          <ScrollView key={listRenderKey} ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
-            {pageItems.length > 0 ? (
-              <View key={`${listRenderKey}:${search}`}>
-                {pageItems.map((item) => (
-                  <PaseoAgentRow
-                    key={item.id}
-                    theme={theme}
-                    compact={compact}
-                    item={item}
-                    locale={locale}
-                    selected={item.bucket === "archived" && effectiveSelected.has(item.id)}
-                    busyAction={busyAction?.agentId === item.id ? busyAction.action : null}
-                    deleting={deleteMutation.isPending}
-                    openAgent={openAgent}
-                    onOpenSession={onOpenSession}
-                    onToggleSelect={toggleArchivedSelect}
-                    onControl={runControl}
-                    onDeletePermanent={requestDeleteSingle}
-                  />
-                ))}
-              </View>
-            ) : (
-              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
-                <Icon name="Bot" size={26} color={c.foregroundMuted} />
-                <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-                  {hasActiveFilters ? t("paseoAgents.emptyFiltered") : t("paseoAgents.emptyHost")}
-                </Text>
-              </View>
-            )}
-          </ScrollView>
-
-          {pages > 1 ? (
+          <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
+            {/* Sticky List Header Bar (matching SessionList) */}
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "space-between",
                 gap: 8,
-                flexWrap: "wrap",
                 paddingHorizontal: compact ? 10 : 14,
                 paddingVertical: 7,
-                borderTopWidth: 1,
-                borderTopColor: c.border,
+                borderBottomWidth: 1,
+                borderBottomColor: c.border,
                 backgroundColor: c.surface1,
+                flexWrap: "wrap",
               }}
             >
-              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+              <Checkbox
+                theme={theme}
+                checked={allPageArchivedSelected}
+                mixed={somePageArchivedSelected}
+                label={t("paseoAgents.selectPageArchived")}
+                disabled={pageArchivedItems.length === 0 || globalBusy}
+                onToggle={toggleSelectPageArchived}
+              />
+              <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
                 {t("list.showing", { shown: pageItems.length, total: filteredItems.length })}
               </Text>
-              {pager}
+              {effectiveSelected.size > 0 ? (
+                <>
+                  <Badge
+                    theme={theme}
+                    tone="accent"
+                    label={t("paseoAgents.selectedArchived", { count: effectiveSelected.size })}
+                  />
+                  <Button
+                    theme={theme}
+                    compact
+                    variant="ghost"
+                    label={t("list.clear")}
+                    disabled={globalBusy}
+                    onPress={clearArchivedSelection}
+                  />
+                </>
+              ) : null}
+              <View style={{ flex: 1 }} />
+              {pageIndicator}
+            </View>
+
+            <ScrollView key={listRenderKey} ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+              {pageItems.length > 0 ? (
+                <View key={`${listRenderKey}:${search}`} style={{ minWidth: 0 }}>
+                  {pageItems.map((item) => (
+                    <PaseoAgentRow
+                      key={item.id}
+                      theme={theme}
+                      compact={compact}
+                      item={item}
+                      locale={locale}
+                      showProject={!effectiveProjectKey}
+                      reserveCheckboxSlot={reserveCheckboxSlot}
+                      selected={item.bucket === "archived" && effectiveSelected.has(item.id)}
+                      active={item.id === activeAgentId}
+                      checkboxDisabled={globalBusy}
+                      onToggleSelect={toggleArchivedSelect}
+                      onSelect={selectAgent}
+                    />
+                  ))}
+                </View>
+              ) : (
+                <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 44, gap: 10 }}>
+                  <Icon name="Bot" size={26} color={c.foregroundMuted} />
+                  <Text style={{ color: c.foregroundMuted, fontSize: 13, textAlign: "center" }}>
+                    {allItems.length > 0 ? t("paseoAgents.emptyFiltered") : t("paseoAgents.emptyHost")}
+                  </Text>
+                </View>
+              )}
+            </ScrollView>
+
+            {pages > 1 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  paddingHorizontal: compact ? 10 : 14,
+                  paddingVertical: 7,
+                  borderTopWidth: 1,
+                  borderTopColor: c.border,
+                  backgroundColor: c.surface1,
+                }}
+              >
+                <Text style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+                  {t("list.showing", { shown: pageItems.length, total: filteredItems.length })}
+                </Text>
+                {pager}
+              </View>
+            ) : null}
+          </View>
+
+          {wide ? (
+            <View
+              style={{
+                width: extraWide ? 480 : 416,
+                flexShrink: 0,
+                minWidth: 0,
+                overflow: "hidden",
+                borderLeftWidth: 1,
+                borderLeftColor: c.border,
+                backgroundColor: c.surface0,
+              }}
+            >
+              <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+                {detailPane}
+              </ScrollView>
             </View>
           ) : null}
         </View>
       )}
+
+      {!wide ? (
+        <Modal
+          title={t("paseoAgents.detail.title")}
+          open={Boolean(activeItem)}
+          onOpenChange={(open) => {
+            if (!open) setActiveAgentId(null);
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ padding: 0, gap: 0 }}>
+            {detailPane}
+          </Modal.Content>
+        </Modal>
+      ) : null}
 
       {/* Permanent Deletion Confirmation Modal */}
       <Modal
@@ -943,10 +1532,108 @@ export function PaseoAgentsView({
                 text={t("paseoAgents.deleteModal.prunedNotice", { count: prunedCount })}
               />
             ) : null}
+            <View
+              style={{
+                gap: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 9,
+                borderRadius: 5,
+                borderWidth: 1,
+                borderColor: deleteSessions ? c.accent : c.border,
+                backgroundColor: c.surface1,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 10 }}>
+                <View style={{ paddingTop: 1, flexShrink: 0 }}>
+                  <Checkbox
+                    theme={theme}
+                    checked={deleteSessions}
+                    disabled={deleteMutation.isPending}
+                    label={t("paseoAgents.deleteModal.deleteSessionsLabel")}
+                    onToggle={toggleDeleteSessions}
+                  />
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={deleteMutation.isPending}
+                  onPress={toggleDeleteSessions}
+                  style={{ flex: 1, minWidth: 0, gap: 4 }}
+                >
+                  <Text style={{ color: c.foreground, fontSize: 12.5, fontWeight: "600", lineHeight: 17 }}>
+                    {t("paseoAgents.deleteModal.deleteSessionsLabel")}
+                  </Text>
+                  {previewBusy ? (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 1 }}>
+                      <ActivityIndicator size="small" color={c.foregroundMuted} />
+                      <Text style={{ color: c.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                        {t("paseoAgents.deleteModal.previewLoading")}
+                      </Text>
+                    </View>
+                  ) : deleteSessions && deleteTreeSummary.fromServer ? (
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                      {deleteTreeSummary.sessions > 0
+                        ? deleteTreeSummary.subagents > 0
+                          ? t("paseoAgents.deleteModal.linkedTreeSummary", {
+                              sessions: deleteTreeSummary.sessions,
+                              subagents: deleteTreeSummary.subagents,
+                            })
+                          : t("paseoAgents.deleteModal.linkedSessionsSummary", {
+                              count: deleteTreeSummary.sessions,
+                            })
+                        : t("paseoAgents.deleteModal.noLinkedSessions")}
+                    </Text>
+                  ) : (
+                    <Text style={{ color: c.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                      {t("paseoAgents.deleteModal.deleteSessionsHint")}
+                    </Text>
+                  )}
+                  {deleteSessions && !previewBusy && deleteTreeSummary.swarms > 0 ? (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                      <Badge
+                        theme={theme}
+                        icon="Network"
+                        tone="accent"
+                        label={t("paseoAgents.deleteModal.linkedSwarms", { count: deleteTreeSummary.swarms })}
+                      />
+                    </View>
+                  ) : null}
+                </Pressable>
+              </View>
+            </View>
+            {previewFailed ? (
+              <Banner
+                theme={theme}
+                tone="warning"
+                text={t("paseoAgents.deleteModal.previewError", {
+                  message: errorText(previewQuery.error),
+                })}
+                action={
+                  <Button
+                    theme={theme}
+                    compact
+                    label={t("status.retry")}
+                    onPress={() => void previewQuery.refetch()}
+                  />
+                }
+              />
+            ) : null}
+            {deleteSessions && !previewBusy && deleteTreeSummary.ambiguousCount > 0 ? (
+              <Banner
+                theme={theme}
+                tone="warning"
+                text={t("paseoAgents.deleteModal.ambiguousRootNotice", {
+                  count: deleteTreeSummary.ambiguousCount,
+                })}
+              />
+            ) : null}
             <Banner
               theme={theme}
-              tone="warning"
-              text={t("paseoAgents.deleteModal.transcriptNote")}
+              tone={deleteSessions ? "accent" : "warning"}
+              text={
+                deleteSessions
+                  ? t("paseoAgents.deleteModal.cascadeNote")
+                  : t("paseoAgents.deleteModal.transcriptNote")
+              }
             />
             <Text style={{ color: c.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
               {t("paseoAgents.deleteModal.concurrencyNote")}
@@ -993,32 +1680,59 @@ export function PaseoAgentsView({
                   overflow: "hidden",
                 }}
               >
-                {confirmTargets.map((item, idx) => (
-                  <View
-                    key={item.id}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 8,
-                      paddingHorizontal: 10,
-                      paddingVertical: 7,
-                      borderBottomWidth: idx === confirmTargets.length - 1 ? 0 : 1,
-                      borderBottomColor: c.border,
-                    }}
-                  >
-                    {item.resolvedProvider ? (
-                      <ProviderTag theme={theme} provider={item.resolvedProvider} />
-                    ) : (
-                      <Icon name="Bot" size={13} color={c.foregroundMuted} />
-                    )}
-                    <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12 }}>
-                      {item.title || t("paseoAgents.untitled")}
-                    </Text>
-                    <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
-                      {baseName(item.cwd)}
-                    </Text>
-                  </View>
-                ))}
+                {confirmTargets.map((item, idx) => {
+                  const previewEntry = previewQuery.data?.byAgent[item.id];
+                  const itemHasSwarm = previewEntry ? previewEntry.hasSwarm : item.hasSwarm;
+                  const itemSubagents = previewEntry
+                    ? previewEntry.linkedSubagentCount
+                    : item.linkedSubagentCount;
+                  const itemAmbiguous = Boolean(previewEntry?.ambiguousRoot);
+                  return (
+                    <View
+                      key={item.id}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 7,
+                        borderBottomWidth: idx === confirmTargets.length - 1 ? 0 : 1,
+                        borderBottomColor: c.border,
+                      }}
+                    >
+                      {item.resolvedProvider ? (
+                        <ProviderTag theme={theme} provider={item.resolvedProvider} />
+                      ) : (
+                        <Icon name="Bot" size={13} color={c.foregroundMuted} />
+                      )}
+                      <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12 }}>
+                        {item.title || t("paseoAgents.untitled")}
+                      </Text>
+                      {deleteSessions && itemAmbiguous ? (
+                        <Badge
+                          theme={theme}
+                          icon="TriangleAlert"
+                          label={t("paseoAgents.deleteModal.ambiguousBadge")}
+                          tone="warning"
+                        />
+                      ) : null}
+                      {deleteSessions && itemHasSwarm ? (
+                        <Badge theme={theme} icon="Network" label={t("badge.swarm")} tone="accent" />
+                      ) : null}
+                      {deleteSessions && itemSubagents > 0 ? (
+                        <Badge
+                          theme={theme}
+                          icon="GitFork"
+                          label={t("paseoAgents.linkedSubagents", { count: itemSubagents })}
+                          tone="neutral"
+                        />
+                      ) : null}
+                      <Text numberOfLines={1} style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+                        {baseName(item.cwd)}
+                      </Text>
+                    </View>
+                  );
+                })}
               </View>
             ) : null}
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
@@ -1034,7 +1748,7 @@ export function PaseoAgentsView({
                 icon="Trash2"
                 label={t("paseoAgents.deleteModal.confirm", { count: confirmTargets.length })}
                 busy={deleteMutation.isPending}
-                disabled={confirmTargets.length === 0}
+                disabled={confirmDeleteDisabled}
                 onPress={() => void runPermanentDelete()}
               />
             </View>
@@ -1045,71 +1759,187 @@ export function PaseoAgentsView({
   );
 }
 
+const AgentProjectNav = memo(function AgentProjectNav({
+  theme,
+  width,
+  projects,
+  total,
+  active,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  width: number;
+  projects: readonly AgentProjectSummary[];
+  total: number;
+  active: string | null;
+  onSelect(key: string | null): void;
+}) {
+  const { t } = useTranslation(messages);
+  const c = theme.colors;
+  const row = (
+    key: string | null,
+    title: string,
+    subtitle: string | null,
+    count: string,
+    providers?: readonly ProviderId[],
+  ) => {
+    const selected = active === key;
+    return (
+      <Pressable
+        key={key ?? "all"}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        accessibilityLabel={`${title}, ${count}`}
+        onPress={() => onSelect(key)}
+        style={({ pressed }) => ({
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          borderRadius: 4,
+          borderLeftWidth: 2,
+          borderLeftColor: selected ? c.accent : "transparent",
+          gap: 3,
+          backgroundColor: selected ? c.surface2 : pressed ? c.surface1 : "transparent",
+          minWidth: 0,
+          overflow: "hidden",
+        })}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, minWidth: 0 }}>
+          <Icon name={key ? (selected ? "FolderOpen" : "Folder") : "Layers"} size={13} color={selected ? c.accent : c.foregroundMuted} />
+          <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foreground, fontSize: 12.5, fontWeight: selected ? "700" : "500" }}>
+            {title}
+          </Text>
+          <Text style={{ color: selected ? c.foreground : c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"], flexShrink: 0 }}>
+            {count}
+          </Text>
+        </View>
+        {subtitle || (providers && providers.length > 0) ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 20, minWidth: 0 }}>
+            {subtitle ? (
+              <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, flexShrink: 1, color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+                {subtitle}
+              </Text>
+            ) : (
+              <View style={{ flex: 1 }} />
+            )}
+            {providers && providers.length > 0 ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                {providers.map((provider) => (
+                  <ProviderLogo key={provider} provider={provider} size={11} />
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+      </Pressable>
+    );
+  };
+
+  return (
+    <View style={{ width, flexShrink: 0, overflow: "hidden", borderRightWidth: 1, borderRightColor: c.border, backgroundColor: c.surface0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, paddingTop: 10, paddingBottom: 6, borderBottomWidth: 1, borderBottomColor: c.border }}>
+        <Text style={{ color: c.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.7, textTransform: "uppercase" }}>
+          {t("projects.title")}
+        </Text>
+        <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
+          {projects.length}
+        </Text>
+      </View>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 6, gap: 2 }}>
+        {row(null, t("projects.all"), null, String(total))}
+        {projects.map((project) =>
+          row(
+            project.key,
+            project.name,
+            project.path || null,
+            project.matching === project.total
+              ? String(project.total)
+              : t("projects.count", { matching: project.matching, total: project.total }),
+            project.providers,
+          ),
+        )}
+      </ScrollView>
+    </View>
+  );
+});
+
 const PaseoAgentRow = memo(function PaseoAgentRow({
   theme,
   compact,
   item,
   locale,
+  showProject,
+  reserveCheckboxSlot,
   selected,
-  busyAction,
-  deleting,
-  openAgent,
-  onOpenSession,
+  active,
+  checkboxDisabled,
   onToggleSelect,
-  onControl,
-  onDeletePermanent,
+  onSelect,
 }: {
   theme: PluginTheme;
   compact: boolean;
   item: PaseoAgentItem;
   locale: string;
+  showProject: boolean;
+  reserveCheckboxSlot: boolean;
   selected: boolean;
-  busyAction: PaseoAgentControlAction | null;
-  deleting: boolean;
-  openAgent?: (agentId: string) => void;
-  onOpenSession?: (sessionKey: string) => void;
+  active: boolean;
+  checkboxDisabled: boolean;
   onToggleSelect: (agentId: string) => void;
-  onControl: (agentId: string, action: PaseoAgentControlAction) => void;
-  onDeletePermanent: (agentId: string) => void;
+  onSelect: (agentId: string) => void;
 }) {
   const { t } = useTranslation(messages);
   const c = theme.colors;
   const archived = item.bucket === "archived";
   const title = item.title || t("paseoAgents.untitled");
   const badge = agentBadgeSpec(item);
-  const rowDisabled = Boolean(busyAction) || deleting;
   const customProfile = Boolean(item.provider && item.provider !== item.resolvedProvider);
   const timeIso = archived ? (item.archivedAt ?? item.updatedAt) : item.updatedAt;
+  const railColor = active ? c.accent : rowRailColor(theme, item, selected);
 
   return (
     <View
       style={{
         flexDirection: "row",
         alignItems: "flex-start",
-        flexWrap: "wrap",
         gap: 10,
         paddingHorizontal: compact ? 10 : 14,
         paddingVertical: 11,
         borderBottomWidth: 1,
         borderBottomColor: c.border,
-        backgroundColor: selected ? c.surface1 : "transparent",
+        borderLeftWidth: 2,
+        borderLeftColor: railColor,
+        backgroundColor: active ? c.surface2 : selected ? c.surface1 : "transparent",
+        minWidth: 0,
       }}
     >
       {archived ? (
-        <View style={{ paddingTop: 3 }}>
+        <View style={{ paddingTop: 3, flexShrink: 0 }}>
           <Checkbox
             theme={theme}
             checked={selected}
-            disabled={rowDisabled}
+            disabled={checkboxDisabled}
             label={t("list.select", { title })}
             onToggle={() => onToggleSelect(item.id)}
           />
         </View>
+      ) : reserveCheckboxSlot ? (
+        <View style={{ width: 16, flexShrink: 0 }} />
       ) : null}
 
-      <View style={{ flex: 1, minWidth: 220, gap: 4 }}>
-        {/* Row 1: Provider mark + Title + 5-State Badge */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={title}
+        accessibilityState={{ selected: active }}
+        onPress={() => onSelect(item.id)}
+        style={({ pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          gap: 5,
+          opacity: pressed ? 0.78 : 1,
+        })}
+      >
+        {/* Line 1: Provider mark + bold single-line Title + relative timestamp + subtle ChevronRight */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
           {item.resolvedProvider ? (
             <ProviderTag theme={theme} provider={item.resolvedProvider} />
           ) : (
@@ -1134,15 +1964,62 @@ const PaseoAgentRow = memo(function PaseoAgentRow({
             ellipsizeMode="tail"
             style={{
               flex: 1,
-              minWidth: 120,
-              color: archived ? c.foregroundMuted : c.foreground,
+              minWidth: 0,
+              flexShrink: 1,
+              color: archived && !active ? c.foregroundMuted : c.foreground,
               fontSize: 13.5,
               fontWeight: "600",
             }}
           >
             {title}
           </Text>
+          <Text
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 11.5,
+              fontFamily: "monospace",
+              fontVariant: ["tabular-nums"],
+              flexShrink: 0,
+            }}
+          >
+            {formatAge(timeIso, locale)}
+          </Text>
+          <Icon name="ChevronRight" size={13} color={active ? c.foreground : c.foregroundMuted} />
+        </View>
+
+        {/* Line 2: Status pill, Project folder, Model, Swarm / subagents & live badges */}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, minWidth: 0 }}>
           <Badge theme={theme} icon={badge.icon} label={t(badge.labelKey)} tone={badge.tone} />
+          {showProject && item.cwd ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: compact ? 150 : 210, minWidth: 0, overflow: "hidden" }}>
+              <Icon name="Folder" size={11} color={c.foregroundMuted} />
+              <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11.5, fontFamily: "monospace", flexShrink: 1, minWidth: 0 }}>
+                {baseName(item.cwd)}
+              </Text>
+            </View>
+          ) : null}
+          {item.model ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 3, maxWidth: 180, minWidth: 0, overflow: "hidden" }}>
+              <Icon name="Cpu" size={11} color={c.foregroundMuted} />
+              <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", flexShrink: 1, minWidth: 0 }}>
+                {item.model}
+              </Text>
+            </View>
+          ) : null}
+          {customProfile ? (
+            <Badge theme={theme} label={item.provider} tone="neutral" />
+          ) : null}
+          {item.hasSwarm ? (
+            <Badge theme={theme} icon="Network" label={t("badge.swarm")} tone="accent" />
+          ) : null}
+          {item.linkedSubagentCount > 0 ? (
+            <Badge
+              theme={theme}
+              icon="GitFork"
+              label={t("paseoAgents.linkedSubagents", { count: item.linkedSubagentCount })}
+              tone="neutral"
+            />
+          ) : null}
           {item.pendingPermissionCount > 0 ? (
             <Badge
               theme={theme}
@@ -1159,67 +2036,147 @@ const PaseoAgentRow = memo(function PaseoAgentRow({
           ) : null}
         </View>
 
-        {/* Row 2: Model badge, custom profile badge, workspace basename, timestamp */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {item.model ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 6,
-                paddingVertical: 1.5,
-                borderRadius: 4,
-                borderWidth: 1,
-                borderColor: c.border,
-                backgroundColor: c.surface1,
-                maxWidth: 220,
-              }}
-            >
-              <Icon name="Cpu" size={10} color={c.foregroundMuted} />
-              <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 10.5, fontFamily: "monospace", flexShrink: 1 }}>
-                {item.model}
-              </Text>
-            </View>
-          ) : null}
-          {customProfile ? (
-            <Badge theme={theme} label={item.provider} tone="neutral" />
-          ) : null}
-          {item.cwd ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, maxWidth: compact ? 180 : 280 }}>
-              <Icon name="Folder" size={11} color={c.foregroundMuted} />
-              <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", flexShrink: 1 }}>
-                {baseName(item.cwd)}
-              </Text>
-            </View>
-          ) : null}
-          <Text style={{ color: c.foregroundMuted, fontSize: 11, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}>
-            {formatAge(timeIso, locale)}
-          </Text>
-        </View>
-
         {item.lastError ? (
           <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.statusDanger, fontSize: 11, fontFamily: "monospace" }}>
             {item.lastError}
           </Text>
         ) : null}
+      </Pressable>
+    </View>
+  );
+});
+
+const AgentDetailPane = memo(function AgentDetailPane({
+  theme,
+  item,
+  locale,
+  busyAction,
+  deleting,
+  openAgent,
+  onOpenSession,
+  onControl,
+  onDeletePermanent,
+}: {
+  theme: PluginTheme;
+  item: PaseoAgentItem | null;
+  locale: string;
+  busyAction: PaseoAgentControlAction | null;
+  deleting: boolean;
+  openAgent?: (agentId: string) => void;
+  onOpenSession?: (sessionKey: string) => void;
+  onControl: (agentId: string, action: PaseoAgentControlAction) => void;
+  onDeletePermanent: (agentId: string) => void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const c = theme.colors;
+
+  const copyValue = useCallback(
+    async (value: string) => {
+      try {
+        await copyText(value);
+        toast.show(t("detail.copied"), { variant: "success" });
+      } catch {
+        toast.error(t("detail.copyFailed"));
+      }
+    },
+    [t, toast],
+  );
+
+  if (!item) {
+    return (
+      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 28, gap: 10 }}>
+        <View
+          style={{
+            width: 42,
+            height: 42,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: c.border,
+            backgroundColor: c.surface1,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon name="Bot" size={20} color={c.foregroundMuted} />
+        </View>
+        <Text style={{ color: c.foregroundMuted, fontSize: 12.5, textAlign: "center" }}>
+          {t("paseoAgents.detail.placeholder")}
+        </Text>
+      </View>
+    );
+  }
+
+  const archived = item.bucket === "archived";
+  const title = item.title || t("paseoAgents.untitled");
+  const badge = agentBadgeSpec(item);
+  const actionDisabled = Boolean(busyAction) || deleting;
+  const customProfile = Boolean(item.provider && item.provider !== item.resolvedProvider);
+  const providerDisplay = item.resolvedProvider
+    ? customProfile
+      ? `${t(`provider.${item.resolvedProvider}`)} (${item.provider})`
+      : t(`provider.${item.resolvedProvider}`)
+    : item.provider;
+  const sessionId = item.sessionId;
+  const sessionKey = item.sessionKey;
+  const hasLinkedSection = Boolean(
+    sessionId ||
+      sessionKey ||
+      item.linkedSessionCount > 0 ||
+      item.linkedSubagentCount > 0 ||
+      item.hasSwarm,
+  );
+
+  return (
+    <View style={{ padding: 14, gap: 14, minWidth: 0 }}>
+      {/* Header block */}
+      <View style={{ gap: 8, minWidth: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {item.resolvedProvider ? (
+            <ProviderTag
+              theme={theme}
+              provider={item.resolvedProvider}
+              label={t(`provider.${item.resolvedProvider}`)}
+            />
+          ) : (
+            <Badge theme={theme} icon="Bot" label={item.provider} tone="neutral" />
+          )}
+          <Badge theme={theme} icon={badge.icon} label={t(badge.labelKey)} tone={badge.tone} />
+          {customProfile ? <Badge theme={theme} label={item.provider} tone="neutral" /> : null}
+          {item.hasSwarm ? <Badge theme={theme} icon="Network" label={t("badge.swarm")} tone="accent" /> : null}
+          {item.linkedSubagentCount > 0 ? (
+            <Badge
+              theme={theme}
+              icon="GitFork"
+              label={t("paseoAgents.linkedSubagents", { count: item.linkedSubagentCount })}
+              tone="neutral"
+            />
+          ) : null}
+          {item.pendingPermissionCount > 0 ? (
+            <Badge
+              theme={theme}
+              label={t("paseoAgents.pendingPermissions", { count: item.pendingPermissionCount })}
+              tone="warning"
+            />
+          ) : null}
+          {item.backgroundRunningCount > 0 ? (
+            <Badge
+              theme={theme}
+              label={t("paseoAgents.backgroundTasks", { count: item.backgroundRunningCount })}
+              tone="accent"
+            />
+          ) : null}
+        </View>
+
+        <Text selectable style={{ color: c.foreground, fontSize: 15, fontWeight: "700", lineHeight: 21 }}>
+          {title}
+        </Text>
+
+        {item.lastError ? <Banner theme={theme} tone="danger" text={item.lastError} /> : null}
       </View>
 
-      {/* Contextual Actions per State */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        {item.sessionKey && onOpenSession ? (
-          <Button
-            theme={theme}
-            compact
-            iconOnly
-            variant="ghost"
-            icon="FileText"
-            label={t("paseoAgents.action.inspectSession")}
-            disabled={rowDisabled}
-            onPress={() => onOpenSession(item.sessionKey!)}
-          />
-        ) : null}
-
+      {/* Single clean Action Strip */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         {!archived ? (
           <>
             {openAgent ? (
@@ -1229,31 +2186,41 @@ const PaseoAgentRow = memo(function PaseoAgentRow({
                 variant="primary"
                 icon="ExternalLink"
                 label={t("paseoAgents.action.open")}
-                disabled={rowDisabled}
+                disabled={actionDisabled}
                 onPress={() => openAgent(item.id)}
               />
             ) : null}
-            {item.bucket === "running" ? (
+            {sessionKey && onOpenSession ? (
+              <Button
+                theme={theme}
+                compact
+                icon="FileText"
+                label={t("paseoAgents.action.viewSession")}
+                disabled={actionDisabled}
+                onPress={() => onOpenSession(sessionKey)}
+              />
+            ) : null}
+            {item.requiresAttention || item.bucket === "attention" ? (
+              <Button
+                theme={theme}
+                compact
+                icon="Check"
+                label={t("paseoAgents.action.markRead")}
+                disabled={actionDisabled}
+                busy={busyAction === "markRead"}
+                onPress={() => onControl(item.id, "markRead")}
+              />
+            ) : null}
+            {item.status === "running" || item.bucket === "running" ? (
               <Button
                 theme={theme}
                 compact
                 variant="danger"
                 icon="Square"
                 label={t("paseoAgents.action.stop")}
-                disabled={rowDisabled}
+                disabled={actionDisabled}
                 busy={busyAction === "stop"}
                 onPress={() => onControl(item.id, "stop")}
-              />
-            ) : null}
-            {item.bucket === "attention" ? (
-              <Button
-                theme={theme}
-                compact
-                icon="Check"
-                label={t("paseoAgents.action.markRead")}
-                disabled={rowDisabled}
-                busy={busyAction === "markRead"}
-                onPress={() => onControl(item.id, "markRead")}
               />
             ) : null}
             <Button
@@ -1261,7 +2228,7 @@ const PaseoAgentRow = memo(function PaseoAgentRow({
               compact
               icon="Archive"
               label={t("paseoAgents.action.archive")}
-              disabled={rowDisabled}
+              disabled={actionDisabled}
               busy={busyAction === "archive"}
               onPress={() => onControl(item.id, "archive")}
             />
@@ -1271,23 +2238,163 @@ const PaseoAgentRow = memo(function PaseoAgentRow({
             <Button
               theme={theme}
               compact
+              variant="primary"
               icon="ArchiveRestore"
               label={t("paseoAgents.action.unarchive")}
-              disabled={rowDisabled}
+              disabled={actionDisabled}
               busy={busyAction === "unarchive"}
               onPress={() => onControl(item.id, "unarchive")}
             />
+            {sessionKey && onOpenSession ? (
+              <Button
+                theme={theme}
+                compact
+                icon="FileText"
+                label={t("paseoAgents.action.viewSession")}
+                disabled={actionDisabled}
+                onPress={() => onOpenSession(sessionKey)}
+              />
+            ) : null}
             <Button
               theme={theme}
               compact
               variant="danger"
               icon="Trash2"
               label={t("paseoAgents.action.deletePermanent")}
-              disabled={rowDisabled}
+              disabled={actionDisabled}
               onPress={() => onDeletePermanent(item.id)}
             />
           </>
         )}
+      </View>
+
+      {/* Structured Metadata Card */}
+      <View
+        style={{
+          backgroundColor: c.surface1,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: c.border,
+          padding: 12,
+          gap: 12,
+          minWidth: 0,
+        }}
+      >
+        <SectionHeader theme={theme} title={t("paseoAgents.detail.metaTitle")} />
+
+        <Field theme={theme} label={t("paseoAgents.detail.agentId")}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2, minWidth: 0 }}>
+            <Text selectable style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
+              {item.id}
+            </Text>
+            <Button
+              theme={theme}
+              compact
+              iconOnly
+              icon="Copy"
+              label={t("detail.copyId")}
+              onPress={() => void copyValue(item.id)}
+            />
+          </View>
+        </Field>
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
+          <Field theme={theme} label={t("paseoAgents.detail.provider")} value={providerDisplay} />
+          <Field theme={theme} label={t("paseoAgents.detail.model")} value={item.model || "—"} mono />
+        </View>
+
+        <Field theme={theme} label={t("detail.project")}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2, minWidth: 0 }}>
+            <Text selectable style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
+              {item.cwd || "—"}
+            </Text>
+            {item.cwd ? (
+              <Button
+                theme={theme}
+                compact
+                iconOnly
+                icon="Copy"
+                label={t("trash.copyPath")}
+                onPress={() => void copyValue(item.cwd)}
+              />
+            ) : null}
+          </View>
+        </Field>
+
+        <Divider theme={theme} />
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14 }}>
+          <Field theme={theme} label={t("detail.updated")} value={formatDateTime(item.updatedAt, locale)} />
+          {item.createdAt ? (
+            <Field theme={theme} label={t("paseoAgents.detail.createdAt")} value={formatDateTime(item.createdAt, locale)} />
+          ) : null}
+          {item.archivedAt ? (
+            <Field theme={theme} label={t("paseoAgents.detail.archivedAt")} value={formatDateTime(item.archivedAt, locale)} />
+          ) : null}
+        </View>
+
+        {hasLinkedSection ? (
+          <>
+            <Divider theme={theme} />
+            <SectionHeader theme={theme} title={t("paseoAgents.detail.linkedSessionTitle")} />
+
+            {sessionId ? (
+              <Field theme={theme} label={t("detail.sessionId")}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2, minWidth: 0 }}>
+                  <Text selectable style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 11.5, fontFamily: "monospace" }}>
+                    {sessionId}
+                  </Text>
+                  <Button
+                    theme={theme}
+                    compact
+                    iconOnly
+                    icon="Copy"
+                    label={t("detail.copyId")}
+                    onPress={() => void copyValue(sessionId)}
+                  />
+                </View>
+              </Field>
+            ) : null}
+
+            {item.linkedSessionCount > 0 || item.linkedSubagentCount > 0 || item.hasSwarm ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {item.linkedSessionCount > 0 ? (
+                  <Badge
+                    theme={theme}
+                    icon="FileText"
+                    tone="neutral"
+                    label={t("paseoAgents.detail.linkedTreeCount", { count: item.linkedSessionCount })}
+                  />
+                ) : null}
+                {item.linkedSubagentCount > 0 ? (
+                  <Badge
+                    theme={theme}
+                    icon="GitFork"
+                    tone="neutral"
+                    label={t("paseoAgents.linkedSubagents", { count: item.linkedSubagentCount })}
+                  />
+                ) : null}
+                {item.hasSwarm ? (
+                  <Badge theme={theme} icon="Network" tone="accent" label={t("badge.swarm")} />
+                ) : null}
+              </View>
+            ) : null}
+
+            {sessionKey && onOpenSession ? (
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <Button
+                  theme={theme}
+                  compact
+                  variant="ghost"
+                  icon="ExternalLink"
+                  label={t("paseoAgents.action.viewSession")}
+                  disabled={actionDisabled}
+                  onPress={() => onOpenSession(sessionKey)}
+                />
+              </View>
+            ) : null}
+          </>
+        ) : null}
       </View>
     </View>
   );

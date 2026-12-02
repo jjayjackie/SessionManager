@@ -1,4 +1,12 @@
-import { AccessibilityInfo, Platform, type PressableProps, type TextInputProps, type ViewProps, type ViewStyle } from "react-native";
+import {
+  AccessibilityInfo,
+  Platform,
+  type PressableProps,
+  type TextInputProps,
+  type TextStyle,
+  type ViewProps,
+  type ViewStyle,
+} from "react-native";
 
 /**
  * Guarded browser-storage and WAI-ARIA web-accessibility adapters for web and desktop Paseo
@@ -173,6 +181,176 @@ export const webHorizontalScrollStyle: ViewStyle =
 /** Suppresses horizontal scrollbars on Web/Desktop when a persistent ScrollView fits its viewport. */
 export const webHiddenHorizontalOverflowStyle: ViewStyle =
   Platform.OS === "web" ? ({ overflowX: "hidden" } as unknown as ViewStyle) : {};
+
+interface ParsedColorChannels {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+function parseColorChannels(color: string): ParsedColorChannels | null {
+  const trimmed = color.trim();
+  const hex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.exec(trimmed);
+  if (hex) {
+    const raw = hex[1];
+    if (raw.length === 3 || raw.length === 4) {
+      const a = raw.length === 4 ? parseInt(raw[3] + raw[3], 16) / 255 : 1;
+      return {
+        r: parseInt(raw[0] + raw[0], 16),
+        g: parseInt(raw[1] + raw[1], 16),
+        b: parseInt(raw[2] + raw[2], 16),
+        a,
+      };
+    }
+    const a = raw.length === 8 ? parseInt(raw.slice(6, 8), 16) / 255 : 1;
+    return {
+      r: parseInt(raw.slice(0, 2), 16),
+      g: parseInt(raw.slice(2, 4), 16),
+      b: parseInt(raw.slice(4, 6), 16),
+      a,
+    };
+  }
+  const rgb =
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*(?:\.\d+)?)(%?))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (rgb) {
+    const r = Number(rgb[1]);
+    const g = Number(rgb[2]);
+    const b = Number(rgb[3]);
+    let a = 1;
+    if (rgb[4] !== undefined && rgb[4] !== "") {
+      const rawA = Number(rgb[4]);
+      if (!Number.isFinite(rawA)) return null;
+      a = rgb[5] === "%" ? rawA / 100 : rawA;
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+      return null;
+    }
+    return {
+      r: Math.max(0, Math.min(255, r)),
+      g: Math.max(0, Math.min(255, g)),
+      b: Math.max(0, Math.min(255, b)),
+      a: Math.max(0, Math.min(1, a)),
+    };
+  }
+  return null;
+}
+
+/** Derives a translucent color dynamically from any Paseo `theme.colors` token without hardcoded hex/rgb values. */
+export function withAlpha(color: string, alpha: number): string {
+  const parsed = parseColorChannels(color);
+  if (!parsed) return color;
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  const roundedAlpha = Number(clamped.toFixed(3));
+  return `rgba(${Math.round(parsed.r)}, ${Math.round(parsed.g)}, ${Math.round(parsed.b)}, ${roundedAlpha})`;
+}
+
+/** Returns true when a Paseo theme surface color is perceptually dark (sRGB luminance < 0.5). */
+export function isDarkColor(color: string): boolean {
+  const parsed = parseColorChannels(color);
+  if (!parsed) return true;
+  const lin = (channel: number) => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  const lum = 0.2126 * lin(parsed.r) + 0.7152 * lin(parsed.g) + 0.0722 * lin(parsed.b);
+  return lum < 0.5;
+}
+
+/** Guarded frosted liquid-glass styling for floating action buttons on Web/Desktop with graceful native fallback. */
+export function webLiquidGlassFabStyle(opts: {
+  bg: string;
+  border: string;
+  shadow: string;
+  specular?: string;
+  hovered?: boolean;
+  pressed?: boolean;
+}): ViewStyle {
+  if (Platform.OS !== "web") {
+    return {
+      backgroundColor: opts.bg,
+      borderColor: opts.border,
+      shadowColor: opts.shadow,
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.24,
+      shadowRadius: 10,
+      elevation: 6,
+      ...(opts.pressed ? { transform: [{ scale: 0.94 }] } : {}),
+    };
+  }
+  const specular = opts.specular ?? opts.border;
+  const boxShadow = opts.hovered
+    ? `0 10px 26px -4px ${opts.shadow}, 0 2px 8px -1px ${opts.shadow}, inset 0 1px 0 ${specular}, inset 0 -1px 0 ${opts.border}`
+    : `0 6px 18px -4px ${opts.shadow}, 0 1px 4px -1px ${opts.shadow}, inset 0 1px 0 ${specular}, inset 0 -1px 0 ${opts.border}`;
+  return {
+    backgroundColor: opts.bg,
+    borderColor: opts.border,
+    backdropFilter: "blur(16px) saturate(180%)",
+    WebkitBackdropFilter: "blur(16px) saturate(180%)",
+    boxShadow,
+    transition:
+      "transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease, opacity 140ms ease",
+    transform: opts.pressed ? [{ scale: 0.94 }] : opts.hovered ? [{ scale: 1.05 }] : [{ scale: 1 }],
+    cursor: "pointer",
+  } as unknown as ViewStyle;
+}
+
+/**
+ * True when CSS `position: "sticky"` can pin a floating bottom-right expand FAB inside Paseo's
+ * outer scrollable popover container (Web/Desktop). On native mobile where `position: "sticky"`
+ * is unavailable, popovers pin the liquid-glass `+` button in the top header bar so it remains
+ * reachable in one tap without scrolling to the bottom of long content.
+ */
+export const supportsStickyFloatingFab = Platform.OS === "web";
+
+/**
+ * Keeps the circular floating expand FAB pinned at the bottom-right corner of Paseo's single
+ * scrollable popover viewport on Web/Desktop without introducing an inner ScrollView, and uses
+ * absolute bottom-right positioning on native mobile.
+ */
+export function webStickyFabContainerStyle(): ViewStyle {
+  if (Platform.OS !== "web") {
+    return {
+      position: "absolute",
+      right: 12,
+      bottom: 12,
+      zIndex: 20,
+      pointerEvents: "box-none",
+    };
+  }
+  return {
+    position: "sticky",
+    bottom: 12,
+    alignSelf: "flex-end",
+    marginRight: 12,
+    marginTop: -50,
+    marginBottom: 12,
+    zIndex: 20,
+    pointerEvents: "box-none",
+  } as unknown as ViewStyle;
+}
+
+/** Adds a native browser hover tooltip on Web/Desktop while staying a no-op on native mobile. */
+export function webTitleProps(title: string): Partial<PressableProps> {
+  if (Platform.OS !== "web" || !title) return {};
+  return { title } as unknown as Partial<PressableProps>;
+}
+
+/**
+ * Suppresses the browser's default focus outline on `<TextInput>` inside custom-framed containers
+ * on Web/Desktop so `overflow: "hidden"` never clips it into a vertical bar over the text caret.
+ * Callers render clean, accessible focus feedback on the outer container border instead.
+ */
+export function webFocuslessInputStyle(): TextStyle | undefined {
+  if (Platform.OS !== "web") return undefined;
+  return {
+    outlineStyle: "none",
+    outlineWidth: 0,
+    boxShadow: "none",
+  } as unknown as TextStyle;
+}
 
 export function focusElement(node: unknown): void {
   if (node && typeof (node as { focus?: () => void }).focus === "function") {

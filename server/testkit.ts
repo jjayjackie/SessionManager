@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { ListInputSchema, type ListInput } from "../shared/schema";
 import { rootId, type AgentRoot } from "./roots";
@@ -251,6 +252,7 @@ export async function writeFullAntigravitySession(
 
 /** Files across all three providers that must never change: config, credentials, skills, shared DBs, and source. */
 export async function writeSentinels(host: FakeHost, projectDir: string): Promise<string[]> {
+  const agySummariesDb = join(host.antigravity, "conversation_summaries.db");
   const files = [
     join(host.claude, "settings.json"),
     join(host.claude, "settings.local.json"),
@@ -269,14 +271,28 @@ export async function writeSentinels(host: FakeHost, projectDir: string): Promis
     join(host.codex, "skills", "custom", "SKILL.md"),
     join(host.antigravity, "settings.json"),
     join(host.antigravity, "history.jsonl"),
-    join(host.antigravity, "conversation_summaries.db"),
+    agySummariesDb,
     join(host.antigravity, "cache", "acp-auth-state.json"),
     join(host.base, "claude.json"),
     join(host.base, ".mcp.json"),
     join(host.source, "index.ts"),
     join(host.paseo, "config.json"),
   ];
-  for (const file of files) await writeFileDeep(file, `sentinel ${relative(host.base, file)}\n`);
+  for (const file of files) {
+    if (file === agySummariesDb) {
+      await mkdir(dirname(file), { recursive: true });
+      const db = new DatabaseSync(file);
+      try {
+        db.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, last_modified_time TEXT)",
+        );
+      } finally {
+        db.close();
+      }
+      continue;
+    }
+    await writeFileDeep(file, `sentinel ${relative(host.base, file)}\n`);
+  }
   return files;
 }
 

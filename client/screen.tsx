@@ -19,7 +19,7 @@ import {
   type SortKey,
   type StateFilter,
 } from "../shared/schema";
-import { usePaseoAgents, usePaseoAgentsFetchState } from "./agent-telemetry-data";
+import { usePaseoAgentsFetchState } from "./agent-telemetry-data";
 import { useMatchingSessionKeys, useRefresh, useSessionList, useTabFetchState } from "./data";
 import { DeleteDialog } from "./delete-dialog";
 import { DetailPane } from "./detail-pane";
@@ -227,9 +227,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const matchingKeys = useMatchingSessionKeys(host.id);
   const refresh = useRefresh(host.id, input);
   const tabFetch = useTabFetchState(host.id);
-  const paseoAgents = usePaseoAgents(host.id, tab === "paseoAgents");
   const agentsFetch = usePaseoAgentsFetchState(host.id);
-  const archivedAgentsCount = paseoAgents.data?.counts.archived ?? 0;
   const hosts = useHosts();
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status;
   const data = list.data;
@@ -542,7 +540,6 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           onTab={handleSelectTab}
           sessionsLabel={t("toolbar.sessions")}
           agentsLabel={t("toolbar.agents")}
-          archivedAgentsCount={archivedAgentsCount}
           usageLabel={t("toolbar.usage")}
           extensionsLabel={t("toolbar.extensions")}
           trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })}
@@ -713,7 +710,8 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
         <PaseoAgentsView
           theme={theme}
           hostId={host.id}
-          compact={mode === "compact"}
+          mode={mode}
+          extraWide={extraWide}
           openAgent={openAgent}
           onOpenSession={openSessionFromUsage}
         />
@@ -824,7 +822,6 @@ function Tabs({
   onTab,
   sessionsLabel,
   agentsLabel,
-  archivedAgentsCount,
   usageLabel,
   extensionsLabel,
   trashLabel,
@@ -834,18 +831,17 @@ function Tabs({
   onTab(tab: MainTab): void;
   sessionsLabel: string;
   agentsLabel: string;
-  archivedAgentsCount: number;
   usageLabel: string;
   extensionsLabel: string;
   trashLabel: string;
 }) {
   const c = theme.colors;
-  const item = (value: MainTab, label: string, icon: string, badgeCount?: number) => (
+  const item = (value: MainTab, label: string, icon: string) => (
     <Pressable
       key={value}
       accessibilityRole="tab"
       accessibilityState={{ selected: tab === value }}
-      accessibilityLabel={badgeCount && badgeCount > 0 ? `${label} (${badgeCount})` : label}
+      accessibilityLabel={label}
       onPress={() => onTab(value)}
       style={{
         flexDirection: "row",
@@ -861,36 +857,12 @@ function Tabs({
     >
       <Icon name={icon} size={13} color={tab === value ? c.foreground : c.foregroundMuted} />
       <Text style={{ color: tab === value ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-      {badgeCount && badgeCount > 0 ? (
-        <View
-          style={{
-            paddingHorizontal: 5,
-            paddingVertical: 0.5,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: c.border,
-            backgroundColor: c.surface0,
-          }}
-        >
-          <Text
-            style={{
-              color: c.foregroundMuted,
-              fontSize: 10,
-              fontWeight: "700",
-              fontFamily: "monospace",
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {badgeCount}
-          </Text>
-        </View>
-      ) : null}
     </Pressable>
   );
   return (
     <View accessibilityRole="tablist" style={{ flexDirection: "row", padding: 2, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, gap: 2 }}>
       {item("sessions", sessionsLabel, "MessagesSquare")}
-      {item("paseoAgents", agentsLabel, "Bot", archivedAgentsCount)}
+      {item("paseoAgents", agentsLabel, "Bot")}
       {item("usage", usageLabel, "BarChart3")}
       {item("extensions", extensionsLabel, "Blocks")}
       {item("trash", trashLabel, "Trash2")}
