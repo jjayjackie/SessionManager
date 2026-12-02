@@ -1,4 +1,3 @@
-import type { OwnedSubscription, PaseoAgent, PaseoAgentListResult } from "@getpaseo/client";
 import type {
   PluginAgentPanelProps,
   PluginButtonContentProps,
@@ -27,6 +26,10 @@ import { messages } from "./messages";
 import { SessionStatusPillBar, SessionTelemetryCards } from "./session-telemetry";
 import { SwarmStatusCard } from "./swarm-status-card";
 import { Badge, Banner, Button, ProviderLogo, providerBrandColor } from "./ui";
+
+type PaseoAgentListResult = Awaited<ReturnType<PluginClientContext["paseo"]["agents"]["list"]>>;
+type PaseoAgent = PaseoAgentListResult["entries"][number]["agent"];
+type PaseoAgentSubscription = { release(): Promise<void> };
 
 export const AGENT_PANEL_ID = "agent-telemetry";
 export const CONTEXT_PILL_ID = "session-context";
@@ -306,7 +309,7 @@ export function attachAgentWidgets(
   let wakeTimer: ReturnType<typeof setTimeout> | null = null;
   let nextScheduledWakeAt = 0;
   const hub = createAgentTelemetryHub();
-  let agentSub: OwnedSubscription<PaseoAgentListResult> | null = null;
+  let agentSub: PaseoAgentSubscription | null = null;
   let unsubAgentObserver: (() => void) | null = null;
 
   const actions: AgentWidgetActions = {
