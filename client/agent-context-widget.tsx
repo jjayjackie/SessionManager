@@ -72,13 +72,13 @@ const MAX_CONSECUTIVE_HIGH_PRIORITY_POPS = 4;
 const MAX_AGENT_PAGES = 20;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 
-const contextRingIconCache = new Map<string, PluginIcon>();
+const contextRingIconCache = new Map<string, { svg: string }>();
 
 /**
- * Builds a pure geometric cross-platform circular context-usage ring SVG (`PluginIcon`) using
+ * Builds a pure geometric cross-platform circular context-usage ring SVG (`{ svg: string }`) using
  * `currentColor` (zero hardcoded colors, compliant with Paseo's `findSvgIconProblem` contract).
  */
-export function buildContextRingIcon(percent: number | null): PluginIcon {
+export function buildContextRingIcon(percent: number | null): { svg: string } {
   const bucket =
     percent != null && Number.isFinite(percent)
       ? Math.max(0, Math.min(100, Math.round(percent)))
@@ -110,7 +110,7 @@ export function buildContextRingIcon(percent: number | null): PluginIcon {
     inner = `${track}${arc}${highDot}`;
   }
 
-  const icon: PluginIcon = {
+  const icon: { svg: string } = {
     svg:
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
       inner +
@@ -123,7 +123,10 @@ export function buildContextRingIcon(percent: number | null): PluginIcon {
 /** Static ring emblem used for sidebar tab and Command Center registration. */
 export const CONTEXT_RING_STATIC_ICON: PluginIcon = buildContextRingIcon(65);
 
-function resolveContextRing(data: AgentTelemetryOutput | null): { key: string; icon: PluginIcon } {
+function resolveContextRing(data: AgentTelemetryOutput | null): {
+  key: string;
+  icon: { svg: string };
+} {
   const pct = data?.found
     ? (data.summary?.contextUsedPercent ?? data.telemetry?.context.usedPercent ?? null)
     : null;
@@ -140,7 +143,7 @@ function resolveContextRing(data: AgentTelemetryOutput | null): { key: string; i
 function resolvePillEntryIcon(
   entry: ContextPillEntry | null,
   data: AgentTelemetryOutput | null,
-): { key: string; icon: PluginIcon } {
+): { key: string; icon: { svg: string } | "Zap" | "Coins" | "Activity" } {
   if (!entry || entry.icon === "ring") {
     const ring = resolveContextRing(data);
     return { key: `ring:${ring.key}`, icon: ring.icon };
