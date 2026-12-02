@@ -1,16 +1,30 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, cp, lstat, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { PaseoAgentSessionCleanupSchema, PaseoAgentsPreviewDeleteOutputSchema } from "../shared/agents-schema";
 import { ConversationInputSchema } from "../shared/conversation-schema";
 import { hostKey, resumeCommand } from "../shared/format";
 import { DeleteInputSchema, DetailOutputSchema, ListInputSchema, ListOutputSchema, PurgeInputSchema, RestoreInputSchema, TrashListOutputSchema } from "../shared/schema";
 import { AgentTelemetryInputSchema, UsageQueryInputSchema } from "../shared/usage-schema";
-import { discoverRoots, rootId } from "./roots";
-import { sessionKey } from "./scanner";
+import type { PlannedFile } from "./artifacts";
+import {
+  codexLockExists,
+  codexLockSessionIds,
+  createClaudeLiveChecker,
+  createPaseoLiveIndex,
+  isAntigravitySessionLive,
+  isSafeSinglePathSegment,
+  paseoAgentsSnapshot,
+  paseoProjectDirNameFromCwd,
+  type PaseoAgentsSnapshot,
+} from "./live";
+import { discoverRoots, rootId, type AgentRoot } from "./roots";
+import { sessionKey, type CatalogSession } from "./scanner";
 import { SessionManager } from "./service";
+import { querySqliteReadOnlyResult } from "./sqlite";
 import { MoveCleanupError, movePath, openRegularReadNoFollow, Trash, type Manifest } from "./trash";
 import {
   age,
@@ -3401,6 +3415,3588 @@ describe("Parent-child swarm and subagent session hierarchy", () => {
       const laterDetail = DetailOutputSchema.parse(await m.detail(key(laterId)));
       assert.equal(laterDetail.session.sessionId, laterId);
       assert.equal(rootsCalls, rootsBeforeDetail + 2);
+    } finally {
+      await host.cleanup();
+    }
+  });
+});
+
+describe("Cascade delete session trees for archived Paseo agents", () => {
+  async function ageTree(targetPath: string, seconds = 3600): Promise<void> {
+    let info;
+    try {
+      info = await lstat(targetPath);
+    } catch {
+      return;
+    }
+    if (info.isSymbolicLink()) return;
+    if (info.isDirectory()) {
+      for (const entry of await readdir(targetPath)) {
+        await ageTree(join(targetPath, entry), seconds);
+      }
+    }
+    await age(targetPath, seconds);
+  }
+
+  async function ageAgySession(host: FakeHost, id: string, options: { keepDbFresh?: boolean } = {}): Promise<void> {
+    if (!options.keepDbFresh) {
+      await ageTree(join(host.antigravity, "conversations", `${id}.db`));
+    }
+    await ageTree(join(host.antigravity, "brain", id));
+    await ageTree(join(host.antigravity, "annotations", `${id}.pbtxt`));
+    await ageTree(join(host.antigravity, "presence", `${id}.lock`));
+  }
+
+  it("cascades Claude Code root (<60s) + embedded subagents + legacy + idle standalone child while protecting fresh standalone child", async () => {
+    const host = await makeHost("cascade-claude");
+    try {
+      const rootId = await writeFullSession(host, PROJECT, randomUUID(), "Main Claude task");
+      const keepId = await writeFullSession(host, PROJECT, randomUUID(), "Keep unrelated Claude task");
+      const sentinels = await writeSentinels(host, PROJECT);
+      const beforeSentinels = await digest(sentinels);
+
+      // Additional per-session artifacts: tasks/<id>/, legacy agent-*.jsonl, idle + fresh standalone cross-project children, and sessions-index.json
+      await writeFileDeep(join(host.claude, "tasks", rootId, "task-1.json"), JSON.stringify({ id: "task-1", status: "done" }));
+      await writeFileDeep(
+        join(host.claude, "projects", PROJECT, "agent-legacy77.jsonl"),
+        `${JSON.stringify(user(rootId, "legacy worker", { isSidechain: true }))}\n`,
+      );
+      const orphanChildPath = join(host.claude, "projects", OTHER, "agent-standalone88.jsonl");
+      await writeFileDeep(
+        orphanChildPath,
+        `${JSON.stringify(user(rootId, "cross-project idle standalone subagent", { isSidechain: true, cwd: "/work/other" }))}\n`,
+      );
+      await age(orphanChildPath, 300);
+      const freshChildPath = join(host.claude, "projects", OTHER, "agent-standalone99.jsonl");
+      await writeFileDeep(
+        freshChildPath,
+        `${JSON.stringify(user(rootId, "cross-project fresh standalone subagent", { isSidechain: true, cwd: "/work/other" }))}\n`,
+      );
+      const indexPath = join(host.claude, "projects", PROJECT, "sessions-index.json");
+      await writeFileDeep(
+        indexPath,
+        JSON.stringify({
+          version: 1,
+          originalPath: "/work/app",
+          entries: [
+            { sessionId: rootId, summary: "Main Claude task" },
+            { sessionId: keepId, summary: "Keep unrelated Claude task" },
+          ],
+        }),
+      );
+
+      // Recent guard is active (60s): root is freshly written (<60s), orphanChild is idle (>60s), freshChild is <60s.
+      const m = manager(host, { recentMs: 60_000 });
+      await m.list(query({ provider: "claude" }));
+
+      // Verify tree stats include 1 root + 2 embedded (subagents/agent-a1 + agent-legacy77) + 2 standalone children = 5 total (4 subagents).
+      const stats = await m.lookupCatalogTreeStats("claude", rootId, "/work/app");
+      assert.equal(stats.key, sessionKey(host.root.id, PROJECT, rootId, "claude"));
+      assert.equal(stats.provider, "claude");
+      assert.equal(stats.linkedSessionCount, 5);
+      assert.equal(stats.linkedSubagentCount, 4);
+      assert.equal(stats.hasSwarm, false);
+
+      // Regular previewDelete STILL blocks root on "recent".
+      const regularPreview = await m.previewDelete([stats.key!]);
+      assert.equal(regularPreview.items[0].blocked, "recent");
+
+      // Cascade delete bypasses `recentlyWritten` ONLY on root, cleans up idle child, and PROTECTS fresh standalone child!
+      const cleanup = PaseoAgentSessionCleanupSchema.parse(
+        await m.deleteSessionTreeForAgent({ provider: "claude", sessionId: rootId, cwd: "/work/app" }),
+      );
+      const { resolvedSessionKey: claudeRootKey, resolvedSessionKeys: claudeTreeKeys, ...claudeCounts } = cleanup;
+      assert.equal(claudeRootKey, stats.key);
+      assert.equal(claudeTreeKeys.length, 5);
+      assert.deepEqual(claudeCounts, {
+        matchedCount: 5,
+        deletedCount: 4,
+        embeddedCount: 2,
+        blockedCount: 1,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+
+      // Verify root, embedded subagents, idle standalone child, and artifacts were moved out; fresh child stayed protected.
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${rootId}.jsonl`)), false);
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, rootId)), false);
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, "agent-legacy77.jsonl")), false);
+      assert.equal(await exists(orphanChildPath), false);
+      assert.equal(await exists(freshChildPath), true);
+      assert.equal(await exists(join(host.claude, "todos", `${rootId}-agent-${rootId}.json`)), false);
+      assert.equal(await exists(join(host.claude, "file-history", rootId)), false);
+      assert.equal(await exists(join(host.claude, "session-env", rootId)), false);
+      assert.equal(await exists(join(host.claude, "debug", `${rootId}.txt`)), false);
+      assert.equal(await exists(join(host.claude, "tasks", rootId)), false);
+
+      // Unrelated session, sessions-index.json survivor, and sentinels stay untouched.
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${keepId}.jsonl`)), true);
+      const indexAfter = JSON.parse(await readFile(indexPath, "utf8")) as { entries: { sessionId: string }[] };
+      assert.deepEqual(indexAfter.entries.map((e) => e.sessionId), [keepId]);
+      assert.equal(await digest(sentinels), beforeSentinels);
+
+      // Trash entries are valid and restorable.
+      const trash = await m.listTrash();
+      assert.equal(trash.entries.length, 2);
+      const restored = await m.restore(trash.entries.map((e) => e.trashId));
+      assert.ok(restored.results.every((r) => r.ok));
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${rootId}.jsonl`)), true);
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, rootId, "subagents", "agent-a1.jsonl")), true);
+      assert.equal(await exists(orphanChildPath), true);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("cleans up archived Codex root (<60s) without active lock + idle subagents, while protecting active/fresh Codex forks and fresh writer locks", async () => {
+    const host = await makeHost("cascade-codex");
+    try {
+      const root = await writeFullCodexSession(host, { cwd: "/work/codex-app", title: "Root Codex thread" });
+      const lockedRoot = await writeFullCodexSession(host, { cwd: "/work/codex-app", title: "Locked Codex root" });
+      const keep = await writeFullCodexSession(host, { cwd: "/work/codex-app", title: "Keep Codex thread" });
+      const subId = randomUUID();
+      const grandId = randomUUID();
+      const freshForkId = randomUUID();
+      const lockedForkId = randomUUID();
+
+      const writeCodexChild = async (id: string, payload: Record<string, unknown>, prompt: string, ageIdle: boolean) => {
+        const rollout = join(host.codex, "sessions/2026/11/25", `rollout-2026-11-25T08-00-00-${id}.jsonl`);
+        const capPath = join(host.codex, "tui-thread-reference-capabilities", id);
+        const snapPath = join(host.codex, "shell_snapshots", `${id}.99.sh`);
+        await writeFileDeep(
+          rollout,
+          [
+            { timestamp: "2026-11-25T08:00:00.000Z", type: "session_meta", payload: { id, cwd: "/work/codex-app", ...payload } },
+            { timestamp: "2026-11-25T08:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } },
+          ]
+            .map((r) => JSON.stringify(r))
+            .join("\n") + "\n",
+        );
+        await writeFileDeep(capPath, "");
+        await writeFileDeep(snapPath, "export PATH=/usr/bin\n");
+        if (ageIdle) {
+          await age(rollout, 300);
+          await age(capPath, 300);
+          await age(snapPath, 300);
+        }
+        return rollout;
+      };
+
+      const subRollout = await writeCodexChild(
+        subId,
+        { source: { subagent: { thread_spawn: { parent_thread_id: root.sessionId, depth: 1, agent_nickname: "Euler" } } } },
+        "Audit module A",
+        true,
+      );
+      const grandRollout = await writeCodexChild(
+        grandId,
+        { source: { subagent: { thread_spawn: { parent_thread_id: subId, depth: 2, agent_nickname: "Gauss" } } } },
+        "Verify edge case in module A",
+        true,
+      );
+      // Fork #1: freshly written rollout (<60s), no writer lock -> MUST be protected by descendant `recentlyWritten`.
+      const freshForkRollout = await writeCodexChild(
+        freshForkId,
+        { forked_from_id: root.sessionId },
+        "Active standalone fork (fresh write)",
+        false,
+      );
+      // Fork #2: aged rollout (>60s) WITH an AGED writer lock (1h old) -> MUST STILL be blocked because Codex holds OS flock without updating mtime!
+      const lockedForkRollout = await writeCodexChild(
+        lockedForkId,
+        { forked_from_id: root.sessionId },
+        "Active standalone fork (aged writer lock)",
+        true,
+      );
+      const lockedForkLockPath = join(host.codex, "thread-writer-locks", `${lockedForkId}.lock`);
+      await writeFileDeep(lockedForkLockPath, "");
+      await age(lockedForkLockPath, 3600);
+
+      // Unlocked archived `root` has NO `.lock` file (Codex removes it on clean close) and cleans up <60s;
+      // `lockedRoot` WITH an aged `.lock` file MUST STILL be blocked even though it is the archived root!
+      const lockedRootLockPath = join(host.codex, "thread-writer-locks", `${lockedRoot.sessionId}.lock`);
+      await writeFileDeep(lockedRootLockPath, "");
+      await age(lockedRootLockPath, 3600);
+
+      const indexPath = join(host.codex, "session_index.jsonl");
+      await writeFileDeep(
+        indexPath,
+        [
+          { id: root.sessionId, thread_name: "Root Codex thread" },
+          { id: lockedRoot.sessionId, thread_name: "Locked Codex root" },
+          { id: subId, thread_name: "Euler" },
+          { id: grandId, thread_name: "Gauss" },
+          { id: freshForkId, thread_name: "Fresh Fork" },
+          { id: lockedForkId, thread_name: "Locked Fork" },
+          { id: keep.sessionId, thread_name: "Keep Codex thread" },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n") + "\n",
+      );
+
+      const m = manager(host, { recentMs: 60_000 });
+      await m.list(query({ provider: "codex" }));
+
+      const stats = await m.lookupCatalogTreeStats("codex", root.sessionId, "/work/codex-app");
+      assert.equal(stats.provider, "codex");
+      assert.equal(stats.linkedSessionCount, 5); // root + sub + grand + freshFork + lockedFork
+      assert.equal(stats.linkedSubagentCount, 4);
+      assert.equal(stats.hasSwarm, false);
+
+      // (a) Archived root with no active writer lock cleans up immediately (<60s) + idle subagents;
+      // (b) BOTH standalone forks (fresh rollout write AND fresh writer lock) are blocked & protected!
+      const cleanup = PaseoAgentSessionCleanupSchema.parse(
+        await m.deleteSessionTreeForAgent({ provider: "codex", sessionId: root.sessionId, cwd: "/work/codex-app" }),
+      );
+      const { resolvedSessionKey: codexRootResKey, resolvedSessionKeys: codexTreeKeys, ...codexCounts } = cleanup;
+      assert.equal(codexRootResKey, stats.key);
+      assert.equal(codexTreeKeys.length, 5);
+      assert.deepEqual(codexCounts, {
+        matchedCount: 5,
+        deletedCount: 3,
+        embeddedCount: 0,
+        blockedCount: 2,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+
+      for (const path of [root.rolloutPath, subRollout, grandRollout]) {
+        assert.equal(await exists(path), false);
+      }
+      assert.equal(await exists(freshForkRollout), true);
+      assert.equal(await exists(lockedForkRollout), true);
+      assert.equal(await exists(join(host.codex, "shell_snapshots", `${grandId}.99.sh`)), false);
+      assert.equal(await exists(join(host.codex, "tui-thread-reference-capabilities", subId)), false);
+      assert.equal(await exists(keep.rolloutPath), true);
+
+      // (c) Root WITH a fresh writer lock is ALSO protected (skipRecentGuard never disables writer-lock check!).
+      const lockedRootCleanup = PaseoAgentSessionCleanupSchema.parse(
+        await m.deleteSessionTreeForAgent({ provider: "codex", sessionId: lockedRoot.sessionId, cwd: "/work/codex-app" }),
+      );
+      const lockedRootExpectedKey = sessionKey(host.codexRoot.id, lockedRoot.relDir, lockedRoot.sessionId, "codex");
+      assert.deepEqual(lockedRootCleanup, {
+        matchedCount: 1,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 1,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+        resolvedSessionKey: lockedRootExpectedKey,
+        resolvedSessionKeys: [lockedRootExpectedKey],
+      });
+      assert.equal(await exists(lockedRoot.rolloutPath), true);
+
+      const keptLines = (await readFile(indexPath, "utf8")).trim().split("\n").map((l) => JSON.parse(l) as { id: string });
+      assert.deepEqual(
+        keptLines.map((l) => l.id).sort(),
+        [lockedRoot.sessionId, freshForkId, lockedForkId, keep.sessionId].sort(),
+      );
+      assert.equal((await m.listTrash()).entries.length, 3);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("cascades Antigravity coordinator + subagents + verified members.json swarm workers, aligns preview with roster, protects running/presence-locked workers, and requires POSITIVE coordinator proof", async () => {
+    const host = await makeHost("cascade-agy-swarm");
+    try {
+      const coordId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Swarm Coordinator" });
+      const linkedSubId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Linked Subagent" });
+      const unlinkedWorkerId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Unlinked Swarm Worker" });
+      const unlinkedWorkerChildId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Unlinked Worker Child" });
+      const runningSiblingId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Running Sibling Worker" });
+      const presenceLockedWorkerId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Presence Locked Worker" });
+      const deletedWorkerId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Worker To Delete Alone" });
+      const deletedWorkerChildId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Deleted Worker Child" });
+      // Standalone worker with NO parent pointer and a regular local `roster.json` lacking positive coordinator proof:
+      const rogueWorkerId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Rogue Unlinked Worker" });
+      const innocentSiblingId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Innocent Sibling" });
+      // R2-LOW #1: Aged archived ROOT whose ONLY fresh file is `presence/<id>.lock` — proves root `skipRecentGuard` never bypasses presence lock!
+      const presenceLockedRootId = await writeFullAntigravitySession(host, { cwd: "/work/swarm", title: "Presence Locked Archived Root" });
+
+      // Write coordinator's `.system_generated/swarm/members.json` + `board.jsonl`
+      const coordSwarmDir = join(host.antigravity, "brain", coordId, ".system_generated", "swarm");
+      await writeFileDeep(
+        join(coordSwarmDir, "members.json"),
+        JSON.stringify({
+          title: "Cascade Swarm",
+          members: {
+            coordinator: { conversation_id: coordId, role: "coordinator", phase: "STOPPED" },
+            "unlinked-worker": { conversation_id: unlinkedWorkerId, role: "worker", phase: "STOPPED" },
+            "running-sibling": { conversation_id: runningSiblingId, role: "worker", phase: "RUNNING" },
+            "presence-worker": { conversation_id: presenceLockedWorkerId, role: "worker", phase: "STOPPED" },
+            "solo-worker": { conversation_id: deletedWorkerId, role: "worker", phase: "STOPPED" },
+          },
+        }),
+      );
+      await writeFileDeep(
+        join(coordSwarmDir, "board.jsonl"),
+        `${JSON.stringify({ seq: 1, agent: "coordinator", kind: "brief", time: "2026-12-01 10:00:00", text: "Go" })}\n`,
+      );
+
+      // Negative Trap #1: Symlink inside deletedWorkerId's brain pointing to coordinator's members.json MUST be ignored.
+      await mkdir(join(host.antigravity, "brain", deletedWorkerId, ".system_generated", "swarm"), { recursive: true });
+      await symlink(
+        join(coordSwarmDir, "members.json"),
+        join(host.antigravity, "brain", deletedWorkerId, ".system_generated", "swarm", "members.json"),
+      );
+
+      // Negative Trap #2: Regular local `roster.json` on an unlinked worker with NO coordinator entry listing a sibling MUST seed ZERO external IDs!
+      await writeFileDeep(
+        join(host.antigravity, "brain", rogueWorkerId, ".system_generated", "swarm", "roster.json"),
+        JSON.stringify({
+          members: [
+            { conversation_id: innocentSiblingId, role: "worker", phase: "STOPPED" },
+          ],
+        }),
+      );
+
+      const summariesDb = new DatabaseSync(join(host.antigravity, "conversation_summaries.db"));
+      try {
+        summariesDb.exec(`
+          CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            group_id TEXT NOT NULL DEFAULT ''
+          );
+        `);
+        const ins = summariesDb.prepare(
+          `INSERT INTO conversation_summaries
+            (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, project_id, agent_name, parent_conversation_id, nesting_depth, not_fully_idle, group_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        ins.run(coordId, "Swarm Coordinator", "Swarm Coordinator", 10, "2026-12-01 10:00:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "", "", 0, 0, "");
+        ins.run(linkedSubId, "Linked Subagent", "Linked Subagent", 3, "2026-12-01 10:01:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "sub-helper", coordId, 1, 0, "");
+        ins.run(unlinkedWorkerChildId, "Unlinked Worker Child", "Unlinked Worker Child", 2, "2026-12-01 10:02:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "helper-sub", unlinkedWorkerId, 2, 0, "");
+        ins.run(runningSiblingId, "Running Sibling Worker", "Running Sibling Worker", 5, "2026-12-01 10:03:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "running-sibling", coordId, 1, 0, "swarm-alpha");
+        ins.run(presenceLockedWorkerId, "Presence Locked Worker", "Presence Locked Worker", 4, "2026-12-01 10:03:30+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "presence-worker", coordId, 1, 0, "swarm-alpha");
+        ins.run(deletedWorkerId, "Worker To Delete Alone", "Worker To Delete Alone", 4, "2026-12-01 10:04:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "solo-worker", coordId, 1, 0, "swarm-alpha");
+        ins.run(deletedWorkerChildId, "Deleted Worker Child", "Deleted Worker Child", 2, "2026-12-01 10:05:00+00:00", '["file:///work/swarm"]', "CASCADE_RUN_STATUS_IDLE", "default-cli-project", "solo-sub", deletedWorkerId, 2, 0, "swarm-alpha");
+      } finally {
+        summariesDb.close();
+      }
+
+      // Age idle descendants & root presence locks (keep root `.db` fresh <60s to prove root-only recent bypass!).
+      await ageAgySession(host, coordId, { keepDbFresh: true });
+      await ageAgySession(host, linkedSubId);
+      await ageAgySession(host, unlinkedWorkerId);
+      await ageAgySession(host, unlinkedWorkerChildId);
+      await ageAgySession(host, deletedWorkerId, { keepDbFresh: true });
+      await ageAgySession(host, deletedWorkerChildId);
+      await ageAgySession(host, rogueWorkerId, { keepDbFresh: true });
+      await ageAgySession(host, innocentSiblingId);
+      // Age `presenceLockedWorkerId` and `presenceLockedRootId` DB/brain/annotation, then touch ONLY `presence/<id>.lock` fresh (<60s)!
+      await ageAgySession(host, presenceLockedWorkerId);
+      await writeFileDeep(join(host.antigravity, "presence", `${presenceLockedWorkerId}.lock`), "");
+      await ageAgySession(host, presenceLockedRootId);
+      await writeFileDeep(join(host.antigravity, "presence", `${presenceLockedRootId}.lock`), "");
+
+      const warmMgr = manager(host, { recentMs: 60_000 });
+      await warmMgr.list(query({ provider: "antigravity" }));
+
+      // R2-LOW #1: Aged archived ROOT with ONLY a fresh `presence/<id>.lock` MUST be blocked even on its own root!
+      const presenceRootCleanup = PaseoAgentSessionCleanupSchema.parse(
+        await warmMgr.deleteSessionTreeForAgent({ provider: "antigravity", sessionId: presenceLockedRootId, cwd: "/work/swarm" }),
+      );
+      const presenceRootKey = sessionKey(host.antigravityRoot.id, "conversations", presenceLockedRootId, "antigravity");
+      assert.deepEqual(presenceRootCleanup, {
+        matchedCount: 1,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 1,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+        resolvedSessionKey: presenceRootKey,
+        resolvedSessionKeys: [presenceRootKey],
+      });
+      assert.equal(await exists(join(host.antigravity, "conversations", `${presenceLockedRootId}.db`)), true);
+
+      // R1-Bug #8: Preview `lookupCatalogTreeStats` uses the exact same coordinator-verified roster discovery (all 8 sessions!).
+      const coordStats = await warmMgr.lookupCatalogTreeStats("antigravity", coordId, "/work/swarm");
+      assert.equal(coordStats.hasSwarm, true);
+      assert.equal(coordStats.linkedSessionCount, 8); // coord + linkedSub + unlinkedWorker + unlinkedWorkerChild + runningSibling + presenceLockedWorker + deletedWorker + deletedWorkerChild
+      assert.equal(coordStats.linkedSubagentCount, 7);
+
+      // R1-Bug #5: Regular local `roster.json` without positive coordinator proof seeds ZERO external IDs in preview AND delete!
+      const rogueStats = await warmMgr.lookupCatalogTreeStats("antigravity", rogueWorkerId, "/work/swarm");
+      assert.equal(rogueStats.linkedSessionCount, 1);
+      assert.equal(rogueStats.linkedSubagentCount, 0);
+      const rogueCleanup = PaseoAgentSessionCleanupSchema.parse(
+        await warmMgr.deleteSessionTreeForAgent({ provider: "antigravity", sessionId: rogueWorkerId, cwd: "/work/swarm" }),
+      );
+      const rogueKey = sessionKey(host.antigravityRoot.id, "conversations", rogueWorkerId, "antigravity");
+      assert.deepEqual(rogueCleanup, {
+        matchedCount: 1,
+        deletedCount: 1,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+        resolvedSessionKey: rogueKey,
+        resolvedSessionKeys: [rogueKey],
+      });
+      assert.equal(await exists(join(host.antigravity, "conversations", `${rogueWorkerId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${innocentSiblingId}.db`)), true);
+
+      // CRITICAL NEGATIVE TEST: Deleting a swarm WORKER deletes ONLY that worker + its own child,
+      // NEVER the coordinator or sibling workers (even with a symlinked members.json trap!).
+      const workerCleanup = PaseoAgentSessionCleanupSchema.parse(
+        await warmMgr.deleteSessionTreeForAgent({ provider: "antigravity", sessionId: deletedWorkerId, cwd: "/work/swarm" }),
+      );
+      const { resolvedSessionKey: workerResKey, resolvedSessionKeys: workerTreeKeys, ...workerCounts } = workerCleanup;
+      assert.equal(workerResKey, sessionKey(host.antigravityRoot.id, "conversations", deletedWorkerId, "antigravity"));
+      assert.equal(workerTreeKeys.length, 2);
+      assert.deepEqual(workerCounts, {
+        matchedCount: 2,
+        deletedCount: 2,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+      assert.equal(await exists(join(host.antigravity, "conversations", `${deletedWorkerId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${deletedWorkerChildId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${coordId}.db`)), true);
+      assert.equal(await exists(join(coordSwarmDir, "members.json")), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${linkedSubId}.db`)), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${unlinkedWorkerId}.db`)), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${unlinkedWorkerChildId}.db`)), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${runningSiblingId}.db`)), true);
+
+      // Mark `runningSiblingId` as live via `.db-wal` so it stays protected alongside fresh `presenceLockedWorkerId`!
+      await writeFileDeep(join(host.antigravity, "conversations", `${runningSiblingId}.db-wal`), "live-wal");
+
+      // Cold-catalog manager (no prior list() scan!) + wrapped AGY `plugin:{...}` sessionId envelope.
+      const coldMgr = manager(host, { recentMs: 60_000 });
+      const coordCleanup = PaseoAgentSessionCleanupSchema.parse(
+        await coldMgr.deleteSessionTreeForAgent({
+          provider: "antigravity",
+          sessionId: `plugin:{"version":1,"data":{"sessionId":"${coordId}"}}`,
+          cwd: "/work/swarm",
+        }),
+      );
+      // Matched: coord + linkedSub + unlinkedWorker + unlinkedWorkerChild + runningSibling (blocked) + presenceLockedWorker (blocked) = 6!
+      const { resolvedSessionKey: coordResKey, resolvedSessionKeys: coordTreeKeys, ...coordCounts } = coordCleanup;
+      assert.equal(coordResKey, sessionKey(host.antigravityRoot.id, "conversations", coordId, "antigravity"));
+      assert.equal(coordTreeKeys.length, 6);
+      assert.deepEqual(coordCounts, {
+        matchedCount: 6,
+        deletedCount: 4,
+        embeddedCount: 0,
+        blockedCount: 2,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+      assert.equal(await exists(join(host.antigravity, "conversations", `${coordId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "brain", coordId)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${linkedSubId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${unlinkedWorkerId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${unlinkedWorkerChildId}.db`)), false);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${runningSiblingId}.db`)), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${runningSiblingId}.db-wal`)), true);
+      assert.equal(await exists(join(host.antigravity, "conversations", `${presenceLockedWorkerId}.db`)), true);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("excludes only the deleted Paseo agent ID while still protecting live PIDs, other running agents, and older running agents hidden behind newer idle agents", async () => {
+    const host = await makeHost("cascade-live-guards");
+    try {
+      const rootId = await writeFullSession(host, PROJECT, randomUUID(), "Root with excluded agent");
+      const liveChildPath = join(host.claude, "projects", OTHER, "agent-live-child.jsonl");
+      await writeFileDeep(
+        liveChildPath,
+        `${JSON.stringify(user(rootId, "live standalone child", { isSidechain: true, cwd: "/work/other" }))}\n`,
+      );
+      await age(liveChildPath, 300);
+      // Deleted Paseo agent file still present on disk with running status should be ignored via `excludePaseoAgentId`.
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-deleted-01.json"),
+        JSON.stringify({
+          id: "ag-deleted-01",
+          provider: "claude",
+          title: "Just deleted",
+          lastStatus: "running",
+          createdAt: "2026-12-01T10:00:00Z",
+          persistence: { sessionId: rootId },
+        }),
+      );
+      // Live native Claude process owns `agent-live-child`!
+      await writeFileDeep(
+        join(host.claude, "sessions", "7777.json"),
+        JSON.stringify({ pid: 7777, sessionId: "agent-live-child", status: "busy" }),
+      );
+
+      // Separate session shared by BOTH the excluded agent AND another still-running Paseo agent MUST stay blocked!
+      const sharedId = await writeFullSession(host, PROJECT, randomUUID(), "Shared session");
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-deleted-02.json"),
+        JSON.stringify({
+          id: "ag-deleted-02",
+          provider: "claude",
+          title: "Excluded newer agent",
+          lastStatus: "running",
+          createdAt: "2026-12-01T12:00:00Z",
+          persistence: { sessionId: sharedId },
+        }),
+      );
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-other-live-03.json"),
+        JSON.stringify({
+          id: "ag-other-live-03",
+          provider: "claude",
+          title: "Other active agent",
+          lastStatus: "running",
+          createdAt: "2026-12-01T11:00:00Z",
+          persistence: { sessionId: sharedId },
+        }),
+      );
+
+      // R1-Bug #2 regression: older `running` + newer `idle` + third `archived` agent sharing the SAME native session MUST block & protect!
+      const hiddenRunningId = await writeFullSession(host, PROJECT, randomUUID(), "Older running behind newer idle");
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-older-running-04.json"),
+        JSON.stringify({
+          id: "ag-older-running-04",
+          provider: "claude",
+          title: "Older still-running agent",
+          lastStatus: "running",
+          createdAt: "2026-12-01T08:00:00Z",
+          persistence: { sessionId: hiddenRunningId },
+        }),
+      );
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-newer-idle-05.json"),
+        JSON.stringify({
+          id: "ag-newer-idle-05",
+          provider: "claude",
+          title: "Newer idle agent",
+          lastStatus: "idle",
+          createdAt: "2026-12-01T11:00:00Z",
+          persistence: { sessionId: hiddenRunningId },
+        }),
+      );
+      await writeFileDeep(
+        join(host.paseo, "agents", "ws1", "ag-archived-del-06.json"),
+        JSON.stringify({
+          id: "ag-archived-del-06",
+          provider: "claude",
+          title: "Archived agent being deleted",
+          lastStatus: "closed",
+          archivedAt: "2026-12-01T12:00:00Z",
+          createdAt: "2026-12-01T09:00:00Z",
+          persistence: { sessionId: hiddenRunningId },
+        }),
+      );
+
+      const m = manager(host, { alive: (pid) => pid === 7777, recentMs: 60_000 });
+      const res1 = await m.deleteSessionTreeForAgent({
+        provider: "claude",
+        sessionId: rootId,
+        cwd: "/work/app",
+        excludePaseoAgentId: "ag-deleted-01",
+      });
+      const { resolvedSessionKey: res1Key, resolvedSessionKeys: res1Keys, ...res1Counts } = res1;
+      assert.equal(res1Key, sessionKey(host.root.id, PROJECT, rootId, "claude"));
+      assert.equal(res1Keys.length, 3);
+      assert.deepEqual(res1Counts, {
+        matchedCount: 3, // root + 1 embedded subagent + 1 live standalone child
+        deletedCount: 2, // root + 1 embedded subagent deleted
+        embeddedCount: 1,
+        blockedCount: 1, // live PID child protected!
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${rootId}.jsonl`)), false);
+      assert.equal(await exists(liveChildPath), true);
+
+      const res2 = await m.deleteSessionTreeForAgent({
+        provider: "claude",
+        sessionId: sharedId,
+        cwd: "/work/app",
+        excludePaseoAgentId: "ag-deleted-02",
+      });
+      const { resolvedSessionKey: res2Key, resolvedSessionKeys: res2Keys, ...res2Counts } = res2;
+      assert.equal(res2Key, sessionKey(host.root.id, PROJECT, sharedId, "claude"));
+      assert.equal(res2Keys.length, 2);
+      assert.deepEqual(res2Counts, {
+        matchedCount: 2, // sharedId + its embedded subagent
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 2,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${sharedId}.jsonl`)), true);
+
+      const res3 = await m.deleteSessionTreeForAgent({
+        provider: "claude",
+        sessionId: hiddenRunningId,
+        cwd: "/work/app",
+        excludePaseoAgentId: "ag-archived-del-06",
+      });
+      const { resolvedSessionKey: res3Key, resolvedSessionKeys: res3Keys, ...res3Counts } = res3;
+      assert.equal(res3Key, sessionKey(host.root.id, PROJECT, hiddenRunningId, "claude"));
+      assert.equal(res3Keys.length, 2);
+      assert.deepEqual(res3Counts, {
+        matchedCount: 2,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 2,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+      });
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${hiddenRunningId}.jsonl`)), true);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("resolves multi-root Codex profiles & cwd accurately, never crosses provider roots on traversal, and refreshes catalog before cascade delete", async () => {
+    const host = await makeHost("cascade-multi-root");
+    try {
+      const codexAltDir = join(host.base, "codex-alt");
+      await mkdir(join(codexAltDir, "sessions"), { recursive: true });
+      await mkdir(join(codexAltDir, "archived_sessions"), { recursive: true });
+      const codexAltRoot: AgentRoot = {
+        id: rootId(codexAltDir, "codex"),
+        provider: "codex",
+        path: codexAltDir,
+        real: codexAltDir,
+        isDefault: false,
+        source: "paseo-provider",
+        available: true,
+      };
+      await writeFileDeep(
+        join(host.paseo, "config.json"),
+        JSON.stringify({
+          agents: {
+            providers: {
+              "codex-alt": { extends: "codex", env: { CODEX_HOME: codexAltDir } },
+            },
+          },
+        }),
+      );
+
+      const writeRollout = async (
+        rootDir: string,
+        relDir: string,
+        id: string,
+        cwd: string,
+        extraPayload: Record<string, unknown> = {},
+      ) => {
+        const filePath = join(rootDir, relDir, `rollout-2026-11-25T08-00-00-${id}.jsonl`);
+        await writeFileDeep(
+          filePath,
+          [
+            { timestamp: "2026-11-25T08:00:00.000Z", type: "session_meta", payload: { id, cwd, ...extraPayload } },
+            { timestamp: "2026-11-25T08:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `Task ${id}` }] } },
+          ]
+            .map((r) => JSON.stringify(r))
+            .join("\n") + "\n",
+        );
+        return filePath;
+      };
+
+      // 1. R1-Bug #3: Same thread ID in two Codex roots (regular rollout at `/work/other` vs archived rollout at `/work/target`) -> MUST pick matching `cwd` copy!
+      const dupCwdId = randomUUID();
+      const dupRegularWrongCwd = await writeRollout(host.codex, "sessions/2026/11/25", dupCwdId, "/work/other");
+      const dupArchivedMatchCwd = await writeRollout(codexAltDir, "archived_sessions", dupCwdId, "/work/target");
+
+      // 2. R1-Bug #3: Same thread ID & same `cwd` in both roots, profile `codex-alt` (+100) MUST pick `codexAltRoot` even when archived!
+      const dupProfileId = randomUUID();
+      const profDefaultRegular = await writeRollout(host.codex, "sessions/2026/11/25", dupProfileId, "/work/same");
+      const profAltArchived = await writeRollout(codexAltDir, "archived_sessions", dupProfileId, "/work/same");
+
+      // 3. R1-Bug #4: Parent in root A, child with matching `parent_thread_id` in root B -> MUST NEVER cross roots!
+      const rootAParentId = randomUUID();
+      const rootAParentPath = await writeRollout(host.codex, "sessions/2026/11/25", rootAParentId, "/work/root-a");
+      const rootBCrossChildId = randomUUID();
+      const rootBCrossChildPath = await writeRollout(
+        codexAltDir,
+        "sessions/2026/11/25",
+        rootBCrossChildId,
+        "/work/root-a",
+        { source: { subagent: { thread_spawn: { parent_thread_id: rootAParentId, depth: 1, agent_nickname: "Cross" } } } },
+      );
+      await age(rootBCrossChildPath, 300);
+
+      // 4. R1-Bug #7: Fresh scan inside cascade delete discovers a newly written idle child even when catalog is <15s fresh!
+      const freshScanRootId = randomUUID();
+      const freshScanRootPath = await writeRollout(host.codex, "sessions/2026/11/25", freshScanRootId, "/work/fresh");
+
+      // 5. R2-HIGH #1 (a): Explicit profile dir (`codex-alt`) missing its rollout MUST NOT fall back to trashing a same-ID session in default root!
+      const missingInAltId = randomUUID();
+      const defaultOnlyPath = await writeRollout(host.codex, "sessions/2026/11/25", missingInAltId, "/work/same");
+
+      // 6. R2-HIGH #1 (b): Same sessionId in TWO roots with identical `cwd` and NO explicit profile MUST skip as `"ambiguous_root"`!
+      const ambiguousId = randomUUID();
+      const ambigRootAPath = await writeRollout(host.codex, "sessions/2026/11/25", ambiguousId, "/work/ambig");
+      const ambigRootBPath = await writeRollout(codexAltDir, "sessions/2026/11/25", ambiguousId, "/work/ambig");
+
+      const allRoots = [...host.roots, codexAltRoot];
+      const m = manager(host, { roots: async () => allRoots, recentMs: 60_000 });
+      await m.list(query({ provider: "codex" }));
+
+      // Verify exact cwd, strict profile root, and ambiguity detection in `lookupCatalogTreeStats`.
+      const cwdStats = await m.lookupCatalogTreeStats("codex", dupCwdId, "/work/target");
+      assert.equal(cwdStats.key, sessionKey(codexAltRoot.id, "archived_sessions", dupCwdId, "codex"));
+      const profStats = await m.lookupCatalogTreeStats("codex", dupProfileId, "/work/same", "codex-alt");
+      assert.equal(profStats.key, sessionKey(codexAltRoot.id, "archived_sessions", dupProfileId, "codex"));
+      const missingAltStats = await m.lookupCatalogTreeStats("codex", missingInAltId, "/work/same", "codex-alt", codexAltDir);
+      assert.equal(missingAltStats.key, null);
+      const ambigStats = await m.lookupCatalogTreeStats("codex", ambiguousId, "/work/ambig");
+      assert.equal(ambigStats.key, null);
+      assert.equal(ambigStats.ambiguousRoot, true);
+
+      // Verify cross-root isolation in preview AND cascade delete.
+      const isoStats = await m.lookupCatalogTreeStats("codex", rootAParentId, "/work/root-a");
+      assert.equal(isoStats.linkedSessionCount, 1);
+      assert.equal(isoStats.linkedSubagentCount, 0);
+
+      // Write a brand-new idle subagent AFTER `list()` warmed the catalog (<15s stale window!).
+      const lateSubId = randomUUID();
+      const lateSubPath = await writeRollout(
+        host.codex,
+        "sessions/2026/11/25",
+        lateSubId,
+        "/work/fresh",
+        { source: { subagent: { thread_spawn: { parent_thread_id: freshScanRootId, depth: 1, agent_nickname: "Late" } } } },
+      );
+      await age(lateSubPath, 300);
+
+      // Delete all 6 targets in ONE batched call!
+      const batchResults = await m.deleteSessionTreesForAgents([
+        { provider: "codex", sessionId: dupCwdId, cwd: "/work/target" },
+        { provider: "codex", providerProfile: "codex-alt", providerProfileDir: codexAltDir, sessionId: dupProfileId, cwd: "/work/same" },
+        { provider: "codex", sessionId: rootAParentId, cwd: "/work/root-a" },
+        { provider: "codex", sessionId: freshScanRootId, cwd: "/work/fresh" },
+        { provider: "codex", providerProfile: "codex-alt", providerProfileDir: codexAltDir, sessionId: missingInAltId, cwd: "/work/same" },
+        { provider: "codex", sessionId: ambiguousId, cwd: "/work/ambig" },
+      ]);
+      assert.equal(batchResults.length, 6);
+      assert.equal(batchResults[0].deletedCount, 1);
+      assert.equal(batchResults[0].trashedAny, true);
+      assert.equal(batchResults[1].deletedCount, 1);
+      assert.equal(batchResults[1].trashedAny, true);
+      assert.equal(batchResults[2].matchedCount, 1);
+      assert.equal(batchResults[2].deletedCount, 1);
+      assert.equal(batchResults[3].matchedCount, 2); // root + lateSub discovered by fresh scan!
+      assert.equal(batchResults[3].deletedCount, 2);
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchResults[4]), {
+        matchedCount: 0,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: true,
+        invalidSessionId: false,
+        skippedReason: "not_found",
+        resolvedSessionKey: null,
+        resolvedSessionKeys: [],
+      });
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchResults[5]), {
+        matchedCount: 0,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: true,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: "ambiguous_root",
+        resolvedSessionKey: null,
+        resolvedSessionKeys: [],
+      });
+
+      // Assert exact on-disk outcomes:
+      assert.equal(await exists(dupArchivedMatchCwd), false);
+      assert.equal(await exists(dupRegularWrongCwd), true);
+      assert.equal(await exists(profAltArchived), false);
+      assert.equal(await exists(profDefaultRegular), true);
+      assert.equal(await exists(rootAParentPath), false);
+      assert.equal(await exists(rootBCrossChildPath), true);
+      assert.equal(await exists(freshScanRootPath), false);
+      assert.equal(await exists(lateSubPath), false);
+      assert.equal(await exists(defaultOnlyPath), true);
+      assert.equal(await exists(ambigRootAPath), true);
+      assert.equal(await exists(ambigRootBPath), true);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("batches deleteSessionTreesBatch in ONE scan, handles real partial trash (complete: false), deduplicates overlapping agents while propagating per-agent status, and enforces expectedSessionKeys + commit-time liveness", async () => {
+    const host = await makeHost("cascade-batch-partial");
+    try {
+      const okId = await writeFullSession(host, PROJECT, randomUUID(), "Healthy session");
+      const partialId = await writeFullSession(host, PROJECT, randomUUID(), "Partial trash session");
+
+      let rootScanCount = 0;
+      // Real `Trash` subclass: moves ALL payload files into Trash, then fails the final `status: "complete"` manifest write (`complete: false`)!
+      class RealPartialFinalManifestTrash extends Trash {
+        protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+          if (manifest.status === "complete" && manifest.sessionId === partialId) {
+            throw Object.assign(new Error("ENOSPC: simulated final manifest write failure"), { code: "ENOSPC" });
+          }
+          await super.writeManifest(trashId, manifest);
+        }
+      }
+      const partialTrash = new RealPartialFinalManifestTrash(host.trash);
+
+      const m = new SessionManager({
+        roots: async () => {
+          rootScanCount += 1;
+          return host.roots;
+        },
+        paseoHome: host.paseo,
+        trash: partialTrash,
+        alive: () => false,
+        recentMs: 60_000,
+      });
+
+      // Pass TWO overlapping targets pointing to `partialId` plus okId, missing, and invalid ID:
+      const batchOut = await m.deleteSessionTreesBatch([
+        { provider: "claude", sessionId: okId, cwd: "/work/app" },
+        { provider: "claude", sessionId: partialId, cwd: "/work/app" },
+        { provider: "claude", sessionId: partialId, cwd: "/work/app" },
+        { provider: "claude", sessionId: randomUUID(), cwd: "/work/app" },
+        { provider: "claude", sessionId: "../escape", cwd: "/work/app" },
+      ]);
+      // ONE fresh scan across the entire 5-target batch!
+      assert.equal(rootScanCount, 1);
+
+      // Deduplicated physical totals count `partialId` ONCE (weight 2), NOT twice!
+      assert.equal(batchOut.deletedSessionsCount, 2);
+      assert.equal(batchOut.blockedSessionsCount, 0);
+      assert.equal(batchOut.failedSessionsCount, 2);
+
+      // Real payload files for `partialId` actually moved into Trash as an incomplete recoverable entry!
+      assert.equal(await exists(join(host.claude, "projects", PROJECT, `${partialId}.jsonl`)), false);
+      const trashList = await m.listTrash();
+      const partialEntry = trashList.entries.find((e) => e.sessionId === partialId);
+      assert.ok(partialEntry);
+      assert.equal(partialEntry.status, "incomplete");
+
+      const okKey = sessionKey(host.root.id, PROJECT, okId, "claude");
+      const okSubKey = `${host.root.id}/${PROJECT}/${okId}/subagent/agent-a1`;
+      const partialKey = sessionKey(host.root.id, PROJECT, partialId, "claude");
+      const partialSubKey = `${host.root.id}/${PROJECT}/${partialId}/subagent/agent-a1`;
+
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchOut.results[0]), {
+        matchedCount: 2,
+        deletedCount: 2,
+        embeddedCount: 1,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+        resolvedSessionKey: okKey,
+        resolvedSessionKeys: [okKey, okSubKey].sort(),
+      });
+      // BOTH overlapping agents receive truthful `trashedAny: true`, `partialTrash: true`, and `skippedReason: "partial_trash"`!
+      for (const idx of [1, 2] as const) {
+        assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchOut.results[idx]), {
+          matchedCount: 2,
+          deletedCount: 0,
+          embeddedCount: 0,
+          blockedCount: 0,
+          failedCount: 2,
+          trashedAny: true,
+          partialTrash: true,
+          timedOut: false,
+          planChangedCount: 0,
+          ambiguousRoot: false,
+          notFound: false,
+          invalidSessionId: false,
+          skippedReason: "partial_trash",
+          resolvedSessionKey: partialKey,
+          resolvedSessionKeys: [partialKey, partialSubKey].sort(),
+        });
+      }
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchOut.results[3]), {
+        matchedCount: 0,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: true,
+        invalidSessionId: false,
+        skippedReason: "not_found",
+        resolvedSessionKey: null,
+        resolvedSessionKeys: [],
+      });
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batchOut.results[4]), {
+        matchedCount: 0,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: true,
+        skippedReason: "invalid_session_id",
+        resolvedSessionKey: null,
+        resolvedSessionKeys: [],
+      });
+      // R3-MED #3: Deduplicated per-session outcomes map records exact outcome per physical session key.
+      assert.equal(batchOut.sessionOutcomes[okKey], "deleted");
+      assert.equal(batchOut.sessionOutcomes[okSubKey], "embedded");
+      assert.equal(batchOut.sessionOutcomes[partialKey], "partial_trash");
+      assert.equal(batchOut.sessionOutcomes[partialSubKey], "partial_trash");
+
+      // R2-MEDIUM #2 & R3-MED #5: Fresh server preview deduplicates overlapping agents, returns explicit
+      // identity arrays (`rootSessionKeys`, `subagentSessionKeys`, `swarmIds`), and `expectedSessionKeys`
+      // preserves newly spawned sessions as `"plan_changed"` (`planChangedCount: 1`).
+      const codexRoot = await writeFullCodexSession(host, { cwd: "/work/plan", title: "Previewed Codex root" });
+      const previewOut = PaseoAgentsPreviewDeleteOutputSchema.parse(
+        await m.previewSessionTreesForAgents([
+          { agentId: "ag-prev-1", provider: "codex", sessionId: codexRoot.sessionId, cwd: "/work/plan" },
+          { agentId: "ag-prev-2", provider: "codex", sessionId: codexRoot.sessionId, cwd: "/work/plan" },
+        ]),
+      );
+      assert.equal(previewOut.uniqueSessionsCount, 1);
+      assert.equal(previewOut.uniqueSubagentCount, 0);
+      assert.equal(previewOut.sessionKeys.length, 1);
+      assert.deepEqual(previewOut.rootSessionKeys, previewOut.sessionKeys);
+      assert.deepEqual(previewOut.subagentSessionKeys, []);
+      assert.deepEqual(previewOut.swarmIds, []);
+      assert.equal(previewOut.byAgent["ag-prev-1"]?.linkedSessionCount, 1);
+      assert.equal(previewOut.byAgent["ag-prev-2"]?.linkedSessionCount, 1);
+
+      // Spawn a brand-new idle Codex child AFTER preview completed!
+      const unconfirmedChildId = randomUUID();
+      const unconfirmedChildPath = join(host.codex, "sessions/2026/11/25", `rollout-2026-11-25T09-00-00-${unconfirmedChildId}.jsonl`);
+      await writeFileDeep(
+        unconfirmedChildPath,
+        [
+          {
+            timestamp: "2026-11-25T09:00:00.000Z",
+            type: "session_meta",
+            payload: {
+              id: unconfirmedChildId,
+              cwd: "/work/plan",
+              source: { subagent: { thread_spawn: { parent_thread_id: codexRoot.sessionId, depth: 1, agent_nickname: "LateSpawn" } } },
+            },
+          },
+          { timestamp: "2026-11-25T09:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Late spawn" }] } },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n",
+      );
+      await age(unconfirmedChildPath, 300);
+
+      const unconfirmedChildKey = sessionKey(host.codexRoot.id, "sessions/2026/11/25", unconfirmedChildId, "codex");
+      const guardedOut = await m.deleteSessionTreesBatch(
+        [{ provider: "codex", sessionId: codexRoot.sessionId, cwd: "/work/plan" }],
+        { expectedSessionKeys: previewOut.sessionKeys },
+      );
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(guardedOut.results[0]), {
+        matchedCount: 2,
+        deletedCount: 1, // confirmed root moved
+        embeddedCount: 0,
+        blockedCount: 1, // unconfirmed newly-spawned child preserved!
+        failedCount: 0,
+        trashedAny: true,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 1,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: "plan_changed",
+        resolvedSessionKey: previewOut.sessionKeys[0],
+        resolvedSessionKeys: [previewOut.sessionKeys[0], unconfirmedChildKey].sort(),
+      });
+      assert.equal(guardedOut.sessionOutcomes[previewOut.sessionKeys[0]], "deleted");
+      assert.equal(guardedOut.sessionOutcomes[unconfirmedChildKey], "plan_changed");
+      assert.equal(await exists(codexRoot.rolloutPath), false);
+      assert.equal(await exists(unconfirmedChildPath), true);
+
+      // R4-MED #8: Batch 2 targeting the already-deleted `codexRoot` with the same `expectedSessionKeys`
+      // gets `notFound: true` WITH `resolvedSessionKey` populated from `expectedSessionKeys` so the client
+      // suppresses redundant cross-batch `not_found` warnings!
+      const batch2HintOut = await m.deleteSessionTreesBatch(
+        [{ provider: "codex", sessionId: codexRoot.sessionId, cwd: "/work/plan" }],
+        { expectedSessionKeys: previewOut.sessionKeys },
+      );
+      assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(batch2HintOut.results[0]), {
+        matchedCount: 0,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 0,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: true,
+        invalidSessionId: false,
+        skippedReason: "not_found",
+        resolvedSessionKey: previewOut.sessionKeys[0],
+        resolvedSessionKeys: [previewOut.sessionKeys[0]],
+      });
+
+      // R2-HIGH #3: Commit-time liveness revalidation inside `Trash.moveIn` `beforeCommit` aborts with ZERO disk writes
+      // when a Codex writer acquires `thread-writer-locks/<id>.lock` AFTER `blockedNow` passed!
+      const raceCodex = await writeFullCodexSession(host, { cwd: "/work/race", title: "Commit-time race Codex" });
+      class LockRaceTrash extends Trash {
+        override async moveIn(
+          meta: Parameters<Trash["moveIn"]>[0],
+          files: Parameters<Trash["moveIn"]>[1],
+          afterMove: Parameters<Trash["moveIn"]>[2],
+          realpathCache?: Parameters<Trash["moveIn"]>[3],
+          beforeCommit?: Parameters<Trash["moveIn"]>[4],
+          beforeClaim?: Parameters<Trash["moveIn"]>[5],
+          beforeSourceRename?: Parameters<Trash["moveIn"]>[6],
+          afterSourceClaim?: Parameters<Trash["moveIn"]>[7],
+        ) {
+          if (meta.sessionId === raceCodex.sessionId) {
+            await writeFileDeep(join(host.codex, "thread-writer-locks", `${raceCodex.sessionId}.lock`), "");
+          }
+          return super.moveIn(meta, files, afterMove, realpathCache, beforeCommit, beforeClaim, beforeSourceRename, afterSourceClaim);
+        }
+      }
+      const raceMgr = manager(host, { trash: new LockRaceTrash(host.trash), recentMs: 60_000 });
+      const raceRes = PaseoAgentSessionCleanupSchema.parse(
+        await raceMgr.deleteSessionTreeForAgent({ provider: "codex", sessionId: raceCodex.sessionId, cwd: "/work/race" }),
+      );
+      const raceCodexKey = sessionKey(host.codexRoot.id, raceCodex.relDir, raceCodex.sessionId, "codex");
+      assert.deepEqual(raceRes, {
+        matchedCount: 1,
+        deletedCount: 0,
+        embeddedCount: 0,
+        blockedCount: 1,
+        failedCount: 0,
+        trashedAny: false,
+        partialTrash: false,
+        timedOut: false,
+        planChangedCount: 0,
+        ambiguousRoot: false,
+        notFound: false,
+        invalidSessionId: false,
+        skippedReason: null,
+        resolvedSessionKey: raceCodexKey,
+        resolvedSessionKeys: [raceCodexKey],
+      });
+      assert.equal(await exists(raceCodex.rolloutPath), true);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("preserves POSIX trailing-space roots end-to-end through discoverRoots, unifies nested Claude subagent inventory, and closes staging & post-claim races via beforeClaim/beforeSourceRename", async () => {
+    const host = await makeHost("cascade-r3-guards");
+    try {
+      // 1. R3-HIGH #3 & R4-MED #5: End-to-end POSIX trailing-space root preservation through `discoverRoots`
+      //    (preserving exact trailing spaces in env & Paseo config, zero lexical `root.path` fallback).
+      if (process.platform !== "win32") {
+        const plainDir = join(host.base, "codex-space");
+        const trailingDir = join(host.base, "codex-space ");
+        await mkdir(join(plainDir, "sessions/2026/11/25"), { recursive: true });
+        await mkdir(join(trailingDir, "sessions/2026/11/25"), { recursive: true });
+        const plainReal = await realpath(plainDir);
+        const trailingReal = await realpath(trailingDir);
+
+        await writeFileDeep(
+          join(host.paseo, "config.json"),
+          JSON.stringify({
+            agents: {
+              providers: {
+                "codex-trailing": { extends: "codex", env: { CODEX_HOME: trailingDir } },
+              },
+            },
+          }),
+        );
+
+        // Discover roots end-to-end via `discoverRoots` with `CODEX_HOME: plainDir` + config `codex-trailing: trailingDir`!
+        const discovered = await discoverRoots({
+          home: host.base,
+          paseoHome: host.paseo,
+          env: { CODEX_HOME: plainDir },
+        });
+        const discoveredPlain = discovered.find((r) => r.provider === "codex" && r.real === plainReal);
+        const discoveredTrailing = discovered.find((r) => r.provider === "codex" && r.real === trailingReal);
+        assert.ok(discoveredPlain, "discoverRoots must preserve plain CODEX_HOME root");
+        assert.ok(discoveredTrailing, "discoverRoots must preserve trailing-space CODEX_HOME root verbatim");
+        assert.notEqual(discoveredPlain.id, discoveredTrailing.id);
+
+        const writeCodex = async (rootDir: string, id: string) => {
+          const rolloutPath = join(rootDir, "sessions/2026/11/25", `rollout-2026-11-25T10-00-00-${id}.jsonl`);
+          await writeFileDeep(
+            rolloutPath,
+            [
+              { timestamp: "2026-11-25T10:00:00.000Z", type: "session_meta", payload: { id, cwd: "/work/space" } },
+              { timestamp: "2026-11-25T10:00:02.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Space root" }] } },
+            ]
+              .map((r) => JSON.stringify(r))
+              .join("\n") + "\n",
+          );
+          return rolloutPath;
+        };
+
+        const sharedId = randomUUID();
+        const plainRollout = await writeCodex(plainReal, sharedId);
+        const trailingRollout = await writeCodex(trailingReal, sharedId);
+        const plainOnlyId = randomUUID();
+        const plainOnlyRollout = await writeCodex(plainReal, plainOnlyId);
+
+        const spaceMgr = manager(host, {
+          roots: () =>
+            discoverRoots({
+              home: host.base,
+              paseoHome: host.paseo,
+              env: { CODEX_HOME: plainDir },
+            }),
+          recentMs: 60_000,
+        });
+        await spaceMgr.list(query({ provider: "codex" }));
+
+        // Profile dir WITH trailing space must match ONLY `discoveredTrailing`, NEVER `discoveredPlain`!
+        const trailingStats = await spaceMgr.lookupCatalogTreeStats(
+          "codex",
+          sharedId,
+          "/work/space",
+          "codex-trailing",
+          trailingDir,
+        );
+        assert.equal(trailingStats.key, sessionKey(discoveredTrailing.id, "sessions/2026/11/25", sharedId, "codex"));
+
+        // When missing from `discoveredTrailing`, explicit trailing-space dir MUST NOT match `discoveredPlain`!
+        const missingTrailingStats = await spaceMgr.lookupCatalogTreeStats(
+          "codex",
+          plainOnlyId,
+          "/work/space",
+          "codex-trailing",
+          trailingDir,
+        );
+        assert.equal(missingTrailingStats.key, null);
+
+        // Cascade delete with trailing-space dir deletes ONLY `trailingRollout` and leaves `plainRollout` + `plainOnlyRollout` untouched!
+        const spaceBatch = await spaceMgr.deleteSessionTreesBatch([
+          {
+            provider: "codex",
+            providerProfile: "codex-trailing",
+            providerProfileDir: trailingDir,
+            sessionId: sharedId,
+            cwd: "/work/space",
+          },
+          {
+            provider: "codex",
+            providerProfile: "codex-trailing",
+            providerProfileDir: trailingDir,
+            sessionId: plainOnlyId,
+            cwd: "/work/space",
+          },
+        ]);
+        assert.equal(spaceBatch.results[0].deletedCount, 1);
+        assert.equal(spaceBatch.results[1].notFound, true);
+        assert.equal(spaceBatch.results[1].skippedReason, "not_found");
+        assert.equal(await exists(trailingRollout), false);
+        assert.equal(await exists(plainRollout), true);
+        assert.equal(await exists(plainOnlyRollout), true);
+      }
+
+      // 2. R3-HIGH #4 & R3-HIGH #5: Staging-window races (AFTER `beforeCommit`, BEFORE `beforeClaim` / source claim):
+      const raceHost = await makeHost("cascade-r3-staging");
+      try {
+        const claudeStagingId = await writeFullSession(raceHost, PROJECT, randomUUID(), "Claude staging race");
+        const claudeTxPath = join(raceHost.claude, "projects", PROJECT, `${claudeStagingId}.jsonl`);
+        const claudeSubDir = join(raceHost.claude, "projects", PROJECT, claudeStagingId, "subagents");
+        const claudeLateSubPath = join(claudeSubDir, "agent-late.jsonl");
+
+        const codexStaging = await writeFullCodexSession(raceHost, { cwd: "/work/staging", title: "Codex staging race" });
+
+        const previewMgr = manager(raceHost, { recentMs: 60_000 });
+        const preview = PaseoAgentsPreviewDeleteOutputSchema.parse(
+          await previewMgr.previewSessionTreesForAgents([
+            { agentId: "ag-stage-claude", provider: "claude", sessionId: claudeStagingId, cwd: "/work/app" },
+            { agentId: "ag-stage-codex", provider: "codex", sessionId: codexStaging.sessionId, cwd: "/work/staging" },
+          ]),
+        );
+        assert.equal(preview.rootSessionKeys.length, 2);
+        assert.equal(preview.subagentSessionKeys.length, 1);
+        assert.equal(preview.sessionKeys.length, 3);
+
+        class StagingRaceTrash extends Trash {
+          protected override async writeManifestToDir(dir: string, manifest: Manifest): Promise<void> {
+            await super.writeManifestToDir(dir, manifest);
+            if (manifest.sessionId === claudeStagingId) {
+              await writeFileDeep(
+                claudeLateSubPath,
+                `${JSON.stringify(user(claudeStagingId, "Late subagent spawned during staging", { isSidechain: true }))}\n`,
+              );
+            } else if (manifest.sessionId === codexStaging.sessionId) {
+              await writeFileDeep(join(raceHost.codex, "thread-writer-locks", `${codexStaging.sessionId}.lock`), "");
+            }
+          }
+        }
+
+        const stagingMgr = manager(raceHost, {
+          trash: new StagingRaceTrash(raceHost.trash),
+          recentMs: 60_000,
+        });
+        const stagingOut = await stagingMgr.deleteSessionTreesBatch(
+          [
+            { provider: "claude", sessionId: claudeStagingId, cwd: "/work/app" },
+            { provider: "codex", sessionId: codexStaging.sessionId, cwd: "/work/staging" },
+          ],
+          { expectedSessionKeys: preview.sessionKeys },
+        );
+
+        const claudeParentKey = sessionKey(raceHost.root.id, PROJECT, claudeStagingId, "claude");
+        const claudeSubKey = `${raceHost.root.id}/${PROJECT}/${claudeStagingId}/subagent/agent-a1`;
+        const codexStagingKey = sessionKey(raceHost.codexRoot.id, codexStaging.relDir, codexStaging.sessionId, "codex");
+
+        assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(stagingOut.results[0]), {
+          matchedCount: 2,
+          deletedCount: 0,
+          embeddedCount: 0,
+          blockedCount: 2,
+          failedCount: 0,
+          trashedAny: false,
+          partialTrash: false,
+          timedOut: false,
+          planChangedCount: 2,
+          ambiguousRoot: false,
+          notFound: false,
+          invalidSessionId: false,
+          skippedReason: "plan_changed",
+          resolvedSessionKey: claudeParentKey,
+          resolvedSessionKeys: [claudeParentKey, claudeSubKey].sort(),
+        });
+        assert.deepEqual(PaseoAgentSessionCleanupSchema.parse(stagingOut.results[1]), {
+          matchedCount: 1,
+          deletedCount: 0,
+          embeddedCount: 0,
+          blockedCount: 1,
+          failedCount: 0,
+          trashedAny: false,
+          partialTrash: false,
+          timedOut: false,
+          planChangedCount: 0,
+          ambiguousRoot: false,
+          notFound: false,
+          invalidSessionId: false,
+          skippedReason: null,
+          resolvedSessionKey: codexStagingKey,
+          resolvedSessionKeys: [codexStagingKey],
+        });
+
+        assert.equal(stagingOut.sessionOutcomes[claudeParentKey], "plan_changed");
+        assert.equal(stagingOut.sessionOutcomes[claudeSubKey], "plan_changed");
+        assert.equal(stagingOut.sessionOutcomes[codexStagingKey], "blocked");
+
+        assert.equal(await exists(claudeTxPath), true);
+        assert.equal(await exists(join(claudeSubDir, "agent-a1.jsonl")), true);
+        assert.equal(await exists(claudeLateSubPath), true);
+        assert.equal(await exists(codexStaging.rolloutPath), true);
+        assert.equal((await stagingMgr.listTrash()).entries.length, 0);
+        const trashDirEntries = await readdir(raceHost.trash).catch(() => [] as string[]);
+        assert.deepEqual(trashDirEntries, []);
+      } finally {
+        await raceHost.cleanup();
+      }
+
+      // 3. R4-HIGH #1: Post-claim-journal races (AFTER `beforeCommit` + `beforeClaim` + `writeManifest` claim journal write,
+      //    immediately before source rename via `beforeSourceRename`) MUST abort cleanly with ZERO files moved,
+      //    ZERO Trash entries, and ZERO `.sm-claim-*` files leaked:
+      //    (a) Codex `.lock` created after claim journal write
+      //    (b) Claude late subagent written after claim journal write (before `session-dir` rename -> rolls back transcript!)
+      //    (c) Claude live PID appearing after claim journal write (fresh uncached PID check!)
+      const postClaimHost = await makeHost("cascade-r4-post-claim");
+      try {
+        const codexClaim = await writeFullCodexSession(postClaimHost, { cwd: "/work/claim", title: "Post-claim Codex" });
+        const claudeSubClaimId = await writeFullSession(postClaimHost, PROJECT, randomUUID(), "Post-claim Claude subagent");
+        const claudePidClaimId = await writeFullSession(postClaimHost, PROJECT, randomUUID(), "Post-claim Claude PID");
+        const claudeSubTxPath = join(postClaimHost.claude, "projects", PROJECT, `${claudeSubClaimId}.jsonl`);
+        const claudeSubLatePath = join(postClaimHost.claude, "projects", PROJECT, claudeSubClaimId, "subagents", "agent-post-claim.jsonl");
+        const claudePidTxPath = join(postClaimHost.claude, "projects", PROJECT, `${claudePidClaimId}.jsonl`);
+
+        const livePids = new Set<number>();
+        let claudeSubClaimTriggered = false;
+
+        class PostClaimRaceTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            const claimIdx = manifest.items.findIndex((item) => Boolean(item.sourceClaimRel));
+            if (manifest.status !== "pending" || claimIdx < 0) return;
+            const claimedItem = manifest.items[claimIdx];
+            if (manifest.sessionId === codexClaim.sessionId && claimedItem.kind === "rollout") {
+              await writeFileDeep(join(postClaimHost.codex, "thread-writer-locks", `${codexClaim.sessionId}.lock`), "");
+            } else if (
+              manifest.sessionId === claudeSubClaimId &&
+              claimedItem.kind === "session-dir" &&
+              !claudeSubClaimTriggered
+            ) {
+              // Transcript has ALREADY moved; now inject late subagent right after `session-dir` claim journal write!
+              // `beforeSourceRename` MUST throw `CleanupPlanChangedError` and roll back the transcript cleanly!
+              claudeSubClaimTriggered = true;
+              await writeFileDeep(
+                claudeSubLatePath,
+                `${JSON.stringify(user(claudeSubClaimId, "Subagent spawned right before session-dir rename", { isSidechain: true }))}\n`,
+              );
+            } else if (manifest.sessionId === claudePidClaimId && claimedItem.kind === "transcript") {
+              livePids.add(9988);
+              await writeFileDeep(
+                join(postClaimHost.claude, "sessions", "9988.json"),
+                JSON.stringify({ pid: 9988, sessionId: claudePidClaimId, status: "busy" }),
+              );
+            }
+          }
+        }
+
+        const fixedNow = Date.now() + 120_000;
+        const claimMgr = manager(postClaimHost, {
+          now: () => fixedNow,
+          alive: (pid) => livePids.has(pid),
+          trash: new PostClaimRaceTrash(postClaimHost.trash, () => fixedNow),
+          recentMs: 60_000,
+        });
+
+        const claimOut = await claimMgr.deleteSessionTreesBatch([
+          { provider: "codex", sessionId: codexClaim.sessionId, cwd: "/work/claim" },
+          { provider: "claude", sessionId: claudeSubClaimId, cwd: "/work/app" },
+          { provider: "claude", sessionId: claudePidClaimId, cwd: "/work/app" },
+        ]);
+
+        assert.equal(claimOut.results[0].deletedCount, 0);
+        assert.equal(claimOut.results[0].blockedCount, 1);
+        assert.equal(claimOut.results[1].deletedCount, 0);
+        assert.equal(claimOut.results[1].planChangedCount, 2);
+        assert.equal(claimOut.results[1].skippedReason, "plan_changed");
+        assert.equal(claimOut.results[2].deletedCount, 0);
+        assert.equal(claimOut.results[2].blockedCount, 2);
+
+        // ALL source files (including rolled-back Claude transcript & late subagent) stay intact, ZERO Trash entries!
+        assert.equal(await exists(codexClaim.rolloutPath), true);
+        assert.equal(await exists(claudeSubTxPath), true);
+        assert.equal(await exists(claudeSubLatePath), true);
+        assert.equal(await exists(claudePidTxPath), true);
+        assert.equal((await claimMgr.listTrash()).entries.length, 0);
+        const postClaimTrashEntries = await readdir(postClaimHost.trash).catch(() => [] as string[]);
+        assert.deepEqual(postClaimTrashEntries, []);
+      } finally {
+        await postClaimHost.cleanup();
+      }
+
+      // 4. R4-HIGH #2: Unified Claude nested-with-spaces subagent inventory (`subagents/nested name/agent-nested.jsonl`)
+      //    has 100% parity across Preview, Confirmation `sessionKeys`/`subagentSessionKeys`, Delete, late-nested drift,
+      //    and conservative blocking on symlinked `subagents/`!
+      const nestedHost = await makeHost("cascade-r4-nested-claude");
+      try {
+        const nestedOkId = await writeFullSession(nestedHost, PROJECT, randomUUID(), "Nested space OK");
+        const nestedOkFile = join(nestedHost.claude, "projects", PROJECT, nestedOkId, "subagents", "nested name", "agent-nested.jsonl");
+        await writeFileDeep(
+          nestedOkFile,
+          `${JSON.stringify(user(nestedOkId, "Nested subagent in space folder", { isSidechain: true }))}\n`,
+        );
+
+        const nestedDriftId = await writeFullSession(nestedHost, PROJECT, randomUUID(), "Nested space drift");
+        const nestedDriftFile = join(nestedHost.claude, "projects", PROJECT, nestedDriftId, "subagents", "nested name", "agent-nested.jsonl");
+        await writeFileDeep(
+          nestedDriftFile,
+          `${JSON.stringify(user(nestedDriftId, "Nested subagent before drift", { isSidechain: true }))}\n`,
+        );
+
+        const symlinkSubId = await writeFullSession(nestedHost, PROJECT, randomUUID(), "Symlinked subagents dir");
+        const outsideTarget = join(nestedHost.base, "outside-sub");
+        await mkdir(outsideTarget, { recursive: true });
+        await symlink(
+          outsideTarget,
+          join(nestedHost.claude, "projects", PROJECT, symlinkSubId, "subagents", "escaped-link"),
+        );
+
+        const nestedMgr = manager(nestedHost, { recentMs: 60_000 });
+        const nestedPreview = PaseoAgentsPreviewDeleteOutputSchema.parse(
+          await nestedMgr.previewSessionTreesForAgents([
+            { agentId: "ag-nested-ok", provider: "claude", sessionId: nestedOkId, cwd: "/work/app" },
+            { agentId: "ag-nested-drift", provider: "claude", sessionId: nestedDriftId, cwd: "/work/app" },
+          ]),
+        );
+        // Each session has 1 root + 2 embedded subagents (`agent-a1` + `nested name/agent-nested`) = 3 -> 6 total!
+        assert.equal(nestedPreview.uniqueSessionsCount, 6);
+        assert.equal(nestedPreview.uniqueSubagentCount, 4);
+        assert.equal(nestedPreview.rootSessionKeys.length, 2);
+        assert.equal(nestedPreview.subagentSessionKeys.length, 4);
+        assert.equal(nestedPreview.sessionKeys.length, 6);
+        assert.equal(
+          nestedPreview.byAgent["ag-nested-ok"]?.rootSessionKey,
+          sessionKey(nestedHost.root.id, PROJECT, nestedOkId, "claude"),
+        );
+
+        // Spawn a late nested subagent inside `subagents/nested name/` AFTER preview!
+        const lateNestedPath = join(
+          nestedHost.claude,
+          "projects",
+          PROJECT,
+          nestedDriftId,
+          "subagents",
+          "nested name",
+          "agent-late-nested.jsonl",
+        );
+        await writeFileDeep(
+          lateNestedPath,
+          `${JSON.stringify(user(nestedDriftId, "Late nested subagent after preview", { isSidechain: true }))}\n`,
+        );
+
+        const nestedDelOut = await nestedMgr.deleteSessionTreesBatch(
+          [
+            { provider: "claude", sessionId: nestedOkId, cwd: "/work/app" },
+            { provider: "claude", sessionId: nestedDriftId, cwd: "/work/app" },
+          ],
+          { expectedSessionKeys: nestedPreview.sessionKeys },
+        );
+        // Confirmed nested-space session deletes all 3 cleanly; drifted session blocks all 4 as `plan_changed`!
+        assert.equal(nestedDelOut.results[0].deletedCount, 3);
+        assert.equal(nestedDelOut.results[0].embeddedCount, 2);
+        assert.equal(nestedDelOut.results[0].planChangedCount, 0);
+        assert.equal(nestedDelOut.results[1].deletedCount, 0);
+        assert.equal(nestedDelOut.results[1].planChangedCount, 4);
+        assert.equal(nestedDelOut.results[1].skippedReason, "plan_changed");
+        assert.equal(await exists(nestedOkFile), false);
+        assert.equal(await exists(nestedDriftFile), true);
+        assert.equal(await exists(lateNestedPath), true);
+
+        // Symlink inside `subagents/` sets `incomplete: true` -> conservatively blocked as `plan_changed` even without expectedSessionKeys!
+        const symlinkDelOut = await nestedMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: symlinkSubId, cwd: "/work/app" },
+        ]);
+        assert.equal(symlinkDelOut.results[0].deletedCount, 0);
+        assert.equal(symlinkDelOut.results[0].planChangedCount, 2);
+        assert.equal(symlinkDelOut.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(join(nestedHost.claude, "projects", PROJECT, `${symlinkSubId}.jsonl`)), true);
+      } finally {
+        await nestedHost.cleanup();
+      }
+
+      // 5. R5-HIGH #2: Brand-new running Paseo agent JSON created in the target session's workspace directory
+      //    AFTER initial sweep (right before source rename, with fixed clock so 1s full-sweep throttle does not fire!)
+      //    MUST be caught by `directOnly: true` workspace-dir stat inside `beforeSourceRename`!
+      const paseoRaceHost = await makeHost("cascade-r5-paseo-ws-race");
+      try {
+        const paseoRaceId = await writeFullSession(paseoRaceHost, PROJECT, randomUUID(), "Paseo workspace race");
+        const paseoRaceTxPath = join(paseoRaceHost.claude, "projects", PROJECT, `${paseoRaceId}.jsonl`);
+        const targetWsDir = join(paseoRaceHost.paseo, "agents", "ws-target");
+        await writeFileDeep(
+          join(targetWsDir, "ag-arch-race.json"),
+          JSON.stringify({
+            id: "ag-arch-race",
+            provider: "claude",
+            cwd: "/work/app",
+            title: "Archived target",
+            lastStatus: "closed",
+            archivedAt: "2026-12-01T08:00:00Z",
+            createdAt: "2026-12-01T07:00:00Z",
+            persistence: { sessionId: paseoRaceId },
+          }),
+        );
+        await writeFileDeep(
+          join(paseoRaceHost.paseo, "agents", "ws-unrelated", "ag-unrelated.json"),
+          JSON.stringify({
+            id: "ag-unrelated",
+            provider: "claude",
+            cwd: "/work/other",
+            title: "Unrelated agent",
+            lastStatus: "idle",
+            createdAt: "2026-12-01T07:00:00Z",
+            persistence: { sessionId: randomUUID() },
+          }),
+        );
+
+        let injectedNewAgent = false;
+        class NewPaseoAgentRaceTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (!injectedNewAgent && manifest.status === "pending" && manifest.sessionId === paseoRaceId && manifest.items[0]?.sourceClaimRel) {
+              injectedNewAgent = true;
+              await writeFileDeep(
+                join(targetWsDir, "ag-new-live-race.json"),
+                JSON.stringify({
+                  id: "ag-new-live-race",
+                  provider: "claude",
+                  cwd: "/work/app",
+                  title: "Brand-new running agent in same workspace",
+                  lastStatus: "running",
+                  createdAt: "2026-12-01T12:00:00Z",
+                  persistence: { sessionId: paseoRaceId },
+                }),
+              );
+            }
+          }
+        }
+        const fixedNow = Date.now() + 120_000;
+        const paseoRaceMgr = manager(paseoRaceHost, {
+          now: () => fixedNow,
+          trash: new NewPaseoAgentRaceTrash(paseoRaceHost.trash, () => fixedNow),
+          recentMs: 60_000,
+        });
+        const paseoRaceOut = await paseoRaceMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: paseoRaceId, cwd: "/work/app", excludePaseoAgentId: "ag-arch-race" },
+        ]);
+        assert.equal(injectedNewAgent, true);
+        assert.equal(paseoRaceOut.results[0].deletedCount, 0);
+        assert.equal(paseoRaceOut.results[0].blockedCount, 2);
+        assert.equal(await exists(paseoRaceTxPath), true);
+        assert.equal((await paseoRaceMgr.listTrash()).entries.length, 0);
+      } finally {
+        await paseoRaceHost.cleanup();
+      }
+
+      // 6. R5-MED #2, R5-MED #3, R5-MED #4 & R6-MED #4:
+      //    (a) Corrupt-content Claude subagent `.jsonl` has exact physical key parity across preview & claim;
+      //    (b) Truly unreadable (`chmod 0o000`) Claude subagent `.jsonl` fails pre-claim readability check cleanly
+      //        BEFORE renaming any source file, leaving ALL files intact and ZERO partial Trash residue!
+      //    (c) Multi-root `not_found` returns strictly unambiguous `resolvedSessionKey: null, resolvedSessionKeys: []`;
+      //    (d) Two consecutive batches sharing `cleanupBatchGroupId` trigger ONLY 1 `fresh()` scan!
+      const r5Host = await makeHost("cascade-r5-inventory-group");
+      const unreadablePathsToRestore: string[] = [];
+      try {
+        const corruptParentId = await writeFullSession(r5Host, PROJECT, randomUUID(), "Corrupt subagent parent");
+        const corruptSubDir = join(r5Host.claude, "projects", PROJECT, corruptParentId, "subagents");
+        const corruptSubFile = join(corruptSubDir, "agent-corrupt.jsonl");
+        await writeFileDeep(corruptSubFile, "{not valid json at all\n\u0000\u0001corrupt\n");
+
+        const grpId1 = await writeFullSession(r5Host, PROJECT, randomUUID(), "Group batch 1");
+        const grpId2 = await writeFullSession(r5Host, PROJECT, randomUUID(), "Group batch 2");
+
+        let rootScans = 0;
+        const r5Mgr = manager(r5Host, {
+          roots: async () => {
+            rootScans += 1;
+            return r5Host.roots;
+          },
+          recentMs: 60_000,
+        });
+
+        const isNonRootUnix = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+        if (isNonRootUnix) {
+          const unreadableParentId = await writeFullSession(r5Host, PROJECT, randomUUID(), "Unreadable subagent parent");
+          const unreadableTxPath = join(r5Host.claude, "projects", PROJECT, `${unreadableParentId}.jsonl`);
+          const unreadableSubDir = join(r5Host.claude, "projects", PROJECT, unreadableParentId, "subagents");
+          const unreadableSiblingFile = join(unreadableSubDir, "agent-a1.jsonl");
+          const unreadableSubFile = join(unreadableSubDir, "agent-unreadable.jsonl");
+          await writeFileDeep(unreadableSubFile, '{"type":"user"}\n');
+          await chmod(unreadableSubFile, 0o000);
+          unreadablePathsToRestore.push(unreadableSubFile);
+
+          const unreadablePreview = PaseoAgentsPreviewDeleteOutputSchema.parse(
+            await r5Mgr.previewSessionTreesForAgents([
+              { agentId: "ag-unreadable", provider: "claude", sessionId: unreadableParentId, cwd: "/work/app" },
+            ]),
+          );
+          assert.equal(unreadablePreview.uniqueSubagentCount, 2);
+          assert.equal(unreadablePreview.subagentSessionKeys.length, 2);
+          assert.equal(unreadablePreview.uniqueSessionsCount, 3);
+          assert.equal(unreadablePreview.sessionKeys.length, 3);
+
+          // Leave `agent-unreadable.jsonl` at `chmod 0o000` throughout cleanup: `Trash.moveIn` pre-claim
+          // readability check MUST fail BEFORE renaming ANY file, leaving ZERO partial Trash residue!
+          const unreadableDel = await r5Mgr.deleteSessionTreesBatch(
+            [{ provider: "claude", sessionId: unreadableParentId, cwd: "/work/app" }],
+            { expectedSessionKeys: unreadablePreview.sessionKeys },
+          );
+          assert.equal(unreadableDel.results[0].deletedCount, 0);
+          assert.equal(unreadableDel.results[0].failedCount, 3);
+          assert.equal(unreadableDel.results[0].trashedAny, false);
+          assert.equal(unreadableDel.results[0].partialTrash, false);
+          assert.equal(await exists(unreadableTxPath), true);
+          assert.equal(await exists(unreadableSiblingFile), true);
+          assert.equal(await exists(unreadableSubFile), true);
+          assert.equal((await r5Mgr.listTrash()).entries.length, 0);
+        }
+
+        const corruptPreview = PaseoAgentsPreviewDeleteOutputSchema.parse(
+          await r5Mgr.previewSessionTreesForAgents([
+            { agentId: "ag-corrupt", provider: "claude", sessionId: corruptParentId, cwd: "/work/app" },
+          ]),
+        );
+        const corruptRootKey = sessionKey(r5Host.root.id, PROJECT, corruptParentId, "claude");
+        assert.equal(corruptPreview.byAgent["ag-corrupt"]?.rootSessionKey, corruptRootKey);
+        assert.equal(corruptPreview.uniqueSubagentCount, 2);
+        assert.equal(corruptPreview.subagentSessionKeys.length, 2);
+        assert.equal(corruptPreview.uniqueSessionsCount, 3);
+        assert.equal(corruptPreview.sessionKeys.length, 3);
+
+        const corruptDel = await r5Mgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: corruptParentId, cwd: "/work/app" }],
+          { expectedSessionKeys: corruptPreview.sessionKeys },
+        );
+        assert.equal(corruptDel.results[0].planChangedCount, 0);
+        assert.equal(corruptDel.results[0].deletedCount, 3);
+        assert.equal(corruptDel.results[0].embeddedCount, 2);
+        assert.equal(corruptDel.results[0].trashedAny, true);
+
+        // Multi-root `not_found` hint MUST stay null/empty when >= 2 roots in `expectedSessionKeys` share `sessionId`!
+        const dupMissingId = randomUUID();
+        const multiRootNotFound = await r5Mgr.deleteSessionTreesBatch(
+          [{ provider: "codex", sessionId: dupMissingId, cwd: "/work/dup" }],
+          {
+            expectedSessionKeys: [
+              `codex/rootA/sessions/2026/11/25/${dupMissingId}`,
+              `codex/rootB/sessions/2026/11/25/${dupMissingId}`,
+            ],
+          },
+        );
+        assert.equal(multiRootNotFound.results[0].notFound, true);
+        assert.equal(multiRootNotFound.results[0].resolvedSessionKey, null);
+        assert.deepEqual(multiRootNotFound.results[0].resolvedSessionKeys, []);
+
+        // Reset scan counter and verify 2 consecutive batches with shared `cleanupBatchGroupId` run ONLY 1 fresh scan!
+        rootScans = 0;
+        const grpBatch1 = await r5Mgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: grpId1, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-run-01" },
+        );
+        assert.equal(rootScans, 1);
+        assert.equal(grpBatch1.results[0].deletedCount, 2);
+
+        const grpBatch2 = await r5Mgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: grpId2, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-run-01" },
+        );
+        assert.equal(rootScans, 1, "second batch in same cleanupBatchGroupId reuses fresh catalog");
+        assert.equal(grpBatch2.results[0].deletedCount, 2);
+        assert.equal(await exists(join(r5Host.claude, "projects", PROJECT, `${grpId1}.jsonl`)), false);
+        assert.equal(await exists(join(r5Host.claude, "projects", PROJECT, `${grpId2}.jsonl`)), false);
+
+        // A new group ID triggers a fresh scan!
+        await r5Mgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: randomUUID(), cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-run-02" },
+        );
+        assert.equal(rootScans, 2);
+      } finally {
+        for (const p of unreadablePathsToRestore) {
+          await chmod(p, 0o644).catch(() => undefined);
+        }
+        await r5Host.cleanup();
+      }
+
+      // 7. R6-HIGH #1: Exact per-agent `expectedRootKey` binding MUST NEVER fall back to a sibling root B
+      //    sharing the same `sessionId` once root A has been trashed, MUST fail closed (`plan_changed`)
+      //    when `expectedRootKey: null` finds a root now on disk, and MUST reject mismatched session keys!
+      const r6RootHost = await makeHost("cascade-r6-expected-root-key");
+      try {
+        const codexBDir = join(r6RootHost.dir, "codex-profile-b");
+        await mkdir(codexBDir, { recursive: true });
+        const codexBReal = await realpath(codexBDir);
+        const codexBRoot: AgentRoot = {
+          id: rootId(codexBReal, "codex"),
+          provider: "codex",
+          path: codexBReal,
+          real: codexBReal,
+          label: "Codex B",
+        };
+        const dupCodexId = randomUUID();
+        const rootACodex = await writeFullCodexSession(r6RootHost, {
+          sessionId: dupCodexId,
+          cwd: "/work/app",
+          title: "Root A copy",
+        });
+        const rootBRolloutPath = join(
+          codexBReal,
+          "sessions/2026/11/24",
+          `rollout-2026-11-24T05-00-00-${dupCodexId}.jsonl`,
+        );
+        await writeFileDeep(
+          rootBRolloutPath,
+          `${[
+            JSON.stringify({
+              timestamp: "2026-11-24T05:00:00.000Z",
+              type: "session_meta",
+              payload: { id: dupCodexId, session_id: dupCodexId, cwd: "/work/other" },
+            }),
+            JSON.stringify({
+              timestamp: "2026-11-24T05:00:01.000Z",
+              type: "response_item",
+              payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Root B copy" }] },
+            }),
+          ].join("\n")}\n`,
+        );
+        const keyA = sessionKey(r6RootHost.codexRoot.id, rootACodex.relDir, dupCodexId, "codex");
+        const keyB = sessionKey(codexBRoot.id, "sessions/2026/11/24", dupCodexId, "codex");
+        const r6RootMgr = manager(r6RootHost, {
+          roots: async () => [...r6RootHost.roots, codexBRoot],
+          recentMs: 60_000,
+        });
+
+        // Batch 1 deletes ONLY root A (`expectedRootKey: keyA`).
+        const b1 = await r6RootMgr.deleteSessionTreesBatch(
+          [{ provider: "codex", sessionId: dupCodexId, cwd: "/work/app", expectedRootKey: keyA }],
+          { expectedSessionKeys: [keyA, keyB] },
+        );
+        assert.equal(b1.results[0].deletedCount, 1);
+        assert.equal(b1.results[0].trashedAny, true);
+        assert.equal(await exists(rootACodex.rolloutPath), false);
+        assert.equal(await exists(rootBRolloutPath), true);
+
+        // Batch 2 targets another archived agent that ALSO confirmed `expectedRootKey: keyA` (even if its cwd
+        // happens to match root B!): MUST return `not_found` with `resolvedSessionKey: keyA` and NEVER touch root B!
+        const b2 = await r6RootMgr.deleteSessionTreesBatch(
+          [{ provider: "codex", sessionId: dupCodexId, cwd: "/work/other", expectedRootKey: keyA }],
+          { expectedSessionKeys: [keyA, keyB] },
+        );
+        assert.equal(b2.results[0].notFound, true);
+        assert.equal(b2.results[0].deletedCount, 0);
+        assert.equal(b2.results[0].resolvedSessionKey, keyA);
+        assert.deepEqual(b2.results[0].resolvedSessionKeys, [keyA]);
+        assert.equal(await exists(rootBRolloutPath), true);
+
+        // Preview confirmed NO root existed (`expectedRootKey: null`), yet root B now exists on disk -> `plan_changed`!
+        const nullExpected = await r6RootMgr.deleteSessionTreesBatch(
+          [{ provider: "codex", sessionId: dupCodexId, cwd: "/work/other", expectedRootKey: null }],
+          { expectedSessionKeys: [keyA, keyB] },
+        );
+        assert.equal(nullExpected.results[0].deletedCount, 0);
+        assert.equal(nullExpected.results[0].planChangedCount, 1);
+        assert.equal(nullExpected.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(rootBRolloutPath), true);
+
+        // Mismatched `expectedRootKey` pointing at a different sessionId MUST be rejected as `plan_changed`!
+        const forgedExpected = await r6RootMgr.deleteSessionTreesBatch(
+          [{ provider: "codex", sessionId: randomUUID(), cwd: "/work/other", expectedRootKey: keyB }],
+          { expectedSessionKeys: [keyA, keyB] },
+        );
+        assert.equal(forgedExpected.results[0].deletedCount, 0);
+        assert.equal(forgedExpected.results[0].planChangedCount, 1);
+        assert.equal(forgedExpected.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(rootBRolloutPath), true);
+      } finally {
+        await r6RootHost.cleanup();
+      }
+
+      // 8. R6-HIGH #2: Cold deterministic Paseo workspace directory (`paseoProjectDirNameFromCwd(cwd)`) with
+      //    ZERO prior indexed entries MUST STILL catch a brand-new running Paseo agent JSON created right before
+      //    claim (`directOnly: true`) even with a fixed clock and >= 2 workspace dirs!
+      const coldWsHost = await makeHost("cascade-r6-cold-paseo-ws");
+      try {
+        const coldCwd = "/work/brand-new-ws";
+        const coldProject = encodeProject(coldCwd);
+        const coldSessionId = randomUUID();
+        const coldTxPath = await writeTranscript(coldWsHost, coldProject, coldSessionId, [
+          user(coldSessionId, "Cold workspace session", { cwd: coldCwd }),
+          assistant(coldSessionId, "Ready"),
+        ]);
+        await writeFileDeep(
+          join(coldWsHost.claude, "projects", coldProject, coldSessionId, "subagents", "agent-a1.jsonl"),
+          `${JSON.stringify(user(coldSessionId, "subtask", { isSidechain: true, cwd: coldCwd }))}\n`,
+        );
+
+        // Pre-create an EMPTY deterministic directory for `coldCwd` (zero `.json` files -> `dirsByCwd` has no entry!)
+        // plus an unrelated workspace dir (`dirSigs.size === 2` so single-dir fallback cannot fire).
+        const coldWsDir = join(coldWsHost.paseo, "agents", paseoProjectDirNameFromCwd(coldCwd));
+        await mkdir(coldWsDir, { recursive: true });
+        await age(coldWsDir, 2_000);
+        await writeFileDeep(
+          join(coldWsHost.paseo, "agents", "ws-unrelated-cold", "ag-other.json"),
+          JSON.stringify({
+            id: "ag-other",
+            provider: "claude",
+            cwd: "/work/other",
+            title: "Other workspace",
+            lastStatus: "idle",
+            createdAt: "2026-12-01T07:00:00Z",
+            persistence: { sessionId: randomUUID() },
+          }),
+        );
+
+        let injectedColdAgent = false;
+        class ColdWsRaceTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (!injectedColdAgent && manifest.status === "pending" && manifest.sessionId === coldSessionId && manifest.items[0]?.sourceClaimRel) {
+              injectedColdAgent = true;
+              await writeFileDeep(
+                join(coldWsDir, "ag-cold-live.json"),
+                JSON.stringify({
+                  id: "ag-cold-live",
+                  provider: "claude",
+                  cwd: coldCwd,
+                  title: "Running agent in cold deterministic workspace dir",
+                  lastStatus: "running",
+                  createdAt: "2026-12-01T12:00:00Z",
+                  persistence: { sessionId: coldSessionId },
+                }),
+              );
+            }
+          }
+        }
+        const fixedColdNow = Date.now() + 120_000;
+        const coldMgr = manager(coldWsHost, {
+          now: () => fixedColdNow,
+          trash: new ColdWsRaceTrash(coldWsHost.trash, () => fixedColdNow),
+          recentMs: 60_000,
+        });
+        const coldOut = await coldMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: coldSessionId, cwd: coldCwd, excludePaseoAgentId: "ag-arch-cold" },
+        ]);
+        assert.equal(injectedColdAgent, true);
+        assert.equal(coldOut.results[0].deletedCount, 0);
+        assert.equal(coldOut.results[0].blockedCount, 2);
+        assert.equal(await exists(coldTxPath), true);
+        assert.equal((await coldMgr.listTrash()).entries.length, 0);
+      } finally {
+        await coldWsHost.cleanup();
+      }
+
+      // 9. R6-HIGH #3: Absent-to-present Claude `<sessionId>/` or `<sessionId>/subagents/` drift MUST be caught
+      //    BOTH across cached `cleanupBatchGroupId` catalog reuse AND inside `beforeSourceRename` right before
+      //    renaming a standalone Claude transcript that had no `session-dir`!
+      const driftClaudeHost = await makeHost("cascade-r6-claude-dir-drift");
+      try {
+        const batch1Id = await writeFullSession(driftClaudeHost, PROJECT, randomUUID(), "Batch 1 normal");
+        const noDirCachedId = randomUUID();
+        const noDirCachedTx = await writeTranscript(driftClaudeHost, PROJECT, noDirCachedId, [
+          user(noDirCachedId, "Cached batch no-dir Claude", { cwd: "/work/app" }),
+          assistant(noDirCachedId, "Done"),
+        ]);
+        const noDirRaceId = randomUUID();
+        const noDirRaceTx = await writeTranscript(driftClaudeHost, PROJECT, noDirRaceId, [
+          user(noDirRaceId, "Before-rename no-dir Claude", { cwd: "/work/app" }),
+          assistant(noDirRaceId, "Done"),
+        ]);
+
+        let driftRootScans = 0;
+        let injectedLateDir = false;
+        const lateRaceSubPath = join(
+          driftClaudeHost.claude,
+          "projects",
+          PROJECT,
+          noDirRaceId,
+          "subagents",
+          "agent-late-race.jsonl",
+        );
+        class LateClaudeDirRaceTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (!injectedLateDir && manifest.status === "pending" && manifest.sessionId === noDirRaceId && manifest.items[0]?.sourceClaimRel) {
+              injectedLateDir = true;
+              await writeFileDeep(
+                lateRaceSubPath,
+                `${JSON.stringify(user(noDirRaceId, "late race subagent", { isSidechain: true }))}\n`,
+              );
+            }
+          }
+        }
+        const fixedDriftNow = Date.now() + 120_000;
+        const driftMgr = manager(driftClaudeHost, {
+          now: () => fixedDriftNow,
+          trash: new LateClaudeDirRaceTrash(driftClaudeHost.trash, () => fixedDriftNow),
+          roots: async () => {
+            driftRootScans += 1;
+            return driftClaudeHost.roots;
+          },
+          recentMs: 60_000,
+        });
+
+        // Batch 1 scans & caches catalog (`noDirCachedId` has no `<sessionId>/` folder at scan time).
+        const driftB1 = await driftMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: batch1Id, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-drift-r6" },
+        );
+        assert.equal(driftRootScans, 1);
+        assert.equal(driftB1.results[0].deletedCount, 2);
+
+        // Before Batch 2 reuses the cached catalog, a late `<noDirCachedId>/subagents/agent-late.jsonl` appears!
+        const lateCachedSubPath = join(
+          driftClaudeHost.claude,
+          "projects",
+          PROJECT,
+          noDirCachedId,
+          "subagents",
+          "agent-late.jsonl",
+        );
+        await writeFileDeep(
+          lateCachedSubPath,
+          `${JSON.stringify(user(noDirCachedId, "late cached subagent", { isSidechain: true }))}\n`,
+        );
+
+        const driftB2 = await driftMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: noDirCachedId, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-drift-r6" },
+        );
+        assert.equal(driftRootScans, 1, "reused group catalog still catches absent-to-present Claude dir drift");
+        assert.equal(driftB2.results[0].deletedCount, 0);
+        assert.equal(driftB2.results[0].planChangedCount, 1);
+        assert.equal(driftB2.results[0].skippedReason, "plan_changed");
+        assert.equal(driftB2.results[0].trashedAny, false);
+        assert.equal(await exists(noDirCachedTx), true);
+        assert.equal(await exists(lateCachedSubPath), true);
+
+        // Now test absent-to-present drift arriving INSIDE `beforeSourceRename` right before renaming transcript!
+        const trashCountBeforeRace = (await driftMgr.listTrash()).entries.length;
+        const driftRaceOut = await driftMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: noDirRaceId, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-drift-r6" },
+        );
+        assert.equal(injectedLateDir, true);
+        assert.equal(driftRaceOut.results[0].deletedCount, 0);
+        assert.equal(driftRaceOut.results[0].planChangedCount, 1);
+        assert.equal(driftRaceOut.results[0].skippedReason, "plan_changed");
+        assert.equal(driftRaceOut.results[0].trashedAny, false);
+        assert.equal(await exists(noDirRaceTx), true);
+        assert.equal(await exists(lateRaceSubPath), true);
+        assert.equal((await driftMgr.listTrash()).entries.length, trashCountBeforeRace);
+      } finally {
+        await driftClaudeHost.cleanup();
+      }
+
+      // 10. R7-HIGH #1: Paseo workspace directories containing spaces & Unicode (e.g. `/work/项目 目录`)
+      //     MUST be discovered and probed cleanly by `paseoAgentsSnapshot` & `directOnly: true` claim checks!
+      assert.equal(isSafeSinglePathSegment("work-项目 目录"), true);
+      assert.equal(isSafeSinglePathSegment(""), false);
+      assert.equal(isSafeSinglePathSegment("."), false);
+      assert.equal(isSafeSinglePathSegment(".."), false);
+      assert.equal(isSafeSinglePathSegment("a/b"), false);
+      assert.equal(isSafeSinglePathSegment("a\\b"), false);
+      assert.equal(isSafeSinglePathSegment("a\0b"), false);
+
+      const unicodeWsHost = await makeHost("cascade-r7-unicode-ws");
+      try {
+        const unicodeCwd = "/work/项目 目录";
+        const unicodeProject = encodeProject(unicodeCwd);
+        const unicodeSid = randomUUID();
+        const unicodeTxPath = await writeTranscript(unicodeWsHost, unicodeProject, unicodeSid, [
+          user(unicodeSid, "Unicode workspace session", { cwd: unicodeCwd }),
+          assistant(unicodeSid, "Done"),
+        ]);
+        await writeFileDeep(
+          join(unicodeWsHost.claude, "projects", unicodeProject, unicodeSid, "subagents", "agent-a1.jsonl"),
+          `${JSON.stringify(user(unicodeSid, "subtask", { isSidechain: true, cwd: unicodeCwd }))}\n`,
+        );
+
+        const unicodeWsDir = join(unicodeWsHost.paseo, "agents", paseoProjectDirNameFromCwd(unicodeCwd));
+        await mkdir(unicodeWsDir, { recursive: true });
+        await age(unicodeWsDir, 2_000);
+        await writeFileDeep(
+          join(unicodeWsHost.paseo, "agents", "ws-other-r7", "ag-other-r7.json"),
+          JSON.stringify({
+            id: "ag-other-r7",
+            provider: "claude",
+            cwd: "/work/other",
+            title: "Other",
+            lastStatus: "idle",
+            createdAt: "2026-12-01T07:00:00Z",
+            persistence: { sessionId: randomUUID() },
+          }),
+        );
+
+        let injectedUnicodeAgent = false;
+        class UnicodeWsRaceTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (!injectedUnicodeAgent && manifest.status === "pending" && manifest.sessionId === unicodeSid && manifest.items[0]?.sourceClaimRel) {
+              injectedUnicodeAgent = true;
+              await writeFileDeep(
+                join(unicodeWsDir, "ag-unicode-live.json"),
+                JSON.stringify({
+                  id: "ag-unicode-live",
+                  provider: "claude",
+                  cwd: unicodeCwd,
+                  title: "Running agent in Unicode space dir",
+                  lastStatus: "running",
+                  createdAt: "2026-12-01T12:00:00Z",
+                  persistence: { sessionId: unicodeSid },
+                }),
+              );
+            }
+          }
+        }
+        const fixedUniNow = Date.now() + 120_000;
+        const unicodeMgr = manager(unicodeWsHost, {
+          now: () => fixedUniNow,
+          trash: new UnicodeWsRaceTrash(unicodeWsHost.trash, () => fixedUniNow),
+          recentMs: 60_000,
+        });
+        const unicodeOut = await unicodeMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: unicodeSid, cwd: unicodeCwd, excludePaseoAgentId: "ag-arch-uni" },
+        ]);
+        assert.equal(injectedUnicodeAgent, true);
+        assert.equal(unicodeOut.results[0].deletedCount, 0);
+        assert.equal(unicodeOut.results[0].blockedCount, 2);
+        assert.equal(await exists(unicodeTxPath), true);
+        assert.equal((await unicodeMgr.listTrash()).entries.length, 0);
+
+        // Also confirm full `paseoAgentsSnapshot` discovers the Unicode + space workspace directory!
+        const uniSnap = await paseoAgentsSnapshot(unicodeWsHost.paseo);
+        assert.equal(uniSnap.runningAgentIdsBySession.get(unicodeSid)?.has("ag-unicode-live"), true);
+      } finally {
+        await unicodeWsHost.cleanup();
+      }
+
+      // 11. R7-HIGH #2: Re-stat after joining an in-flight directory refresh catches a running Paseo agent JSON
+      //     written while the earlier refresh was enumerating!
+      const inflightDirHost = await makeHost("cascade-r7-inflight-dir-restat");
+      try {
+        const inflightCwd = "/work/inflight-restat";
+        const inflightDir = join(inflightDirHost.paseo, "agents", paseoProjectDirNameFromCwd(inflightCwd));
+        await writeFileDeep(
+          join(inflightDir, "ag-seed-0.json"),
+          JSON.stringify({
+            id: "ag-seed-0",
+            provider: "claude",
+            cwd: inflightCwd,
+            title: "Seed idle",
+            lastStatus: "idle",
+            createdAt: "2026-12-01T07:00:00Z",
+            persistence: { sessionId: randomUUID() },
+          }),
+        );
+        await age(inflightDir, 5_000);
+        const fixedInflightNow = Date.now() + 120_000;
+        const liveIndex = await createPaseoLiveIndex(inflightDirHost.paseo, () => fixedInflightNow);
+
+        // Mutate the directory with filler idle JSONs to force an active `scanWorkspaceDir`, then write
+        // a brand-new running agent JSON while refresh #1 is in-flight and join from refresh #2!
+        for (let k = 1; k <= 12; k += 1) {
+          await writeFileDeep(
+            join(inflightDir, `ag-filler-${k}.json`),
+            JSON.stringify({
+              id: `ag-filler-${k}`,
+              provider: "claude",
+              cwd: inflightCwd,
+              title: `Filler ${k}`,
+              lastStatus: "idle",
+              createdAt: "2026-12-01T08:00:00Z",
+              persistence: { sessionId: randomUUID() },
+            }),
+          );
+        }
+        await age(inflightDir, 2_000);
+
+        const midRaceSid = randomUUID();
+        const firstRefresh = liveIndex.isSessionRunningNow(randomUUID(), undefined, {
+          directOnly: true,
+          cwd: inflightCwd,
+        });
+        await writeFileDeep(
+          join(inflightDir, "ag-mid-race.json"),
+          JSON.stringify({
+            id: "ag-mid-race",
+            provider: "claude",
+            cwd: inflightCwd,
+            title: "Mid-refresh live agent",
+            lastStatus: "running",
+            createdAt: "2026-12-01T12:00:00Z",
+            persistence: { sessionId: midRaceSid },
+          }),
+        );
+        const secondRefresh = liveIndex.isSessionRunningNow(midRaceSid, undefined, {
+          directOnly: true,
+          cwd: inflightCwd,
+        });
+        await firstRefresh;
+        assert.equal(await secondRefresh, true);
+      } finally {
+        await inflightDirHost.cleanup();
+      }
+
+      // 12. R7-HIGH #3: Confirmed `ENOENT` absence check when Claude move plan omits `"session-dir"`
+      //     (even when `session.sessionDir` was truthy in catalog!) + `entry()` never silently drops
+      //     an unreadable (`chmod 0o000`) Claude `<sessionId>` directory!
+      const r7DirGuardHost = await makeHost("cascade-r7-claude-dir-guard");
+      const r7ChmodDirsToRestore: string[] = [];
+      try {
+        const seedClaudeId = await writeFullSession(r7DirGuardHost, PROJECT, randomUUID(), "Seed batch 1");
+        const symDirParentId = await writeFullSession(r7DirGuardHost, PROJECT, randomUUID(), "Symlinked dir parent");
+        const symDirParentTx = join(r7DirGuardHost.claude, "projects", PROJECT, `${symDirParentId}.jsonl`);
+        const symDirPath = join(r7DirGuardHost.claude, "projects", PROJECT, symDirParentId);
+        const symAsideDir = join(r7DirGuardHost.dir, "claude-dir-aside");
+
+        const r7DirMgr = manager(r7DirGuardHost, { recentMs: 60_000 });
+        // Populate group catalog while `symDirParentId` has a real `sessionDir`.
+        const seedDel = await r7DirMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: seedClaudeId, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-r7-high3" },
+        );
+        assert.equal(seedDel.results[0].deletedCount, 2);
+
+        // Swap `symDirPath` for a symlink: `entry()` omits `"session-dir"` (`movesClaudeSessionDir === false`)
+        // even though `session.sessionDir` was truthy in the catalog! `assertClaudeSessionDirConfirmedAbsent`
+        // MUST reject non-ENOENT with `plan_changed` and preserve the parent transcript!
+        await rename(symDirPath, symAsideDir);
+        await symlink(symAsideDir, symDirPath);
+        const trashBeforeSym = (await r7DirMgr.listTrash()).entries.length;
+        const symSwapOut = await r7DirMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: symDirParentId, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-r7-high3" },
+        );
+        assert.equal(symSwapOut.results[0].deletedCount, 0);
+        assert.equal(symSwapOut.results[0].planChangedCount, 2);
+        assert.equal(symSwapOut.results[0].blockedCount, 2);
+        assert.equal(symSwapOut.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(symDirParentTx), true);
+        assert.equal((await r7DirMgr.listTrash()).entries.length, trashBeforeSym);
+
+        // On non-root Unix, `chmod 0o000` on a cataloged `<sessionId>` dir MUST NOT be silently dropped
+        // by `entry()` and MUST keep parent transcript + dir intact with zero new Trash entries!
+        const isNonRootUnixR7 = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+        if (isNonRootUnixR7) {
+          const chmodParentId = await writeFullSession(r7DirGuardHost, PROJECT, randomUUID(), "Chmod 000 dir parent");
+          const chmodParentTx = join(r7DirGuardHost.claude, "projects", PROJECT, `${chmodParentId}.jsonl`);
+          const chmodDirPath = join(r7DirGuardHost.claude, "projects", PROJECT, chmodParentId);
+          await r7DirMgr.previewSessionTreesForAgents([
+            { agentId: "ag-chmod-dir", provider: "claude", sessionId: chmodParentId, cwd: "/work/app" },
+          ]);
+          await chmod(chmodDirPath, 0o000);
+          r7ChmodDirsToRestore.push(chmodDirPath);
+
+          const trashBeforeChmod = (await r7DirMgr.listTrash()).entries.length;
+          const chmodDirOut = await r7DirMgr.deleteSessionTreesBatch([
+            { provider: "claude", sessionId: chmodParentId, cwd: "/work/app" },
+          ]);
+          assert.equal(chmodDirOut.results[0].deletedCount, 0);
+          assert.equal(chmodDirOut.results[0].trashedAny, false);
+          assert.equal(chmodDirOut.results[0].partialTrash, false);
+          assert.equal(await exists(chmodParentTx), true);
+          assert.equal((await r7DirMgr.listTrash()).entries.length, trashBeforeChmod);
+        }
+      } finally {
+        for (const d of r7ChmodDirsToRestore) {
+          await chmod(d, 0o755).catch(() => undefined);
+        }
+        await r7DirGuardHost.cleanup();
+      }
+
+      // 13. R7-MED #1: `expectedRootKey: null` on Agent 2 MUST NEVER veto Agent 1's explicitly confirmed
+      //     `expectedRootKey: keyA` in the same batch!
+      const vetoHost = await makeHost("cascade-r7-null-no-veto");
+      try {
+        const sharedCodex = await writeFullCodexSession(vetoHost, { cwd: "/work/app", title: "Confirmed root A" });
+        const sharedKeyA = sessionKey(vetoHost.codexRoot.id, sharedCodex.relDir, sharedCodex.sessionId, "codex");
+        const vetoMgr = manager(vetoHost, { recentMs: 60_000 });
+
+        const previewPlan = PaseoAgentsPreviewDeleteOutputSchema.parse(
+          await vetoMgr.previewSessionTreesForAgents([
+            { agentId: "ag-veto-1", provider: "codex", sessionId: sharedCodex.sessionId, cwd: "/work/app" },
+          ]),
+        );
+        // Also assert R8-MED #5 deduplicated `treesByRootKey[rootKey]` is populated cleanly!
+        assert.deepEqual(previewPlan.treesByRootKey[sharedKeyA], [sharedKeyA]);
+
+        const vetoOut = await vetoMgr.deleteSessionTreesBatch(
+          [
+            { provider: "codex", sessionId: sharedCodex.sessionId, cwd: "/work/app", expectedRootKey: sharedKeyA },
+            { provider: "codex", sessionId: sharedCodex.sessionId, cwd: "/work/app", expectedRootKey: null },
+          ],
+          { expectedSessionKeys: [sharedKeyA] },
+        );
+        assert.equal(vetoOut.results[0].deletedCount, 1);
+        assert.equal(vetoOut.results[0].trashedAny, true);
+        assert.equal(vetoOut.results[0].planChangedCount, 0);
+        assert.equal(vetoOut.results[1].deletedCount, 0);
+        assert.equal(vetoOut.results[1].planChangedCount, 1);
+        assert.equal(vetoOut.results[1].blockedCount, 1);
+        assert.equal(vetoOut.results[1].skippedReason, "plan_changed");
+        assert.equal(vetoOut.deletedSessionsCount, 1);
+        assert.equal(vetoOut.blockedSessionsCount, 0);
+        assert.equal(vetoOut.sessionOutcomes?.[sharedKeyA], "deleted");
+        assert.equal(await exists(sharedCodex.rolloutPath), false);
+      } finally {
+        await vetoHost.cleanup();
+      }
+
+      // 14. R7-MED #2 & R9-HIGH #3: `createClaudeLiveChecker` MUST NEVER negative-cache failed PID file reads,
+      //     MUST include `ctimeMs` so restoring `chmod 0o644` immediately takes effect, AND MUST fail closed
+      //     on non-ENOENT `EACCES` or malformed PID files owned by live processes!
+      const pidCacheHost = await makeHost("cascade-r7-claude-pid-cache");
+      const pidFilesToRestore: string[] = [];
+      try {
+        const unrelatedSid = randomUUID();
+        const pidSid1 = randomUUID();
+        const pidFile1 = join(pidCacheHost.claude, "sessions", "424242.json");
+        await writeFileDeep(pidFile1, JSON.stringify({ pid: 424242, sessionId: pidSid1 }));
+
+        const pidSid2 = randomUUID();
+        const pidFile2 = join(pidCacheHost.claude, "sessions", "424243.json");
+        await writeFileDeep(pidFile2, "{malformed");
+
+        let pid424243Alive = false;
+        const checkLive = createClaudeLiveChecker(
+          (pid) => pid === 424242 || (pid === 424243 && pid424243Alive),
+          () => 1_000_000,
+        );
+
+        // Corrupt JSON for a dead PID -> false (and never negative-cached!); when PID becomes live while still
+        // malformed -> fails closed (`true` even for unrelated session!); once valid JSON is written -> exact match!
+        assert.equal(await checkLive(pidCacheHost.claude, pidSid2, { bypassCache: true }), false);
+        pid424243Alive = true;
+        assert.equal(await checkLive(pidCacheHost.claude, unrelatedSid, { bypassCache: true }), true);
+        await writeFileDeep(pidFile2, JSON.stringify({ pid: 424243, sessionId: pidSid2 }));
+        assert.equal(await checkLive(pidCacheHost.claude, pidSid2, { bypassCache: true }), true);
+        assert.equal(await checkLive(pidCacheHost.claude, unrelatedSid, { bypassCache: true }), false);
+
+        const isNonRootUnixPid = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+        if (isNonRootUnixPid) {
+          await chmod(pidFile1, 0o000);
+          pidFilesToRestore.push(pidFile1);
+          // Unreadable PID file (`EACCES`) MUST fail closed (`true` even for unrelated session) and NEVER cache!
+          assert.equal(await checkLive(pidCacheHost.claude, unrelatedSid, { bypassCache: true }), true);
+          await chmod(pidFile1, 0o644);
+          // Restoring permissions (updating `ctimeMs`) recovers immediately and identifies exact live PID!
+          assert.equal(await checkLive(pidCacheHost.claude, pidSid1, { bypassCache: true }), true);
+          assert.equal(await checkLive(pidCacheHost.claude, unrelatedSid, { bypassCache: true }), false);
+        }
+      } finally {
+        for (const pf of pidFilesToRestore) {
+          await chmod(pf, 0o644).catch(() => undefined);
+        }
+        await pidCacheHost.cleanup();
+      }
+
+      // 15. R7-MED #3: Initial read-only `this.fresh()` wait inside `deleteSessionTreesBatch` MUST be
+      //     bounded by `deadlineMs`, exiting promptly with `timeout_budget` and releasing the mutation lock!
+      const slowFreshHost = await makeHost("cascade-r7-slow-fresh-budget");
+      let releaseSlowFresh!: () => void;
+      const slowFreshGate = new Promise<void>((resolve) => {
+        releaseSlowFresh = resolve;
+      });
+      let slowFreshMgr: SessionManager | null = null;
+      try {
+        const slowFreshSid = await writeFullSession(slowFreshHost, PROJECT, randomUUID(), "Slow fresh scan target");
+        const slowFreshTx = join(slowFreshHost.claude, "projects", PROJECT, `${slowFreshSid}.jsonl`);
+        const mgr = manager(slowFreshHost, {
+          recentMs: 60_000,
+          roots: async () => {
+            await slowFreshGate;
+            return slowFreshHost.roots;
+          },
+        });
+        slowFreshMgr = mgr;
+        const slowT0 = Date.now();
+        const slowOut = await mgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowFreshSid, cwd: "/work/app" }],
+          { deadlineMs: slowT0 + 80 },
+        );
+        assert.ok(Date.now() - slowT0 < 1_500, "slow fresh() scan must not block past deadlineMs");
+        assert.equal(slowOut.results[0].timedOut, true);
+        assert.equal(slowOut.results[0].skippedReason, "timeout_budget");
+        assert.equal(slowOut.deletedSessionsCount, 0);
+        // Mutation lock MUST already be released even while the slow read-only `fresh()` is still blocked!
+        await mgr.purge([], false);
+        assert.equal(await exists(slowFreshTx), true);
+        assert.equal((await mgr.listTrash()).entries.length, 0);
+      } finally {
+        slowFreshMgr?.dispose();
+        releaseSlowFresh();
+        await slowFreshHost.cleanup();
+      }
+
+      // 16. R8-HIGH #1: Unstable / unreadable Paseo workspace dir refresh MUST fail closed (blocking claim as
+      //     `paseo_running`), while confirmed `ENOENT` on missing Paseo dirs never falsely blocks!
+      const unstablePaseoHost = await makeHost("cascade-r8-unstable-paseo");
+      const unstableDirsToRestore: string[] = [];
+      try {
+        const absentIndex = await createPaseoLiveIndex(join(unstablePaseoHost.dir, "missing-paseo-home"));
+        assert.equal(
+          await absentIndex.isSessionRunningNow(randomUUID(), undefined, { directOnly: true, cwd: "/work/nonexistent" }),
+          false,
+        );
+
+        const isNonRootUnixR8 = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+        if (isNonRootUnixR8) {
+          const unstableCwd = "/work/unstable-paseo";
+          const unstableProj = encodeProject(unstableCwd);
+          const unstableSid = randomUUID();
+          const unstableTx = await writeTranscript(unstablePaseoHost, unstableProj, unstableSid, [
+            user(unstableSid, "Unstable Paseo dir session", { cwd: unstableCwd }),
+            assistant(unstableSid, "Done"),
+          ]);
+          await writeFileDeep(
+            join(unstablePaseoHost.claude, "projects", unstableProj, unstableSid, "subagents", "agent-a1.jsonl"),
+            `${JSON.stringify(user(unstableSid, "subtask", { isSidechain: true, cwd: unstableCwd }))}\n`,
+          );
+          const unstableWsDir = join(unstablePaseoHost.paseo, "agents", paseoProjectDirNameFromCwd(unstableCwd));
+          await writeFileDeep(
+            join(unstableWsDir, "ag-idle-r8.json"),
+            JSON.stringify({
+              id: "ag-idle-r8",
+              provider: "claude",
+              cwd: unstableCwd,
+              title: "Idle agent",
+              lastStatus: "idle",
+              createdAt: "2026-12-01T07:00:00Z",
+              persistence: { sessionId: unstableSid },
+            }),
+          );
+          const unstableIndex = await createPaseoLiveIndex(unstablePaseoHost.paseo);
+          assert.equal(await unstableIndex.isSessionRunningNow(unstableSid, undefined, { directOnly: true, cwd: unstableCwd }), false);
+
+          await chmod(unstableWsDir, 0o000);
+          unstableDirsToRestore.push(unstableWsDir);
+          // Unreadable workspace directory (`EACCES` on readdir) MUST fail closed!
+          assert.equal(await unstableIndex.isSessionRunningNow(unstableSid, undefined, { directOnly: true, cwd: unstableCwd }), true);
+
+          const unstableMgr = manager(unstablePaseoHost, { recentMs: 60_000 });
+          const unstableOut = await unstableMgr.deleteSessionTreesBatch([
+            { provider: "claude", sessionId: unstableSid, cwd: unstableCwd },
+          ]);
+          assert.equal(unstableOut.results[0].deletedCount, 0);
+          assert.equal(unstableOut.results[0].blockedCount, 2);
+          assert.equal(await exists(unstableTx), true);
+          assert.equal((await unstableMgr.listTrash()).entries.length, 0);
+
+          // Restoring directory permissions recovers cleanly!
+          await chmod(unstableWsDir, 0o755);
+          assert.equal(await unstableIndex.isSessionRunningNow(unstableSid, undefined, { directOnly: true, cwd: unstableCwd }), false);
+        }
+      } finally {
+        for (const d of unstableDirsToRestore) {
+          await chmod(d, 0o755).catch(() => undefined);
+        }
+        await unstablePaseoHost.cleanup();
+      }
+
+      // 17. R8-HIGH #2: Transient unreadable/torn Paseo agent JSON MUST retain its tracked path & block claim,
+      //     and recover automatically on later checks WITHOUT any parent directory mtime change!
+      const transientHost = await makeHost("cascade-r8-transient-agent-json");
+      const transientFilesToRestore: string[] = [];
+      try {
+        const transCwd = "/work/transient-agent";
+        const transSid = randomUUID();
+        const transWsDir = join(transientHost.paseo, "agents", paseoProjectDirNameFromCwd(transCwd));
+        const transAgentFile = join(transWsDir, "ag-transient-r8.json");
+        const idlePayload = JSON.stringify({
+          id: "ag-transient-r8",
+          provider: "claude",
+          cwd: transCwd,
+          title: "Transient agent",
+          lastStatus: "idle",
+          createdAt: "2026-12-01T07:00:00Z",
+          persistence: { sessionId: transSid },
+        });
+        const runningPayload = JSON.stringify({
+          id: "ag-transient-r8",
+          provider: "claude",
+          cwd: transCwd,
+          title: "Transient agent running",
+          lastStatus: "running",
+          createdAt: "2026-12-01T07:00:00Z",
+          persistence: { sessionId: transSid },
+        });
+        await writeFileDeep(transAgentFile, idlePayload);
+        await age(transWsDir, 3_000);
+
+        const fixedTransNow = Date.now() + 120_000;
+        const transIndex = await createPaseoLiveIndex(transientHost.paseo, () => fixedTransNow);
+        assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), false);
+
+        // Overwrite existing file in-place with torn JSON (parent dir mtime does NOT change!):
+        // MUST retain `transAgentFile` in `filesBySession` & `unreadableFilesByDir` and block (`true`)!
+        await writeFile(transAgentFile, "{torn json");
+        assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), true);
+
+        // Overwrite in-place with running JSON (still no parent dir mtime change!) -> detects running (`true`)!
+        await writeFile(transAgentFile, runningPayload);
+        assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), true);
+
+        // Overwrite in-place back to idle JSON (still no parent dir mtime change!) -> recovers cleanly (`false`)!
+        await writeFile(transAgentFile, idlePayload);
+        assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), false);
+
+        const isNonRootUnixTrans = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+        if (isNonRootUnixTrans) {
+          await chmod(transAgentFile, 0o000);
+          transientFilesToRestore.push(transAgentFile);
+          assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), true);
+          await chmod(transAgentFile, 0o644);
+          assert.equal(await transIndex.isSessionRunningNow(transSid, undefined, { directOnly: true, cwd: transCwd }), false);
+        }
+      } finally {
+        for (const f of transientFilesToRestore) {
+          await chmod(f, 0o644).catch(() => undefined);
+        }
+        await transientHost.cleanup();
+      }
+
+      // 18. R8-HIGH #3:
+      //     (a) Regular file replacing Claude `<sessionId>` dir is rejected as `plan_changed` (never emitted as `session-dir`);
+      //     (b) Regular file named `subagents` inside `<sessionId>/` sets `incomplete: true` -> `plan_changed`;
+      //     (c) Mutation arriving AFTER live checks during `beforeSourceRename` on `"session-dir"` is caught by
+      //         `verifyClaudeSubagentsAtClaim` (which now runs AFTER live checks with dir-sig revalidation)!
+      const r8ClaudeHost = await makeHost("cascade-r8-claude-dir-reval");
+      try {
+        const seedR8Id = await writeFullSession(r8ClaudeHost, PROJECT, randomUUID(), "Seed R8");
+        const regFileParentId = await writeFullSession(r8ClaudeHost, PROJECT, randomUUID(), "Regular file replacing dir");
+        const regFileParentTx = join(r8ClaudeHost.claude, "projects", PROJECT, `${regFileParentId}.jsonl`);
+        const regFileDirPath = join(r8ClaudeHost.claude, "projects", PROJECT, regFileParentId);
+
+        const regSubParentId = randomUUID();
+        const regSubParentTx = await writeTranscript(r8ClaudeHost, PROJECT, regSubParentId, [
+          user(regSubParentId, "Regular file named subagents", { cwd: "/work/app" }),
+          assistant(regSubParentId, "Done"),
+        ]);
+        await writeFileDeep(join(r8ClaudeHost.claude, "projects", PROJECT, regSubParentId, "subagents"), "not a dir");
+
+        const postLiveParentId = await writeFullSession(r8ClaudeHost, PROJECT, randomUUID(), "Post-live mutation target");
+        const postLiveParentTx = join(r8ClaudeHost.claude, "projects", PROJECT, `${postLiveParentId}.jsonl`);
+        const postLiveLateSub = join(
+          r8ClaudeHost.claude,
+          "projects",
+          PROJECT,
+          postLiveParentId,
+          "subagents",
+          "agent-post-live.jsonl",
+        );
+
+        const r8ClaudeMgr = manager(r8ClaudeHost, { recentMs: 60_000 });
+        const r8SeedOut = await r8ClaudeMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: seedR8Id, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-r8-high3" },
+        );
+        assert.equal(r8SeedOut.results[0].deletedCount, 2);
+
+        // (a) Replace cataloged `sessionDir` with a regular file -> `entry()` omits `session-dir`,
+        // `assertClaudeSessionDirConfirmedAbsent` rejects non-ENOENT with `plan_changed`!
+        await rm(regFileDirPath, { recursive: true, force: true });
+        await writeFile(regFileDirPath, "regular file pretending to be session-dir");
+        const trashBeforeReg = (await r8ClaudeMgr.listTrash()).entries.length;
+        const regFileOut = await r8ClaudeMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: regFileParentId, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-r8-high3" },
+        );
+        assert.equal(regFileOut.results[0].deletedCount, 0);
+        assert.equal(regFileOut.results[0].planChangedCount, 2);
+        assert.equal(regFileOut.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(regFileParentTx), true);
+        assert.equal((await r8ClaudeMgr.listTrash()).entries.length, trashBeforeReg);
+
+        // (b) Regular file named `subagents` inside `<sessionId>/` -> `incomplete: true` -> `plan_changed`!
+        const regSubOut = await r8ClaudeMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: regSubParentId, cwd: "/work/app" },
+        ]);
+        assert.equal(regSubOut.results[0].deletedCount, 0);
+        assert.equal(regSubOut.results[0].planChangedCount, 1);
+        assert.equal(regSubOut.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(regSubParentTx), true);
+        assert.equal((await r8ClaudeMgr.listTrash()).entries.length, trashBeforeReg);
+
+        // (c) Inject a brand-new subagent file DURING the `"session-dir"` live check (inside `beforeSourceRename`
+        // right before `verifyClaudeSubagentsAtClaim`!): live check runs FIRST, then `verifyClaudeSubagentsAtClaim`
+        // catches the new subagent and rolls back the already-moved `"transcript"` with 0 Trash entries!
+        let sessionDirClaimActive = false;
+        class PostLiveSubagentTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (manifest.status === "pending" && manifest.sessionId === postLiveParentId && manifest.items[1]?.sourceClaimRel) {
+              sessionDirClaimActive = true;
+            }
+          }
+        }
+        const fixedPostLiveNow = Date.now() + 120_000;
+        let injectedDuringLiveCheck = false;
+        class PostLiveInjectManager extends SessionManager {
+          protected override async createLiveIndex() {
+            const inner = await super.createLiveIndex();
+            return {
+              get snapshot() {
+                return inner.snapshot;
+              },
+              async isSessionRunningNow(sid: string, ex?: ReadonlySet<string> | string, opts?: { directOnly?: boolean; cwd?: string }) {
+                const running = await inner.isSessionRunningNow(sid, ex, opts);
+                if (sessionDirClaimActive && sid === postLiveParentId && !injectedDuringLiveCheck) {
+                  injectedDuringLiveCheck = true;
+                  await writeFileDeep(
+                    postLiveLateSub,
+                    `${JSON.stringify(user(postLiveParentId, "spawned during live check", { isSidechain: true }))}\n`,
+                  );
+                }
+                return running;
+              },
+            };
+          }
+        }
+        const postLiveInjectMgr = new PostLiveInjectManager({
+          roots: async () => r8ClaudeHost.roots,
+          paseoHome: r8ClaudeHost.paseo,
+          trashDir: r8ClaudeHost.trash,
+          trash: new PostLiveSubagentTrash(r8ClaudeHost.trash, () => fixedPostLiveNow),
+          now: () => fixedPostLiveNow,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const trashBeforePostLive = (await postLiveInjectMgr.listTrash()).entries.length;
+        const postLiveOut = await postLiveInjectMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: postLiveParentId, cwd: "/work/app" },
+        ]);
+        assert.equal(injectedDuringLiveCheck, true);
+        assert.equal(postLiveOut.results[0].deletedCount, 0);
+        assert.equal(postLiveOut.results[0].planChangedCount, 2);
+        assert.equal(postLiveOut.results[0].skippedReason, "plan_changed");
+        assert.equal(await exists(postLiveParentTx), true);
+        assert.equal(await exists(postLiveLateSub), true);
+        assert.equal((await postLiveInjectMgr.listTrash()).entries.length, trashBeforePostLive);
+      } finally {
+        await r8ClaudeHost.cleanup();
+      }
+
+      // 19. R8-MED #4: Slow read-only `createPaseoLiveIndex` and `loadLiveBatch` under mutation mutex
+      //     MUST be bounded by `deadlineMs`, exiting promptly as `timeout_budget` and releasing the mutex!
+      const slowPrepHost = await makeHost("cascade-r8-slow-prep");
+      let releaseSlowLiveIdx!: () => void;
+      const slowLiveIdxGate = new Promise<void>((resolve) => {
+        releaseSlowLiveIdx = resolve;
+      });
+      let releaseSlowLoadLive!: () => void;
+      const slowLoadLiveGate = new Promise<void>((resolve) => {
+        releaseSlowLoadLive = resolve;
+      });
+      try {
+        const slowPrepSid = await writeFullSession(slowPrepHost, PROJECT, randomUUID(), "Slow prep session");
+        const slowPrepTx = join(slowPrepHost.claude, "projects", PROJECT, `${slowPrepSid}.jsonl`);
+
+        class SlowLiveIdxManager extends SessionManager {
+          protected override async createLiveIndex() {
+            await slowLiveIdxGate;
+            return super.createLiveIndex();
+          }
+        }
+        const slowIdxMgr = new SlowLiveIdxManager({
+          roots: async () => slowPrepHost.roots,
+          paseoHome: slowPrepHost.paseo,
+          trashDir: slowPrepHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tIdx0 = Date.now();
+        const slowIdxOut = await slowIdxMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowPrepSid, cwd: "/work/app" }],
+          { deadlineMs: tIdx0 + 80 },
+        );
+        assert.ok(Date.now() - tIdx0 < 1_500, "slow createPaseoLiveIndex must not hold mutex past deadlineMs");
+        assert.equal(slowIdxOut.results[0].timedOut, true);
+        assert.equal(slowIdxOut.results[0].skippedReason, "timeout_budget");
+        await slowIdxMgr.purge([], false); // Proves mutex was released while `slowLiveIdxGate` is still held!
+        assert.equal(await exists(slowPrepTx), true);
+
+        class SlowLoadLiveManager extends SessionManager {
+          protected override async loadLiveBatch(
+            sessions: CatalogSession[],
+            existing?: PaseoAgentsSnapshot,
+          ) {
+            await slowLoadLiveGate;
+            return super.loadLiveBatch(sessions, existing);
+          }
+        }
+        const slowBatchMgr = new SlowLoadLiveManager({
+          roots: async () => slowPrepHost.roots,
+          paseoHome: slowPrepHost.paseo,
+          trashDir: slowPrepHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tBatch0 = Date.now();
+        const slowBatchOut = await slowBatchMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowPrepSid, cwd: "/work/app" }],
+          { deadlineMs: tBatch0 + 80 },
+        );
+        assert.ok(Date.now() - tBatch0 < 1_500, "slow loadLiveBatch must not hold mutex past deadlineMs");
+        assert.equal(slowBatchOut.results[0].timedOut, true);
+        assert.equal(slowBatchOut.results[0].skippedReason, "timeout_budget");
+        await slowBatchMgr.purge([], false); // Proves mutex was released while `slowLoadLiveGate` is still held!
+        assert.equal(await exists(slowPrepTx), true);
+      } finally {
+        releaseSlowLiveIdx();
+        releaseSlowLoadLive();
+        await slowPrepHost.cleanup();
+      }
+
+      // 20. R8-MED #6: Multi-chunk deletes apply O(deleted + direct children) incremental updates and
+      //     coalesce full `assembleCatalog` to AT MOST ONE rebuild on the next full-catalog read!
+      const coalesceHost = await makeHost("cascade-r8-coalesce-catalog");
+      try {
+        const coalId1 = await writeFullSession(coalesceHost, PROJECT, randomUUID(), "Coalesce chunk 1");
+        const coalId2 = await writeFullSession(coalesceHost, PROJECT, randomUUID(), "Coalesce chunk 2");
+        const coalId3 = await writeFullSession(coalesceHost, PROJECT, randomUUID(), "Coalesce chunk 3");
+        const coalId4 = await writeFullSession(coalesceHost, PROJECT, randomUUID(), "Coalesce survivor 4");
+
+        let assembleCalls = 0;
+        class CountingAssembleManager extends SessionManager {
+          protected override onCatalogAssembled(): void {
+            assembleCalls += 1;
+          }
+        }
+        const coalMgr = new CountingAssembleManager({
+          roots: async () => coalesceHost.roots,
+          paseoHome: coalesceHost.paseo,
+          trashDir: coalesceHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+
+        // 3 consecutive delete chunks sharing `cleanupBatchGroupId`: ONLY 1 initial `assembleCatalog` scan!
+        const c1 = await coalMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: coalId1, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-coalesce-r8" },
+        );
+        assert.equal(c1.results[0].deletedCount, 2);
+        assert.equal(assembleCalls, 1);
+
+        const c2 = await coalMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: coalId2, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-coalesce-r8" },
+        );
+        assert.equal(c2.results[0].deletedCount, 2);
+        assert.equal(assembleCalls, 1, "chunk 2 must apply incremental deletions without full assembleCatalog");
+
+        const c3 = await coalMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: coalId3, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-coalesce-r8" },
+        );
+        assert.equal(c3.results[0].deletedCount, 2);
+        assert.equal(assembleCalls, 1, "chunk 3 must apply incremental deletions without full assembleCatalog");
+
+        // First full-catalog reader triggers EXACTLY 1 coalesced `assembleCatalog` rebuild (total = 2)!
+        const listAfterCoalesce = await coalMgr.list(query({ refresh: false }));
+        assert.equal(assembleCalls, 2);
+        assert.deepEqual(
+          listAfterCoalesce.items.map((s) => s.sessionId),
+          [coalId4],
+        );
+
+        // Subsequent reader does NOT trigger any additional rebuild!
+        const listAgain = await coalMgr.list(query({ refresh: false }));
+        assert.equal(assembleCalls, 2);
+        assert.deepEqual(
+          listAgain.items.map((s) => s.sessionId),
+          [coalId4],
+        );
+      } finally {
+        await coalesceHost.cleanup();
+      }
+
+      // 21. R9-HIGH #1: Unlinked initializing Paseo agent acquiring `sessionId` in-place (with parent dir
+      //     mtime unchanged and even under a non-deterministic workspace dir name!) MUST block cleanup!
+      const unlinkedHost = await makeHost("cascade-r9-unlinked-agent");
+      try {
+        const unlinkedCwd = "/work/unlinked-init-r9";
+        const unlinkedSid = randomUUID();
+        const customWsDir = join(unlinkedHost.paseo, "agents", "custom-ws-unlinked");
+        const initAgentFile = join(customWsDir, "ag-init-r9.json");
+        await writeFileDeep(
+          initAgentFile,
+          JSON.stringify({
+            id: "ag-init-r9",
+            provider: "claude",
+            cwd: unlinkedCwd,
+            title: "Initializing without sessionId yet",
+            lastStatus: "initializing",
+            createdAt: "2026-12-01T12:00:00Z",
+            persistence: {},
+          }),
+        );
+        await age(customWsDir, 3_000);
+
+        const fixedUnlinkedNow = Date.now() + 120_000;
+        const unlinkedIdx = await createPaseoLiveIndex(unlinkedHost.paseo, () => fixedUnlinkedNow);
+        // Unlinked agent does NOT falsely block before acquiring `unlinkedSid`.
+        assert.equal(await unlinkedIdx.isSessionRunningNow(unlinkedSid, undefined, { directOnly: true, cwd: unlinkedCwd }), false);
+
+        // Overwrite existing file in-place to acquire `unlinkedSid` (dir mtime stays unchanged!):
+        await writeFile(
+          initAgentFile,
+          JSON.stringify({
+            id: "ag-init-r9",
+            provider: "claude",
+            cwd: unlinkedCwd,
+            title: "Now linked and running",
+            lastStatus: "running",
+            createdAt: "2026-12-01T12:00:00Z",
+            persistence: { sessionId: unlinkedSid },
+          }),
+        );
+        assert.equal(await unlinkedIdx.isSessionRunningNow(unlinkedSid, undefined, { directOnly: true, cwd: unlinkedCwd }), true);
+      } finally {
+        await unlinkedHost.cleanup();
+      }
+
+      // 22. R9-HIGH #2: Claude `session-dir` post-claim `afterSourceClaim` verification catches a late
+      //     root-level subagent written AFTER `beforeSourceRename` returns (right before OS `rename()`)
+      //     and rolls back BOTH `session-dir` and `transcript` cleanly with 0 Trash entries!
+      const afterClaimHost = await makeHost("cascade-r9-after-source-claim");
+      try {
+        const acParentId = await writeFullSession(afterClaimHost, PROJECT, randomUUID(), "After-claim rollback parent");
+        const acParentTx = join(afterClaimHost.claude, "projects", PROJECT, `${acParentId}.jsonl`);
+        const lateRootSubPath = join(
+          afterClaimHost.claude,
+          "projects",
+          PROJECT,
+          acParentId,
+          "subagents",
+          "agent-late-root.jsonl",
+        );
+
+        let injectedLateRoot = false;
+        class LateRootSubagentTrash extends Trash {
+          override moveIn(
+            meta: Parameters<Trash["moveIn"]>[0],
+            files: Parameters<Trash["moveIn"]>[1],
+            afterMove: Parameters<Trash["moveIn"]>[2],
+            realpathCache?: Parameters<Trash["moveIn"]>[3],
+            beforeCommit?: Parameters<Trash["moveIn"]>[4],
+            beforeClaim?: Parameters<Trash["moveIn"]>[5],
+            beforeSourceRename?: Parameters<Trash["moveIn"]>[6],
+            afterSourceClaim?: Parameters<Trash["moveIn"]>[7],
+          ) {
+            const wrappedBefore = beforeSourceRename
+              ? async (file: PlannedFile, fileIndex: number) => {
+                  await beforeSourceRename(file, fileIndex);
+                  if (file.kind === "session-dir" && meta.sessionId === acParentId && !injectedLateRoot) {
+                    injectedLateRoot = true;
+                    await writeFileDeep(
+                      lateRootSubPath,
+                      `${JSON.stringify(user(acParentId, "late root subagent right before rename", { isSidechain: true }))}\n`,
+                    );
+                  }
+                }
+              : undefined;
+            return super.moveIn(meta, files, afterMove, realpathCache, beforeCommit, beforeClaim, wrappedBefore, afterSourceClaim);
+          }
+        }
+        const fixedAcNow = Date.now() + 120_000;
+        const acMgr = manager(afterClaimHost, {
+          now: () => fixedAcNow,
+          trash: new LateRootSubagentTrash(afterClaimHost.trash, () => fixedAcNow),
+          recentMs: 60_000,
+        });
+        const acOut = await acMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: acParentId, cwd: "/work/app" },
+        ]);
+        assert.equal(injectedLateRoot, true);
+        assert.equal(acOut.results[0].deletedCount, 0);
+        assert.equal(acOut.results[0].planChangedCount, 2);
+        assert.equal(acOut.results[0].skippedReason, "plan_changed");
+        assert.equal(acOut.results[0].trashedAny, false);
+        assert.equal(await exists(acParentTx), true);
+        assert.equal(await exists(lateRootSubPath), true);
+        assert.equal((await acMgr.listTrash()).entries.length, 0);
+      } finally {
+        await afterClaimHost.cleanup();
+      }
+
+      // 23. R9-HIGH #3: Non-`ENOENT` FS errors (`chmod 0o000`) on Codex `thread-writer-locks/` / `.lock`
+      //     and Claude `sessions/` MUST fail closed (`running`) rather than open!
+      const isNonRootUnixR9 = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+      if (isNonRootUnixR9) {
+        const permHost = await makeHost("cascade-r9-native-fail-closed");
+        const permDirsToRestore: string[] = [];
+        try {
+          const permCodex = await writeFullCodexSession(permHost, { cwd: "/work/app", title: "Perm-locked codex" });
+          const permClaudeId = await writeFullSession(permHost, PROJECT, randomUUID(), "Perm-locked claude");
+          const permClaudeTx = join(permHost.claude, "projects", PROJECT, `${permClaudeId}.jsonl`);
+          const codexLocksDir = join(permHost.codex, "thread-writer-locks");
+          const claudeSessionsDir = join(permHost.claude, "sessions");
+          await mkdir(codexLocksDir, { recursive: true });
+          await mkdir(claudeSessionsDir, { recursive: true });
+          await chmod(codexLocksDir, 0o000);
+          permDirsToRestore.push(codexLocksDir);
+          await chmod(claudeSessionsDir, 0o000);
+          permDirsToRestore.push(claudeSessionsDir);
+
+          assert.equal(await codexLockSessionIds(permHost.codex), null);
+          assert.equal(await codexLockExists(permHost.codex, permCodex.sessionId), true);
+          assert.equal(await createClaudeLiveChecker(() => false)(permHost.claude, permClaudeId, { bypassCache: true }), true);
+
+          const permMgr = manager(permHost, { recentMs: 60_000 });
+          const permOut = await permMgr.deleteSessionTreesBatch([
+            { provider: "codex", sessionId: permCodex.sessionId, cwd: "/work/app" },
+            { provider: "claude", sessionId: permClaudeId, cwd: "/work/app" },
+          ]);
+          assert.equal(permOut.results[0].deletedCount, 0);
+          assert.equal(permOut.results[0].blockedCount, 1);
+          assert.equal(permOut.results[1].deletedCount, 0);
+          assert.equal(permOut.results[1].blockedCount, 2);
+          assert.equal(await exists(permCodex.rolloutPath), true);
+          assert.equal(await exists(permClaudeTx), true);
+          assert.equal((await permMgr.listTrash()).entries.length, 0);
+        } finally {
+          for (const d of permDirsToRestore) {
+            await chmod(d, 0o755).catch(() => undefined);
+          }
+          await permHost.cleanup();
+        }
+      }
+
+      // 24. R9-MED #4: Unstable Paseo refresh MUST leave existing indexed records intact (staged publish)!
+      if (isNonRootUnixR9) {
+        const stagedHost = await makeHost("cascade-r9-staged-publish");
+        const stagedDirsToRestore: string[] = [];
+        try {
+          const stagedCwd = "/work/staged-r9";
+          const stagedSid = randomUUID();
+          const stagedWsDir = join(stagedHost.paseo, "agents", paseoProjectDirNameFromCwd(stagedCwd));
+          await writeFileDeep(
+            join(stagedWsDir, "ag-staged-run.json"),
+            JSON.stringify({
+              id: "ag-staged-run",
+              provider: "claude",
+              cwd: stagedCwd,
+              title: "Staged running agent",
+              lastStatus: "running",
+              createdAt: "2026-12-01T12:00:00Z",
+              persistence: { sessionId: stagedSid },
+            }),
+          );
+          const stagedIdx = await createPaseoLiveIndex(stagedHost.paseo);
+          assert.equal(stagedIdx.snapshot.runningAgentIdsBySession.get(stagedSid)?.has("ag-staged-run"), true);
+
+          await chmod(stagedWsDir, 0o000);
+          stagedDirsToRestore.push(stagedWsDir);
+          assert.equal(await stagedIdx.isSessionRunningNow(stagedSid, undefined, { directOnly: true, cwd: stagedCwd }), true);
+          // Existing indexed running record MUST remain intact in snapshot after unstable refresh!
+          assert.equal(stagedIdx.snapshot.runningAgentIdsBySession.get(stagedSid)?.has("ag-staged-run"), true);
+        } finally {
+          for (const d of stagedDirsToRestore) {
+            await chmod(d, 0o755).catch(() => undefined);
+          }
+          await stagedHost.cleanup();
+        }
+      }
+
+      // 25. R9-MED #5: Slow read-only tree planning (`resolveCanonicalDir`, `collectAgentTree`,
+      //     `probeClaudeSessionDirAbsent`) MUST be bounded by `deadlineMs` under mutex!
+      const slowPlanHost = await makeHost("cascade-r9-slow-plan");
+      let releaseSlowCanon!: () => void;
+      const slowCanonGate = new Promise<void>((resolve) => {
+        releaseSlowCanon = resolve;
+      });
+      let releaseSlowTree!: () => void;
+      const slowTreeGate = new Promise<void>((resolve) => {
+        releaseSlowTree = resolve;
+      });
+      let releaseSlowProbe!: () => void;
+      const slowProbeGate = new Promise<void>((resolve) => {
+        releaseSlowProbe = resolve;
+      });
+      try {
+        const slowPlanSid = randomUUID();
+        const slowPlanTx = await writeTranscript(slowPlanHost, PROJECT, slowPlanSid, [
+          user(slowPlanSid, "No session dir for slow plan", { cwd: "/work/app" }),
+          assistant(slowPlanSid, "Done"),
+        ]);
+
+        class SlowCanonManager extends SessionManager {
+          protected override async resolveCanonicalDir(dir: string) {
+            await slowCanonGate;
+            return super.resolveCanonicalDir(dir);
+          }
+        }
+        const slowCanonMgr = new SlowCanonManager({
+          roots: async () => slowPlanHost.roots,
+          paseoHome: slowPlanHost.paseo,
+          trashDir: slowPlanHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tCanon0 = Date.now();
+        const canonOut = await slowCanonMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowPlanSid, cwd: "/work/app", providerProfileDir: slowPlanHost.claude }],
+          { deadlineMs: tCanon0 + 80 },
+        );
+        assert.ok(Date.now() - tCanon0 < 1_500);
+        assert.equal(canonOut.results[0].timedOut, true);
+        assert.equal(canonOut.results[0].skippedReason, "timeout_budget");
+        await slowCanonMgr.purge([], false);
+
+        class SlowTreeManager extends SessionManager {
+          protected override async beforeCollectAgentTree() {
+            await slowTreeGate;
+          }
+        }
+        const slowTreeMgr = new SlowTreeManager({
+          roots: async () => slowPlanHost.roots,
+          paseoHome: slowPlanHost.paseo,
+          trashDir: slowPlanHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tTree0 = Date.now();
+        const treeOut = await slowTreeMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowPlanSid, cwd: "/work/app" }],
+          { deadlineMs: tTree0 + 80 },
+        );
+        assert.ok(Date.now() - tTree0 < 1_500);
+        assert.equal(treeOut.results[0].timedOut, true);
+        assert.equal(treeOut.results[0].skippedReason, "timeout_budget");
+        await slowTreeMgr.purge([], false);
+
+        class SlowProbeManager extends SessionManager {
+          protected override async probeClaudeSessionDirAbsent(session: CatalogSession) {
+            await slowProbeGate;
+            return super.probeClaudeSessionDirAbsent(session);
+          }
+        }
+        const slowProbeMgr = new SlowProbeManager({
+          roots: async () => slowPlanHost.roots,
+          paseoHome: slowPlanHost.paseo,
+          trashDir: slowPlanHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tProbe0 = Date.now();
+        const probeOut = await slowProbeMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowPlanSid, cwd: "/work/app" }],
+          { deadlineMs: tProbe0 + 80 },
+        );
+        assert.ok(Date.now() - tProbe0 < 1_500);
+        assert.equal(probeOut.results[0].timedOut, true);
+        assert.equal(probeOut.results[0].skippedReason, "timeout_budget");
+        await slowProbeMgr.purge([], false);
+        assert.equal(await exists(slowPlanTx), true);
+      } finally {
+        releaseSlowCanon();
+        releaseSlowTree();
+        releaseSlowProbe();
+        await slowPlanHost.cleanup();
+      }
+
+      // 26. R9-MED #7: Concurrent `materializeCatalog()` during Chunk B MUST NOT resurrect Chunk A's
+      //     deleted rows, AND `listMatchingKeys()` MUST see pending deletions immediately!
+      const genHost = await makeHost("cascade-r9-catalog-gen");
+      try {
+        const g1 = await writeFullSession(genHost, PROJECT, randomUUID(), "Gen session 1");
+        const g2 = await writeFullSession(genHost, PROJECT, randomUUID(), "Gen session 2");
+        const g3 = await writeFullSession(genHost, PROJECT, randomUUID(), "Gen session 3");
+
+        let triggerConcurrentMaterialize = false;
+        let materializedDuringChunkB = false;
+        let genMgrRef: SessionManager | null = null;
+        class ConcurrentReadTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            if (triggerConcurrentMaterialize && !materializedDuringChunkB && manifest.sessionId === g3 && manifest.items[0]?.sourceClaimRel) {
+              materializedDuringChunkB = true;
+              // Simulate a concurrent full-catalog reader running `materializeCatalog()` mid-Chunk-B!
+              await genMgrRef?.list(query({ refresh: false }));
+            }
+          }
+        }
+        const fixedGenNow = Date.now() + 120_000;
+        const genMgr = manager(genHost, {
+          now: () => fixedGenNow,
+          trash: new ConcurrentReadTrash(genHost.trash, () => fixedGenNow),
+          recentMs: 60_000,
+        });
+        genMgrRef = genMgr;
+
+        // Chunk A deletes `g1` incrementally -> `listMatchingKeys` MUST see `g1` deleted immediately!
+        const chunkAOut = await genMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: g1, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-gen-r9" },
+        );
+        assert.equal(chunkAOut.results[0].deletedCount, 2);
+        const matchKeysAfterA = await genMgr.listMatchingKeys(query({ refresh: false }));
+        const g1Key = sessionKey(genHost.root.id, PROJECT, g1, "claude");
+        const g2Key = sessionKey(genHost.root.id, PROJECT, g2, "claude");
+        const g3Key = sessionKey(genHost.root.id, PROJECT, g3, "claude");
+        assert.equal(matchKeysAfterA.keys.includes(g1Key), false);
+        assert.equal(matchKeysAfterA.keys.includes(g2Key), true);
+        assert.equal(matchKeysAfterA.keys.includes(g3Key), true);
+
+        // Chunk B1 deletes `g2` (pending deletion), then Chunk B2 deletes `g3` while a concurrent `list()`
+        // calls `materializeCatalog()` mid-flight -> NEITHER `g1` NOR `g2` NOR `g3` may be resurrected!
+        const chunkB1Out = await genMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: g2, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-gen-r9" },
+        );
+        assert.equal(chunkB1Out.results[0].deletedCount, 2);
+        triggerConcurrentMaterialize = true;
+        const chunkB2Out = await genMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: g3, cwd: "/work/app" }],
+          { cleanupBatchGroupId: "grp-gen-r9" },
+        );
+        assert.equal(materializedDuringChunkB, true);
+        assert.equal(chunkB2Out.results[0].deletedCount, 2);
+
+        const finalList = await genMgr.list(query({ refresh: false }));
+        assert.equal(finalList.items.length, 0);
+        const finalMatchKeys = await genMgr.listMatchingKeys(query({ refresh: false }));
+        assert.equal(finalMatchKeys.keys.length, 0);
+      } finally {
+        await genHost.cleanup();
+      }
+
+      // 27. R9-MED #8: Bulk sibling deletion groups parent/lookup removals once per parent cleanly!
+      const bulkSibHost = await makeHost("cascade-r9-bulk-siblings");
+      try {
+        const bulkParent = await writeFullCodexSession(bulkSibHost, { cwd: "/work/app", title: "Bulk parent" });
+        const childIds: string[] = [];
+        for (let idx = 0; idx < 5; idx += 1) {
+          const cid = randomUUID();
+          childIds.push(cid);
+          const childRollout = join(
+            bulkSibHost.codex,
+            "sessions/2026/11/24",
+            `rollout-2026-11-24T06-0${idx}-00-${cid}.jsonl`,
+          );
+          await writeFileDeep(
+            childRollout,
+            `${[
+              JSON.stringify({
+                timestamp: `2026-11-24T06:0${idx}:00.000Z`,
+                type: "session_meta",
+                payload: {
+                  id: cid,
+                  session_id: cid,
+                  cwd: "/work/app",
+                  source: { subagent: { thread_spawn: { parent_thread_id: bulkParent.sessionId, depth: 1 } } },
+                },
+              }),
+              JSON.stringify({
+                timestamp: `2026-11-24T06:0${idx}:01.000Z`,
+                type: "response_item",
+                payload: { type: "message", role: "user", content: [{ type: "input_text", text: `Child ${idx}` }] },
+              }),
+            ].join("\n")}\n`,
+          );
+        }
+        const bulkSibMgr = manager(bulkSibHost, { recentMs: 60_000 });
+        await bulkSibMgr.list(query({ refresh: true }));
+
+        // Delete 4 of the 5 sibling children in ONE batch, leaving `bulkParent` + `childIds[4]`.
+        const bulkDel = await bulkSibMgr.deleteSessionTreesBatch(
+          childIds.slice(0, 4).map((cid) => ({ provider: "codex" as const, sessionId: cid, cwd: "/work/app" })),
+        );
+        assert.equal(bulkDel.deletedSessionsCount, 4);
+
+        const parentStats = await bulkSibMgr.lookupCatalogTreeStats("codex", bulkParent.sessionId, "/work/app");
+        assert.equal(parentStats.linkedSessionCount, 2);
+        assert.equal(parentStats.linkedSubagentCount, 1);
+
+        const bulkListAfter = await bulkSibMgr.list(query({ refresh: false }));
+        const parentRow = bulkListAfter.items.find((s) => s.sessionId === bulkParent.sessionId);
+        assert.ok(parentRow);
+        assert.equal(parentRow.childCount, 1);
+      } finally {
+        await bulkSibHost.cleanup();
+      }
+
+      // 28. R10-HIGH #3: Unreadable Antigravity `conversation_summaries.db` (`chmod 0o000`) MUST fail closed
+      //     as `"running"` (blocking deletion!), while a confirmed absent (`ENOENT`) DB allows deletion!
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const agyDbHost = await makeHost("cascade-r10-agy-unreadable-db");
+        const agyDbPath = join(agyDbHost.antigravity, "conversation_summaries.db");
+        let agyDbUnreadable = false;
+        try {
+          const agyUnreadableSid = await writeFullAntigravitySession(agyDbHost, {
+            cwd: "/work/app",
+            title: "Unreadable summaries DB session",
+          });
+          const agyAbsentSid = await writeFullAntigravitySession(agyDbHost, {
+            cwd: "/work/app",
+            title: "Absent summaries DB session",
+          });
+          await age(join(agyDbHost.antigravity, "presence", `${agyUnreadableSid}.lock`), 120_000);
+          await age(join(agyDbHost.antigravity, "presence", `${agyAbsentSid}.lock`), 120_000);
+
+          const summaryDb = new DatabaseSync(agyDbPath);
+          summaryDb.exec(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, last_modified_time TEXT)",
+          );
+          summaryDb.close();
+
+          assert.equal(await isAntigravitySessionLive(agyDbHost.antigravity, agyUnreadableSid), null);
+          await chmod(agyDbPath, 0o000);
+          agyDbUnreadable = true;
+          assert.equal(await isAntigravitySessionLive(agyDbHost.antigravity, agyUnreadableSid), "running");
+
+          const agyDbMgr = manager(agyDbHost, { recentMs: 60_000 });
+          const blockedOut = await agyDbMgr.deleteSessionTreesBatch([
+            { provider: "antigravity", sessionId: agyUnreadableSid, cwd: "/work/app" },
+          ]);
+          assert.equal(blockedOut.results[0].blockedCount, 1);
+          assert.equal(blockedOut.results[0].deletedCount, 0);
+          assert.equal(await exists(join(agyDbHost.antigravity, "conversations", `${agyUnreadableSid}.db`)), true);
+
+          await chmod(agyDbPath, 0o644);
+          agyDbUnreadable = false;
+          await rm(agyDbPath);
+          assert.equal(await isAntigravitySessionLive(agyDbHost.antigravity, agyAbsentSid), null);
+
+          const absentOut = await agyDbMgr.deleteSessionTreesBatch([
+            { provider: "antigravity", sessionId: agyAbsentSid, cwd: "/work/app" },
+          ]);
+          assert.equal(absentOut.results[0].deletedCount, 1);
+          assert.equal(absentOut.results[0].blockedCount, 0);
+          assert.equal(await exists(join(agyDbHost.antigravity, "conversations", `${agyAbsentSid}.db`)), false);
+        } finally {
+          if (agyDbUnreadable) {
+            await chmod(agyDbPath, 0o644).catch(() => undefined);
+          }
+          await agyDbHost.cleanup();
+        }
+      }
+
+      // 29. R10-HIGH #4: Previously-unreadable Paseo agent re-probed as valid with `cwd` + NO `sessionId`
+      //     MUST register its `cwd` in `dirsByCwd` so a subsequent in-place `sessionId` claim in a
+      //     custom-named workspace is caught even in `directOnly: true` mode with multiple workspaces!
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const reprobeHost = await makeHost("cascade-r10-reprobe-unlinked-cwd");
+        const reprobeCwd = "/work/custom-reprobe-r10";
+        const reprobeSid = randomUUID();
+        const decoyWsDir = join(reprobeHost.paseo, "agents", "decoy-ws-r10");
+        const customWsDir = join(reprobeHost.paseo, "agents", "custom-ws-reprobe-r10");
+        const reprobeFile = join(customWsDir, "ag-reprobe-r10.json");
+        let reprobeChmodded = false;
+        try {
+          await writeFileDeep(
+            join(decoyWsDir, "ag-decoy-r10.json"),
+            JSON.stringify({
+              id: "ag-decoy-r10",
+              provider: "claude",
+              cwd: "/work/other-decoy",
+              title: "Decoy workspace agent",
+              lastStatus: "closed",
+              archivedAt: "2026-12-01T00:00:00Z",
+              createdAt: "2026-12-01T00:00:00Z",
+              persistence: { sessionId: randomUUID() },
+            }),
+          );
+          await writeFileDeep(reprobeFile, "{}");
+          await chmod(reprobeFile, 0o000);
+          reprobeChmodded = true;
+          await age(customWsDir, 3_000);
+
+          const fixedReprobeNow = Date.now() + 120_000;
+          const reprobeIdx = await createPaseoLiveIndex(reprobeHost.paseo, () => fixedReprobeNow);
+
+          // Make the previously-unreadable file readable IN-PLACE with `cwd` and NO `sessionId` yet (dir mtime unchanged!).
+          await chmod(reprobeFile, 0o644);
+          reprobeChmodded = false;
+          await writeFile(
+            reprobeFile,
+            JSON.stringify({
+              id: "ag-reprobe-r10",
+              provider: "claude",
+              cwd: reprobeCwd,
+              title: "Recovered initializing agent",
+              lastStatus: "initializing",
+              createdAt: "2026-12-01T12:00:00Z",
+              persistence: {},
+            }),
+          );
+
+          // Non-direct re-probe clears unreadable, tracks unlinked, AND indexes `reprobeCwd -> customWsDir`!
+          assert.equal(await reprobeIdx.isSessionRunningNow(randomUUID()), false);
+          assert.equal(
+            await reprobeIdx.isSessionRunningNow(reprobeSid, undefined, { directOnly: true, cwd: reprobeCwd }),
+            false,
+          );
+
+          // In-place `sessionId` claim without changing `customWsDir` mtime MUST now be caught in `directOnly: true`!
+          await writeFile(
+            reprobeFile,
+            JSON.stringify({
+              id: "ag-reprobe-r10",
+              provider: "claude",
+              cwd: reprobeCwd,
+              title: "Claimed running agent",
+              lastStatus: "running",
+              createdAt: "2026-12-01T12:00:00Z",
+              persistence: { sessionId: reprobeSid },
+            }),
+          );
+          assert.equal(
+            await reprobeIdx.isSessionRunningNow(reprobeSid, undefined, { directOnly: true, cwd: reprobeCwd }),
+            true,
+          );
+        } finally {
+          if (reprobeChmodded) {
+            await chmod(reprobeFile, 0o644).catch(() => undefined);
+          }
+          await reprobeHost.cleanup();
+        }
+      }
+
+      // 30. R10-MED #5: Rejected base refresh (`syncNewOrRemovedBaseDirs`) MUST NOT publish new dirs
+      //     OR discard removed existing dirs until the entire staged batch passes verification!
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const atomicHost = await makeHost("cascade-r10-atomic-base-stage");
+        const existingSid = randomUUID();
+        const newGoodSid = randomUUID();
+        const existingWsDir = join(atomicHost.paseo, "agents", "ws-existing-r10");
+        const goodNewWsDir = join(atomicHost.paseo, "agents", "ws-new-good-r10");
+        const badNewWsDir = join(atomicHost.paseo, "agents", "ws-new-bad-r10");
+        let badDirLocked = false;
+        try {
+          await writeFileDeep(
+            join(existingWsDir, "ag-existing-r10.json"),
+            JSON.stringify({
+              id: "ag-existing-r10",
+              provider: "claude",
+              cwd: "/work/existing-r10",
+              title: "Existing running agent",
+              lastStatus: "running",
+              createdAt: "2026-12-01T12:00:00Z",
+              persistence: { sessionId: existingSid },
+            }),
+          );
+          const fixedAtomicNow = Date.now() + 120_000;
+          const atomicIdx = await createPaseoLiveIndex(atomicHost.paseo, () => fixedAtomicNow);
+          assert.equal(atomicIdx.snapshot.runningAgentIdsBySession.get(existingSid)?.has("ag-existing-r10"), true);
+
+          // Mutate `base`: remove existing dir, add a readable new dir AND an unreadable new dir!
+          await rm(existingWsDir, { recursive: true, force: true });
+          await writeFileDeep(
+            join(goodNewWsDir, "ag-new-good-r10.json"),
+            JSON.stringify({
+              id: "ag-new-good-r10",
+              provider: "claude",
+              cwd: "/work/new-good-r10",
+              title: "New readable running agent",
+              lastStatus: "running",
+              createdAt: "2026-12-01T12:01:00Z",
+              persistence: { sessionId: newGoodSid },
+            }),
+          );
+          await mkdir(badNewWsDir, { recursive: true });
+          await chmod(badNewWsDir, 0o000);
+          badDirLocked = true;
+
+          // Unstable base sync fails closed AND leaves existing records intact without prematurely publishing `goodNewWsDir`!
+          assert.equal(await atomicIdx.isSessionRunningNow(randomUUID(), undefined, { directOnly: true }), true);
+          assert.equal(atomicIdx.snapshot.runningAgentIdsBySession.get(existingSid)?.has("ag-existing-r10"), true);
+          assert.equal(atomicIdx.snapshot.bySession.has(newGoodSid), false);
+
+          // Once `badNewWsDir` recovers, base sync atomically publishes `goodNewWsDir` AND prunes `existingWsDir`!
+          await chmod(badNewWsDir, 0o755);
+          badDirLocked = false;
+          assert.equal(await atomicIdx.isSessionRunningNow(randomUUID(), undefined, { directOnly: true }), false);
+          assert.equal(atomicIdx.snapshot.bySession.has(existingSid), false);
+          assert.equal(atomicIdx.snapshot.runningAgentIdsBySession.get(newGoodSid)?.has("ag-new-good-r10"), true);
+        } finally {
+          if (badDirLocked) {
+            await chmod(badNewWsDir, 0o755).catch(() => undefined);
+          }
+          await atomicHost.cleanup();
+        }
+      }
+
+      // 31. R10-MED #6: Slow per-session `planSession()` and `blockedNow()` MUST be bounded by `deadlineMs`
+      //     before `moveIn` starts without holding the mutation mutex!
+      const slowExecHost = await makeHost("cascade-r10-slow-plan-blocked");
+      let releaseSlowPlanSession!: () => void;
+      const slowPlanSessionGate = new Promise<void>((resolve) => {
+        releaseSlowPlanSession = resolve;
+      });
+      let releaseSlowBlockedNow!: () => void;
+      const slowBlockedNowGate = new Promise<void>((resolve) => {
+        releaseSlowBlockedNow = resolve;
+      });
+      try {
+        const slowExecSid = await writeFullSession(slowExecHost, PROJECT, randomUUID(), "Slow plan/blocked session");
+        const slowExecTx = join(slowExecHost.claude, "projects", PROJECT, `${slowExecSid}.jsonl`);
+
+        class SlowPlanSessionManager extends SessionManager {
+          protected override async beforePlanSession(): Promise<void> {
+            await slowPlanSessionGate;
+          }
+        }
+        const slowPlanSessionMgr = new SlowPlanSessionManager({
+          roots: async () => slowExecHost.roots,
+          paseoHome: slowExecHost.paseo,
+          trashDir: slowExecHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tPlanS0 = Date.now();
+        const slowPlanSOut = await slowPlanSessionMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowExecSid, cwd: "/work/app" }],
+          { deadlineMs: tPlanS0 + 80 },
+        );
+        assert.ok(Date.now() - tPlanS0 < 1_500, "slow planSession must not hold mutex past deadlineMs");
+        assert.equal(slowPlanSOut.results[0].timedOut, true);
+        assert.equal(slowPlanSOut.results[0].skippedReason, "timeout_budget");
+        assert.equal(slowPlanSOut.results[0].trashedAny, false);
+        assert.equal(await exists(slowExecTx), true);
+        // Mutex MUST be released immediately even while `slowPlanSessionGate` is still pending!
+        await slowPlanSessionMgr.purge([], false);
+
+        class SlowBlockedNowManager extends SessionManager {
+          protected override async beforeBlockedNow(): Promise<void> {
+            await slowBlockedNowGate;
+          }
+        }
+        const slowBlockedNowMgr = new SlowBlockedNowManager({
+          roots: async () => slowExecHost.roots,
+          paseoHome: slowExecHost.paseo,
+          trashDir: slowExecHost.trash,
+          alive: () => false,
+          recentMs: 60_000,
+        });
+        const tBlocked0 = Date.now();
+        const slowBlockedOut = await slowBlockedNowMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowExecSid, cwd: "/work/app" }],
+          { deadlineMs: tBlocked0 + 80 },
+        );
+        assert.ok(Date.now() - tBlocked0 < 1_500, "slow blockedNow must not hold mutex past deadlineMs");
+        assert.equal(slowBlockedOut.results[0].timedOut, true);
+        assert.equal(slowBlockedOut.results[0].skippedReason, "timeout_budget");
+        assert.equal(slowBlockedOut.results[0].trashedAny, false);
+        assert.equal(await exists(slowExecTx), true);
+        // Mutex MUST be released immediately even while `slowBlockedNowGate` is still pending!
+        await slowBlockedNowMgr.purge([], false);
+      } finally {
+        releaseSlowPlanSession();
+        releaseSlowBlockedNow();
+        await slowExecHost.cleanup();
+      }
+
+      // 32. R10-MED #7: Concurrent scan publishing a standalone orphan Claude subagent row BETWEEN
+      //     `transcript` move and `session-dir` move MUST be reconciled cleanly out of `currentCatalog` & `list().items`!
+      const orphanRecHost = await makeHost("cascade-r10-claude-orphan-reconcile");
+      try {
+        const orphanParentId = await writeFullSession(orphanRecHost, PROJECT, randomUUID(), "Orphan reconcile parent");
+        const orphanSubKey = `${orphanRecHost.root.id}/${PROJECT}/${orphanParentId}/subagent/agent-a1`;
+        let orphanScanTriggered = false;
+        let sawOrphanRowInMidScan = false;
+        let orphanRecMgr!: SessionManager;
+
+        class OrphanScanBetweenMovesTrash extends Trash {
+          protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
+            await super.writeManifest(trashId, manifest);
+            const sessionDirItem = manifest.items.find((it) => it.kind === "session-dir");
+            if (
+              !orphanScanTriggered &&
+              manifest.sessionId === orphanParentId &&
+              manifest.status !== "complete" &&
+              Boolean(sessionDirItem?.sourceClaimRel)
+            ) {
+              orphanScanTriggered = true;
+              // At this exact point `<parent>.jsonl` has moved away while `<parent>/subagents/agent-a1.jsonl`
+              // is still at source -> await a synchronous fresh scan so `this.catalog` publishes the
+              // standalone orphan row (`parentKey: null`, `embedded: false`) BEFORE `session-dir` moves!
+              await (orphanRecMgr as unknown as { fresh(): Promise<unknown> }).fresh();
+              const midList = await orphanRecMgr.list(query({ refresh: false }));
+              sawOrphanRowInMidScan =
+                midList.items.length === 1 &&
+                midList.items[0].key === orphanSubKey &&
+                midList.items[0].parentKey === null;
+            }
+          }
+        }
+
+        orphanRecMgr = manager(orphanRecHost, {
+          recentMs: 60_000,
+          trash: new OrphanScanBetweenMovesTrash(orphanRecHost.trash),
+        });
+        await orphanRecMgr.list(query({ refresh: true }));
+
+        const orphanDelOut = await orphanRecMgr.deleteSessionTreesBatch([
+          { provider: "claude", sessionId: orphanParentId, cwd: "/work/app" },
+        ]);
+        assert.equal(orphanScanTriggered, true);
+        assert.equal(sawOrphanRowInMidScan, true, "mid-move scan must have observed & published the orphan subagent row");
+        assert.equal(orphanDelOut.results[0].deletedCount, 2);
+
+        const afterOrphanList = await orphanRecMgr.list(query({ refresh: false }));
+        assert.equal(afterOrphanList.items.length, 0);
+        const afterOrphanKeys = await orphanRecMgr.listMatchingKeys(query({ refresh: false }));
+        assert.equal(afterOrphanKeys.keys.length, 0);
+      } finally {
+        await orphanRecHost.cleanup();
+      }
+
+      // 33. R11-HIGH #1: WAL-header `conversation_summaries.db` without `-shm` MUST fail closed as `"running"`
+      //     during deletion (`allowImmutableFallback: false`) without creating `-shm` on disk, while default
+      //     read-only scanner queries (`allowImmutableFallback: true`) continue reading cleanly!
+      const walHost = await makeHost("cascade-r11-agy-wal-no-shm");
+      try {
+        const walSid = await writeFullAntigravitySession(walHost, {
+          cwd: "/work/app",
+          title: "WAL-header without shm session",
+        });
+        await age(join(walHost.antigravity, "presence", `${walSid}.lock`), 120_000);
+        const walDbPath = join(walHost.antigravity, "conversation_summaries.db");
+        const walDb = new DatabaseSync(walDbPath);
+        walDb.exec("PRAGMA journal_mode = WAL;");
+        walDb.exec(
+          "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, last_modified_time TEXT)",
+        );
+        walDb.close();
+        await rm(`${walDbPath}-shm`, { force: true });
+        await rm(`${walDbPath}-wal`, { force: true });
+
+        // Locking-aware read without immutable fallback fails closed AND never creates `-shm`!
+        const strictRes = await querySqliteReadOnlyResult(
+          walDbPath,
+          "SELECT status FROM conversation_summaries LIMIT 1",
+          undefined,
+          { allowImmutableFallback: false },
+        );
+        assert.equal(strictRes.rows, null);
+        assert.equal(strictRes.failed, true);
+        assert.equal(await exists(`${walDbPath}-shm`), false);
+
+        // Antigravity deletion guard fails closed as `"running"` and blocks deletion!
+        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walSid), "running");
+        const walMgr = manager(walHost, { recentMs: 60_000 });
+        const walDelOut = await walMgr.deleteSessionTreesBatch([
+          { provider: "antigravity", sessionId: walSid, cwd: "/work/app" },
+        ]);
+        assert.equal(walDelOut.results[0].blockedCount, 1);
+        assert.equal(walDelOut.results[0].deletedCount, 0);
+        assert.equal(await exists(join(walHost.antigravity, "conversations", `${walSid}.db`)), true);
+        assert.equal(await exists(`${walDbPath}-shm`), false);
+
+        // Default read-only query (`allowImmutableFallback: true`) still succeeds without creating `-shm`!
+        const defaultRes = await querySqliteReadOnlyResult(walDbPath, "SELECT status FROM conversation_summaries LIMIT 1");
+        assert.equal(defaultRes.failed, false);
+        assert.deepEqual(defaultRes.rows, []);
+        assert.equal(await exists(`${walDbPath}-shm`), false);
+      } finally {
+        await walHost.cleanup();
+      }
+
+      // 34. R11-MED #6: Slow pre-publish payload readability walk inside `Trash.moveIn` MUST be bounded by
+      //     `deadlineMs` before any source rename, cleaning up `.staging-*` and releasing the mutation mutex!
+      const slowReadHost = await makeHost("cascade-r11-slow-readability");
+      let releaseSlowReadability!: () => void;
+      const slowReadabilityGate = new Promise<void>((resolve) => {
+        releaseSlowReadability = resolve;
+      });
+      try {
+        const slowReadSid = await writeFullSession(slowReadHost, PROJECT, randomUUID(), "Slow readability walk session");
+        const slowReadTx = join(slowReadHost.claude, "projects", PROJECT, `${slowReadSid}.jsonl`);
+        const slowReadDir = join(slowReadHost.claude, "projects", PROJECT, slowReadSid);
+
+        class SlowReadabilityTrash extends Trash {
+          protected override async checkPayloadReadable(absPath: string, checkDeadline?: () => void): Promise<void> {
+            await slowReadabilityGate;
+            await super.checkPayloadReadable(absPath, checkDeadline);
+          }
+        }
+        const slowReadMgr = manager(slowReadHost, {
+          recentMs: 60_000,
+          trash: new SlowReadabilityTrash(slowReadHost.trash),
+        });
+        const tRead0 = Date.now();
+        const slowReadOut = await slowReadMgr.deleteSessionTreesBatch(
+          [{ provider: "claude", sessionId: slowReadSid, cwd: "/work/app" }],
+          { deadlineMs: tRead0 + 80 },
+        );
+        assert.ok(Date.now() - tRead0 < 1_500, "slow pre-publish readability walk must not hold mutex past deadlineMs");
+        assert.equal(slowReadOut.results[0].timedOut, true);
+        assert.equal(slowReadOut.results[0].skippedReason, "timeout_budget");
+        assert.equal(slowReadOut.results[0].trashedAny, false);
+        assert.equal(await exists(slowReadTx), true);
+        assert.equal(await exists(slowReadDir), true);
+        assert.equal((await slowReadMgr.listTrash()).entries.length, 0);
+        const trashEntriesAfterTimeout = await readdir(slowReadHost.trash).catch(() => [] as string[]);
+        assert.equal(trashEntriesAfterTimeout.filter((name) => name.startsWith(".staging-")).length, 0);
+        // Mutex MUST be released immediately even while `slowReadabilityGate` is still pending!
+        await slowReadMgr.purge([], false);
+      } finally {
+        releaseSlowReadability();
+        await slowReadHost.cleanup();
+      }
     } finally {
       await host.cleanup();
     }

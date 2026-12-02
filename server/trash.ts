@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
+  access,
   link,
   lstat,
   mkdir,
@@ -1057,13 +1058,82 @@ async function publishRetainedClaimNoOverwrite(
  * published `target` integrity via `O_NOFOLLOW | O_NONBLOCK` AFTER source hashing before committing
  * cleanup, and propagates a split `MoveCleanupError` if rollback of `claimedSource` conflicts.
  */
-export async function movePath(source: string, target: string, preClaimedPath?: string): Promise<void> {
+/**
+ * Recursively pre-checks read/traverse accessibility on planned payload files and directories
+ * BEFORE publishing a Trash entry or renaming any source file, preventing partial Trash residue
+ * when a nested payload file (e.g. a `chmod 0o000` Claude subagent `.jsonl`) is unreadable.
+ */
+export interface PayloadReadabilityGuard {
+  checkDeadline?: () => void;
+  boundReadOnly?: <T>(promise: Promise<T>) => Promise<T>;
+}
+
+async function assertPayloadReadableNoFollow(
+  absPath: string,
+  depth = 0,
+  checkDeadline?: () => void,
+): Promise<void> {
+  checkDeadline?.();
+  if (depth > 16) return;
+  let info: Stats;
+  try {
+    info = await lstat(absPath);
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") return;
+    throw new OperationError("io_error", `Unreadable payload path: ${absPath}`);
+  }
+  checkDeadline?.();
+  if (info.isSymbolicLink()) return;
+  if (info.isFile()) {
+    try {
+      await access(absPath, fsConstants.R_OK);
+    } catch {
+      throw new OperationError("io_error", `Unreadable payload file: ${absPath}`);
+    }
+    checkDeadline?.();
+    return;
+  }
+  if (info.isDirectory()) {
+    try {
+      await access(absPath, fsConstants.R_OK | fsConstants.X_OK);
+    } catch {
+      throw new OperationError("io_error", `Unreadable payload directory: ${absPath}`);
+    }
+    checkDeadline?.();
+    let children: string[];
+    try {
+      children = await readdir(absPath);
+    } catch {
+      throw new OperationError("io_error", `Unreadable payload directory: ${absPath}`);
+    }
+    for (const name of children) {
+      checkDeadline?.();
+      await assertPayloadReadableNoFollow(join(absPath, name), depth + 1, checkDeadline);
+    }
+  }
+}
+
+export async function movePath(
+  source: string,
+  target: string,
+  preClaimedPath?: string,
+  beforeRename?: () => Promise<void> | void,
+  afterClaim?: (claimedPath: string) => Promise<void> | void,
+): Promise<void> {
   if (await exists(target)) throw new OperationError("conflict", `Target exists: ${target}`);
   await lstat(source);
   const claimedSource = preClaimedPath ?? join(dirname(source), `.sm-claim-${randomBytes(8).toString("hex")}`);
   if (await exists(claimedSource)) throw new OperationError("conflict", `Claim path already exists: ${claimedSource}`);
+  if (beforeRename) await beforeRename();
   await rename(source, claimedSource);
   const claimedInfo = await lstat(claimedSource);
+  if (afterClaim) {
+    try {
+      await afterClaim(claimedSource);
+    } catch (err) {
+      throw await rollbackClaimError(claimedSource, source, claimedInfo, err);
+    }
+  }
   if (claimedInfo.isFile()) {
     await moveClaimedFileNoOverwrite(claimedSource, source, target, claimedInfo);
     return;
@@ -1270,7 +1340,7 @@ export class Trash {
     return join(this.dir, trashId);
   }
 
-  private async writeManifestToDir(dir: string, manifest: Manifest): Promise<void> {
+  protected async writeManifestToDir(dir: string, manifest: Manifest): Promise<void> {
     const tmpPath = join(dir, `.manifest-${randomBytes(6).toString("hex")}.tmp`);
     const targetPath = join(dir, "manifest.json");
     try {
@@ -1288,6 +1358,10 @@ export class Trash {
 
   protected async moveItem(source: string, target: string): Promise<void> {
     await movePath(source, target);
+  }
+
+  protected async checkPayloadReadable(absPath: string, checkDeadline?: () => void): Promise<void> {
+    await assertPayloadReadableNoFollow(absPath, 0, checkDeadline);
   }
 
   async readManifest(trashId: string): Promise<Manifest> {
@@ -1317,8 +1391,14 @@ export class Trash {
     files: PlannedFile[],
     afterMove: () => Promise<unknown[]>,
     realpathCache?: Map<string, Promise<string>>,
+    beforeCommit?: () => Promise<void> | void,
+    beforeClaim?: () => Promise<void> | void,
+    beforeSourceRename?: (file: PlannedFile, fileIndex: number) => Promise<void> | void,
+    afterSourceClaim?: (file: PlannedFile, fileIndex: number, claimedPath: string) => Promise<void> | void,
+    readabilityGuard?: PayloadReadabilityGuard,
   ): Promise<MoveInResult> {
     for (const file of files) await assertContained(meta.root.real, file.absolute, meta.provider, realpathCache);
+    if (beforeCommit) await beforeCommit();
     const trashId = `${this.now()}-${randomBytes(6).toString("hex")}`;
     const entryDir = this.entryDir(trashId);
     const stagingDir = join(this.dir, `.staging-${trashId}`);
@@ -1339,9 +1419,20 @@ export class Trash {
       indexEntries: [],
     };
     // Publish the directory with its initial manifest already in place so concurrent list() never sees a manifest-less entry.
+    // Run `beforeClaim` right after staging/manifest creation and immediately before publishing & claiming source files;
+    // any throw cleans up the unused staging directory so zero artifacts or Trash entries leak.
     try {
       await mkdir(join(stagingDir, "payload"), { recursive: true, mode: 0o700 });
       await this.writeManifestToDir(stagingDir, manifest);
+      if (beforeClaim) await beforeClaim();
+      const readabilityPass = (async () => {
+        for (const file of files) {
+          readabilityGuard?.checkDeadline?.();
+          await this.checkPayloadReadable(file.absolute, readabilityGuard?.checkDeadline);
+        }
+      })();
+      await (readabilityGuard?.boundReadOnly ? readabilityGuard.boundReadOnly(readabilityPass) : readabilityPass);
+      readabilityGuard?.checkDeadline?.();
       await rename(stagingDir, entryDir);
     } catch (error) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1363,12 +1454,19 @@ export class Trash {
           manifestItems[index] = { ...manifestItems[index], sourceClaimRel };
           await this.writeManifest(trashId, { ...manifest, items: manifestItems });
           activeSourceClaimAbs = claimAbs;
-          await movePath(file.absolute, to, claimAbs);
+          await movePath(
+            file.absolute,
+            to,
+            claimAbs,
+            beforeSourceRename ? () => beforeSourceRename(file, index) : undefined,
+            afterSourceClaim ? (claimedPath) => afterSourceClaim(file, index, claimedPath) : undefined,
+          );
           activeSourceClaimAbs = null;
           const cleared = { ...manifestItems[index] };
           delete cleared.sourceClaimRel;
           manifestItems[index] = cleared;
         } else {
+          if (beforeSourceRename) await beforeSourceRename(file, index);
           await this.moveItem(file.absolute, to);
         }
         moved.push({ from: file.absolute, to });

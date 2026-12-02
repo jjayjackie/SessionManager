@@ -31,7 +31,8 @@ export function expandHome(path: string, home = homedir()): string {
 }
 
 export function paseoHome(env: NodeJS.ProcessEnv = process.env): string {
-  return expandHome(env.PASEO_HOME?.trim() || "~/.paseo");
+  const raw = env.PASEO_HOME;
+  return expandHome(typeof raw === "string" && raw.trim().length > 0 ? raw : "~/.paseo");
 }
 
 export function rootId(realPath: string, provider: ProviderId = "claude"): string {
@@ -78,15 +79,18 @@ export async function providerConfigDirs(paseoHomePath: string, home = homedir()
   } catch {
     return result;
   }
-  for (const provider of Object.values(object(object(object(config).agents).providers))) {
-    const env = object(object(provider).env);
-    const claudeDir = env.CLAUDE_CONFIG_DIR;
-    if (typeof claudeDir === "string" && claudeDir.trim()) result.claude.push(expandHome(claudeDir.trim(), home));
-    const codexDir = env.CODEX_HOME;
-    if (typeof codexDir === "string" && codexDir.trim()) result.codex.push(expandHome(codexDir.trim(), home));
-    for (const key of ["ANTIGRAVITY_DATA_DIR", "ANTIGRAVITY_CLI_DIR"] as const) {
-      const agyDir = env[key];
-      if (typeof agyDir === "string" && agyDir.trim()) result.antigravity.push(expandHome(agyDir.trim(), home));
+  const providerMaps = [object(object(config).providers), object(object(object(config).agents).providers)];
+  for (const map of providerMaps) {
+    for (const provider of Object.values(map)) {
+      const env = object(object(provider).env);
+      const claudeDir = env.CLAUDE_CONFIG_DIR;
+      if (typeof claudeDir === "string" && claudeDir.trim().length > 0) result.claude.push(expandHome(claudeDir, home));
+      const codexDir = env.CODEX_HOME;
+      if (typeof codexDir === "string" && codexDir.trim().length > 0) result.codex.push(expandHome(codexDir, home));
+      for (const key of ["ANTIGRAVITY_DATA_DIR", "ANTIGRAVITY_CLI_DIR"] as const) {
+        const agyDir = env[key];
+        if (typeof agyDir === "string" && agyDir.trim().length > 0) result.antigravity.push(expandHome(agyDir, home));
+      }
     }
   }
   return result;
@@ -126,14 +130,16 @@ export function resolveConfigPaths(options: RootOptions = {}): ConfigPaths {
   const home = options.home ?? homedir();
   const paseoDir = options.paseoHome ?? paseoHome(env);
 
-  const claudeEnv = env.CLAUDE_CONFIG_DIR?.trim();
+  const claudeEnv = typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim().length > 0 ? env.CLAUDE_CONFIG_DIR : "";
   const claudeDir = claudeEnv ? expandHome(claudeEnv, home) : join(home, ".claude");
   const claudeJson = claudeEnv ? join(claudeDir, ".claude.json") : join(home, ".claude.json");
 
-  const codexEnv = env.CODEX_HOME?.trim();
+  const codexEnv = typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim().length > 0 ? env.CODEX_HOME : "";
   const codexDir = codexEnv ? expandHome(codexEnv, home) : join(home, ".codex");
 
-  const agyEnv = env.ANTIGRAVITY_CLI_DIR?.trim() || env.ANTIGRAVITY_DATA_DIR?.trim();
+  const agyEnv =
+    (typeof env.ANTIGRAVITY_CLI_DIR === "string" && env.ANTIGRAVITY_CLI_DIR.trim().length > 0 ? env.ANTIGRAVITY_CLI_DIR : "") ||
+    (typeof env.ANTIGRAVITY_DATA_DIR === "string" && env.ANTIGRAVITY_DATA_DIR.trim().length > 0 ? env.ANTIGRAVITY_DATA_DIR : "");
   const antigravityCliDir = agyEnv ? expandHome(agyEnv, home) : join(home, ".gemini", "antigravity-cli");
   const antigravityConfigDir = join(home, ".gemini", "config");
   const antigravityLegacySkillsDir = join(home, ".gemini", "skills");
@@ -171,21 +177,23 @@ export async function discoverRoots(options: RootOptions = {}): Promise<AgentRoo
   const candidates: Candidate[] = [];
 
   // Claude Code
-  const claudeEnv = env.CLAUDE_CONFIG_DIR?.trim();
+  const claudeEnv = typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR.trim().length > 0 ? env.CLAUDE_CONFIG_DIR : "";
   if (claudeEnv) candidates.push({ provider: "claude", path: expandHome(claudeEnv, home), source: "env", keepIfUnavailable: true });
   candidates.push({ provider: "claude", path: claudeDefault, source: "default", keepIfUnavailable: true });
   for (const path of providerDirs.claude) candidates.push({ provider: "claude", path, source: "paseo-provider" });
 
   // Codex
-  const codexEnv = env.CODEX_HOME?.trim();
+  const codexEnv = typeof env.CODEX_HOME === "string" && env.CODEX_HOME.trim().length > 0 ? env.CODEX_HOME : "";
   if (codexEnv) candidates.push({ provider: "codex", path: expandHome(codexEnv, home), source: "env", keepIfUnavailable: true });
   candidates.push({ provider: "codex", path: codexDefault, source: "default" });
   for (const path of providerDirs.codex) candidates.push({ provider: "codex", path, source: "paseo-provider" });
 
   // Antigravity
   for (const key of ["ANTIGRAVITY_DATA_DIR", "ANTIGRAVITY_CLI_DIR"] as const) {
-    const agyEnv = env[key]?.trim();
-    if (agyEnv) candidates.push({ provider: "antigravity", path: expandHome(agyEnv, home), source: "env", keepIfUnavailable: true });
+    const rawAgyEnv = env[key];
+    if (typeof rawAgyEnv === "string" && rawAgyEnv.trim().length > 0) {
+      candidates.push({ provider: "antigravity", path: expandHome(rawAgyEnv, home), source: "env", keepIfUnavailable: true });
+    }
   }
   candidates.push({ provider: "antigravity", path: agyCliDefault, source: "default" });
   candidates.push({ provider: "antigravity", path: agyIdeDefault, source: "default" });

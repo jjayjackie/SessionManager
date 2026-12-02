@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "reac
 import { ActivityIndicator, Modal as NativeModal, Pressable, Text, View, useWindowDimensions, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
 import { PROVIDERS, type ProviderCounts, type ProviderFilter, type ProviderId } from "../shared/schema";
 import { PROVIDER_BRAND } from "./icons/brands";
+import { webFocuslessInputStyle } from "./web";
 
 /**
  * Clean industrial React Native primitives styled with Paseo theme tokens and official provider
@@ -435,6 +436,7 @@ export function Select<V extends string>({
 }) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState("");
+  const [filterFocused, setFilterFocused] = useState(false);
   const [anchor, setAnchor] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const triggerRef = useRef<View | null>(null);
   const { width: winWidth, height: winHeight } = useWindowDimensions();
@@ -456,6 +458,7 @@ export function Select<V extends string>({
 
   const openMenu = () => {
     setFilter("");
+    setFilterFocused(false);
     const node = triggerRef.current;
     if (node && typeof node.measureInWindow === "function") {
       node.measureInWindow((x, y, width, height) => {
@@ -558,7 +561,7 @@ export function Select<V extends string>({
                   paddingHorizontal: 8,
                   paddingVertical: 5,
                   borderBottomWidth: 1,
-                  borderBottomColor: c.border,
+                  borderBottomColor: filterFocused || filter ? accent : c.border,
                   backgroundColor: c.surface0,
                 }}
               >
@@ -566,11 +569,16 @@ export function Select<V extends string>({
                 <TextInput
                   value={filter}
                   onChangeText={setFilter}
+                  onFocus={() => setFilterFocused(true)}
+                  onBlur={() => setFilterFocused(false)}
                   placeholder={label}
                   placeholderTextColor={c.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
-                  style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 2 }}
+                  style={[
+                    { flex: 1, minWidth: 0, color: c.foreground, fontSize: 12, paddingVertical: 2 },
+                    webFocuslessInputStyle(),
+                  ]}
                 />
                 {filter ? (
                   <Pressable accessibilityRole="button" onPress={() => setFilter("")} hitSlop={6}>
@@ -816,6 +824,7 @@ export const SearchBox = memo(function SearchBox({
   accentColor?: string;
 }) {
   const [draft, setDraft] = useState("");
+  const [focused, setFocused] = useState(false);
   const c = theme.colors;
   const accent = accentColor ?? c.accent;
 
@@ -842,7 +851,7 @@ export const SearchBox = memo(function SearchBox({
         paddingHorizontal: 10,
         borderRadius: 5,
         borderWidth: 1,
-        borderColor: draft ? accent : c.border,
+        borderColor: focused || draft ? accent : c.border,
         backgroundColor: c.surface1,
         overflow: "hidden",
       }}
@@ -851,13 +860,18 @@ export const SearchBox = memo(function SearchBox({
       <TextInput
         value={draft}
         onChangeText={setDraft}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         placeholder={placeholder}
         placeholderTextColor={c.foregroundMuted}
         accessibilityLabel={placeholder}
         autoCapitalize="none"
         autoCorrect={false}
         returnKeyType="search"
-        style={{ flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, paddingVertical: 6 }}
+        style={[
+          { flex: 1, minWidth: 0, color: c.foreground, fontSize: 13, paddingVertical: 6 },
+          webFocuslessInputStyle(),
+        ]}
       />
       {draft ? (
         <Pressable accessibilityRole="button" accessibilityLabel={clearLabel} hitSlop={8} onPress={() => setDraft("")}>

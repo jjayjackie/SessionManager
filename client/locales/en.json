@@ -33,7 +33,7 @@
     "clearSearch": "Clear search",
     "refresh": "Refresh",
     "sessions": "Sessions",
-    "agents": "Agents",
+    "agents": "Agent",
     "usage": "Usage",
     "extensions": "Extensions",
     "trash": "Trash ({{count}})"
@@ -651,19 +651,24 @@
   },
   "agentWidget": {
     "pillTitle": "Context window & session stats",
+    "pillTitleWithSummary": "Context window & session stats: {{summary}}",
     "pillFallback": "Context",
     "swarmPillTitle": "Antigravity /swarm live status",
     "swarmPillFallback": "Swarm",
-    "panelTitle": "Context & Swarm",
-    "commandOpenPanel": "Open Context Window & Swarm Panel",
+    "contextPanelTitle": "Context & Stats",
+    "swarmPanelTitle": "Swarm",
+    "commandOpenPanel": "Open Context Window & Session Stats Sidebar",
+    "commandOpenSwarmPanel": "Open Antigravity Swarm Sidebar",
     "waitingForTranscript": "Waiting for native transcript telemetry from this agent…",
-    "openPanel": "Full panel",
-    "openSessionManager": "SessionManager",
+    "openFullModal": "Open full panel",
+    "openSidebar": "Open sidebar",
+    "switchToSwarm": "Open Swarm sidebar",
+    "switchToContext": "Open Context & Stats sidebar",
     "openSettings": "Widget settings",
     "refresh": "Refresh",
-    "tabTelemetry": "Context & Stats",
-    "tabSwarm": "Swarm",
-    "tabStatus": "Status & Quota",
+    "tabContext": "Context",
+    "tabStats": "Stats",
+    "tabStatusShort": "Status",
     "error": "Could not load agent telemetry: {{message}}",
     "swarmError": "Could not load swarm status: {{message}}",
     "untitledAgent": "Active agent"
@@ -721,21 +726,64 @@
     "agentWidgetsInfo": "Choose which live SessionManager telemetry pills appear above the composer in active Paseo Agent views.",
     "showAgentContextBar": {
       "label": "Show Context Window & Session Stats pill",
-      "hint": "Display live context usage, token count, and reference cost above the Agent composer with a quick-inspect popover."
+      "hint": "Display live context window usage and selected metrics above the Agent composer with a quick-inspect popover."
     },
     "showAgentSwarmBadge": {
       "label": "Show Antigravity /swarm live status pill",
       "hint": "Display active member progress, goal, and recent board posts above the composer when an Antigravity agent is in a /swarm."
     },
+    "fullPanelMode": {
+      "label": "Full panel display mode",
+      "hint": "Choose how the floating + button opens full telemetry or Swarm details.",
+      "modal": "In-chat modal (recommended)",
+      "explorer": "Right Explorer sidebar"
+    },
+    "pillMetricsTitle": "Composer Pill Metrics",
+    "pillMetricsInfo": "Choose which live metrics appear inside the Context Window & Session Stats pill above the Agent composer.",
+    "pillPreviewLabel": "Live preview",
+    "pillPreviewHint": "Example appearance above the Agent composer.",
+    "pillPreviewFallbackNote": "All metrics are off — automatically falls back to context size.",
+    "pillPreviewDisabledNote": "Enable the Context Window pill above to display these metrics.",
+    "pillPreviewSplitNote": "Automatically split across compact companion pills so every selected metric fits Paseo's 160px pill width without clipping.",
+    "pillShowContextSize": {
+      "label": "Context window used",
+      "hint": "Show current context window token usage (e.g. 236k or 236k / 1M)."
+    },
+    "pillShowSpeed": {
+      "label": "Generation speed",
+      "hint": "Show recent output throughput in tokens per second (e.g. 44 tok/s)."
+    },
+    "pillShowContextPercent": {
+      "label": "Context usage percentage",
+      "hint": "Show percentage of the model context window currently filled (e.g. 24%)."
+    },
+    "pillShowCost": {
+      "label": "Estimated session cost",
+      "hint": "Show reference API cost estimate for the session (e.g. $1.84)."
+    },
+    "pillShowCacheHit": {
+      "label": "Prompt cache hit rate",
+      "hint": "Show percentage of input tokens served from prompt cache (e.g. Hit 96%)."
+    },
+    "pillShowTotalTokens": {
+      "label": "Cumulative session tokens",
+      "hint": "Show total tokens processed across all turns in the session (e.g. Σ639M)."
+    },
     "defaultsTitle": "Maintenance",
     "resetDefaultsLabel": "Restore default preferences",
-    "resetDefaultsHint": "Re-enables both the Context Window & Session Stats pill and the Antigravity /swarm status pill."
+    "resetDefaultsHint": "Re-enables both composer pills, resets pill metrics to context window size and generation speed, and restores in-chat modal mode."
   },
   "paseoAgents": {
-    "contextBarToggle": "Agent composer bar",
     "filterAll": "All",
     "searchPlaceholder": "Search agent titles, paths, models, providers, or IDs",
     "untitled": "Untitled agent",
+    "noProject": "No workspace",
+    "sort": {
+      "updated": "Last activity",
+      "created": "Created",
+      "name": "Name",
+      "state": "Status"
+    },
     "state": {
       "needs_input": "Needs input",
       "running": "Running",
@@ -745,16 +793,19 @@
       "doneError": "Error",
       "archived": "Archived"
     },
+    "linkedSubagents_one": "+{{count}} subagent",
+    "linkedSubagents_other": "+{{count}} subagents",
     "pendingPermissions_one": "{{count}} permission",
     "pendingPermissions_other": "{{count}} permissions",
     "backgroundTasks_one": "{{count}} bg task",
     "backgroundTasks_other": "{{count}} bg tasks",
-    "archivedBarSummary_one": "{{count}} archived agent on this host",
-    "archivedBarSummary_other": "{{count}} archived agents on this host",
     "selectAllArchived": "Select all archived",
+    "deselectAllArchived": "Deselect archived",
+    "selectPageArchived": "Select archived on this page",
+    "selectedArchived_one": "{{count}} archived selected",
+    "selectedArchived_other": "{{count}} archived selected",
     "deleteSelected": "Delete selected archived",
     "deleteSelectedCount": "Delete selected ({{count}})",
-    "purgeAllArchived": "Purge all archived ({{count}})",
     "emptyFiltered": "No Paseo agents match the current filters.",
     "emptyHost": "No Paseo agents found on this host.",
     "loadError": "Could not load Paseo agents: {{message}}",
@@ -765,7 +816,20 @@
       "archive": "Archive",
       "unarchive": "Unarchive",
       "deletePermanent": "Delete permanently",
-      "inspectSession": "Inspect native session"
+      "viewSession": "View session"
+    },
+    "detail": {
+      "title": "Agent details",
+      "placeholder": "Select an agent to inspect details and actions",
+      "metaTitle": "Agent metadata",
+      "agentId": "Agent ID",
+      "provider": "Provider",
+      "model": "Model",
+      "createdAt": "Created",
+      "archivedAt": "Archived",
+      "linkedSessionTitle": "Linked native session",
+      "linkedTreeCount_one": "{{count}} linked native session",
+      "linkedTreeCount_other": "{{count}} linked native sessions"
     },
     "toast": {
       "stop": "Stop requested for agent.",
@@ -786,6 +850,23 @@
       "partSkipped": "{{count}} skipped",
       "partDeferred": "{{count}} deferred",
       "partFailed": "{{count}} failed",
+      "sessionSummary": "Native sessions: {{summary}}.",
+      "sessionsTrashed_one": "{{count}} moved to Trash",
+      "sessionsTrashed_other": "{{count}} moved to Trash",
+      "sessionsBlocked_one": "{{count}} active (protected)",
+      "sessionsBlocked_other": "{{count}} active (protected)",
+      "sessionsFailed_one": "{{count}} failed",
+      "sessionsFailed_other": "{{count}} failed",
+      "sessionsNotFound_one": "{{count}} not found on disk",
+      "sessionsNotFound_other": "{{count}} not found on disk",
+      "sessionsInvalidId_one": "{{count}} invalid session ID",
+      "sessionsInvalidId_other": "{{count}} invalid session IDs",
+      "sessionsPlanChanged_one": "{{count}} skipped (new sessions appeared after preview)",
+      "sessionsPlanChanged_other": "{{count}} skipped (new sessions appeared after preview)",
+      "sessionsAmbiguousRoot_one": "{{count}} preserved (ambiguous root)",
+      "sessionsAmbiguousRoot_other": "{{count}} preserved (ambiguous root)",
+      "sessionsPartialTrash": "partial files moved to Trash",
+      "sessionsTimeout": "cleanup deferred (timeout budget)",
       "deleteFailed": "Could not delete archived agent."
     },
     "deleteReason": {
@@ -805,6 +886,20 @@
       "allPruned": "None of the snapshotted archived agents remain eligible for deletion (they were unarchived, changed, or already removed).",
       "prunedNotice_one": "{{count}} agent changed state since opening this dialog and was excluded.",
       "prunedNotice_other": "{{count}} agents changed state since opening this dialog and was excluded.",
+      "deleteSessionsLabel": "Also clean up linked native sessions (main agent, subagents & swarm → Trash)",
+      "deleteSessionsHint": "Moves any matching Claude Code, Codex, or Antigravity native transcripts (including subagents & swarm workers) to Trash so they can be restored anytime.",
+      "previewLoading": "Scanning linked native sessions and subagents…",
+      "previewError": "Could not verify linked native sessions: {{message}}. Retry preview or uncheck session cleanup to delete only Paseo agent records.",
+      "noLinkedSessions": "No linked native sessions found on disk — only Paseo agent records will be deleted.",
+      "ambiguousRootNotice_one": "{{count}} agent matches sessions across multiple roots — its native session will be preserved for safety.",
+      "ambiguousRootNotice_other": "{{count}} agents match sessions across multiple roots — their native sessions will be preserved for safety.",
+      "ambiguousBadge": "Multi-root",
+      "linkedTreeSummary": "Includes {{sessions}} linked native sessions ({{subagents}} subagents / swarm workers) — recoverable from Trash.",
+      "linkedSessionsSummary_one": "Includes {{count}} linked native session — recoverable from Trash.",
+      "linkedSessionsSummary_other": "Includes {{count}} linked native sessions — recoverable from Trash.",
+      "linkedSwarms_one": "{{count}} Swarm tree",
+      "linkedSwarms_other": "{{count}} Swarm trees",
+      "cascadeNote": "Paseo Agent records and timelines will be permanently deleted. Linked native Claude Code / Codex / Antigravity session trees will be moved safely to Trash (active/running processes are protected).",
       "concurrencyNote": "Each archived agent is verified by exact ID immediately before deletion. Do not unarchive or start these agents in another window while deletion is running.",
       "progress": "Deleting {{completed}} / {{total}} agents (batch {{batch}}/{{batches}})…",
       "transcriptNote": "This permanently deletes the Paseo Agent record and timeline store. Native Claude Code / Codex / Antigravity transcript files on disk are NOT deleted (manage those in the Sessions tab).",

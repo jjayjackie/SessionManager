@@ -4,30 +4,39 @@ import { pathToFileURL } from "node:url";
 
 const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "utf8");
 
-async function inspectSqliteFile(dbPath: string): Promise<{ valid: boolean; walHeader: boolean } | null> {
+type InspectSqliteFileResult =
+  | { status: "absent" }
+  | { status: "unreadable" }
+  | { status: "ok"; valid: boolean; walHeader: boolean };
+
+async function inspectSqliteFile(dbPath: string): Promise<InspectSqliteFileResult> {
   let size = 0;
   try {
     const info = await lstat(dbPath);
-    if (!info.isFile()) return null;
+    if (info.isSymbolicLink() || !info.isFile()) return { status: "absent" };
     size = info.size;
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "absent" };
+    return { status: "unreadable" };
   }
-  if (size < 100) return { valid: false, walHeader: false };
+  if (size < 100) return { status: "ok", valid: false, walHeader: false };
   try {
     const handle = await open(dbPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const header = Buffer.alloc(20);
       const { bytesRead } = await handle.read(header, 0, 20, 0);
       if (bytesRead < 20 || !header.subarray(0, 16).equals(SQLITE_MAGIC)) {
-        return { valid: false, walHeader: false };
+        return { status: "ok", valid: false, walHeader: false };
       }
-      return { valid: true, walHeader: header[18] === 2 || header[19] === 2 };
+      return { status: "ok", valid: true, walHeader: header[18] === 2 || header[19] === 2 };
     } finally {
       await handle.close();
     }
-  } catch {
-    return { valid: false, walHeader: false };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "absent" };
+    return { status: "unreadable" };
   }
 }
 
@@ -115,11 +124,20 @@ function tryQueryBatch(
   }
 }
 
-export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly SqliteStatementSpec[]): Promise<SqliteBatchResult> {
+export interface SqliteReadOptions {
+  /** Allow falling back to `immutable=1` URI when locking-aware read-only open fails or WAL lacks `-shm` (default `true`). */
+  allowImmutableFallback?: boolean;
+}
+
+export async function querySqliteReadOnlyBatch(
+  dbPath: string,
+  sqls: readonly SqliteStatementSpec[],
+  options?: SqliteReadOptions,
+): Promise<SqliteBatchResult> {
   if (sqls.length === 0) return { results: [], failed: false };
   const inspected = await inspectSqliteFile(dbPath);
-  if (!inspected) return { results: sqls.map(() => null), failed: false };
-  if (!inspected.valid) return { results: sqls.map(() => null), failed: true };
+  if (inspected.status === "absent") return { results: sqls.map(() => null), failed: false };
+  if (inspected.status === "unreadable" || !inspected.valid) return { results: sqls.map(() => null), failed: true };
   const DatabaseSync = await getDatabaseSync();
   if (!DatabaseSync) return { results: sqls.map(() => null), failed: false };
 
@@ -133,16 +151,26 @@ export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly Sq
       () => false,
     ),
   ]);
+  const allowImmutableFallback = options?.allowImmutableFallback !== false;
+  // Never let a read-only open create `-wal` or `-shm` companion files on disk; when callers require
+  // strict locking-aware reads (`allowImmutableFallback: false`), fail closed instead of using `immutable=1`.
+  if (!hasShm && (inspected.walHeader || hasWal) && !allowImmutableFallback) {
+    return { results: sqls.map(() => null), failed: true };
+  }
   const immutableUri = `${pathToFileURL(dbPath).href}?mode=ro&immutable=1`;
-  // Never let a read-only open create `-wal` or `-shm` companion files on disk.
   const attempts: Array<{ target: string; options: { readOnly?: boolean; timeout?: number } }> =
     !hasShm && (inspected.walHeader || hasWal)
       ? [{ target: immutableUri, options: { readOnly: true } }]
-      : [
-          { target: dbPath, options: { readOnly: true, timeout: 1000 } },
-          { target: dbPath, options: { readOnly: true } },
-          { target: immutableUri, options: { readOnly: true } },
-        ];
+      : allowImmutableFallback
+        ? [
+            { target: dbPath, options: { readOnly: true, timeout: 1000 } },
+            { target: dbPath, options: { readOnly: true } },
+            { target: immutableUri, options: { readOnly: true } },
+          ]
+        : [
+            { target: dbPath, options: { readOnly: true, timeout: 1000 } },
+            { target: dbPath, options: { readOnly: true } },
+          ];
 
   for (const attempt of attempts) {
     try {
@@ -159,9 +187,10 @@ export async function querySqliteReadOnlyResult(
   dbPath: string,
   sql: string,
   params?: readonly SqliteQueryParam[],
+  options?: SqliteReadOptions,
 ): Promise<SqliteQueryResult> {
   const spec: SqliteStatementSpec = params && params.length > 0 ? { sql, params } : sql;
-  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [spec]);
+  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [spec], options);
   return { rows: results[0] ?? null, failed };
 }
 

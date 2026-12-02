@@ -1,4 +1,5 @@
 import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import { paseoAgentsDeleteStatusRpc, paseoAgentsPreviewDeleteRpc } from "./shared/agents-schema";
 import {
   agentSwarm,
   agentTelemetry,
@@ -45,7 +46,20 @@ export default function contribute(server: PluginServerContext) {
   const manager = new SessionManager();
   const extensions = new ExtensionManager({ projectPaths: () => manager.knownProjectPaths() });
   const paseoAgents = new PaseoAgentService({
-    lookupSession: (provider, sessionId, cwd) => manager.lookupCatalogSession(provider, sessionId, cwd),
+    lookupSession: async (provider, sessionId, cwd, providerProfile, providerProfileDir) => {
+      const stats = await manager.lookupCatalogTreeStats(provider, sessionId, cwd, providerProfile, providerProfileDir);
+      if (!stats.key || !stats.provider) return null;
+      return {
+        sessionKey: stats.key,
+        provider: stats.provider,
+        linkedSessionCount: stats.linkedSessionCount,
+        linkedSubagentCount: stats.linkedSubagentCount,
+        hasSwarm: stats.hasSwarm,
+      };
+    },
+    deleteSessionTree: (input) => manager.deleteSessionTreeForAgent(input),
+    deleteSessionTrees: (targets, options) => manager.deleteSessionTreesBatch(targets, options),
+    previewSessionTrees: (targets) => manager.previewSessionTreesForAgents(targets),
   });
   const preferences = server.registerSettings(preferencesSettings);
 
@@ -89,7 +103,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listPaseoAgents, (input, { paseo }) => paseoAgents.list(paseo, input));
   server.handle(controlPaseoAgent, (input, { paseo }) => paseoAgents.control(paseo, input));
+  server.handle(paseoAgentsPreviewDeleteRpc, (input, { paseo }) => paseoAgents.previewDeleteArchived(paseo, input));
   server.handle(deletePaseoAgents, (input, { paseo }) => paseoAgents.deleteArchived(paseo, input));
+  server.handle(paseoAgentsDeleteStatusRpc, ({ operationId }) => paseoAgents.getDeleteOperationStatus(operationId));
 
   server.handle(listExtensions, (input) => extensions.list(input));
   server.handle(toggleExtension, (input) => extensions.toggle(input));

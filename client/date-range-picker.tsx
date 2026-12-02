@@ -16,7 +16,7 @@ import {
 } from "./format";
 import { messages } from "./messages";
 import { accessibleFillPair } from "./ui";
-import { webTextInputProps } from "./web";
+import { webFocuslessInputStyle, webTextInputProps } from "./web";
 
 export interface DateRangeValue {
   range: UsageRange;
@@ -431,22 +431,25 @@ function TimePartInput({
       autoCapitalize="none"
       autoCorrect={false}
       accessibilityLabel={label}
-      style={{
-        width: 32,
-        height: 22,
-        borderRadius: 4,
-        borderWidth: 1,
-        borderColor: focused ? accent : c.border,
-        backgroundColor: c.surface1,
-        color: c.foreground,
-        fontSize: 11.5,
-        fontWeight: "600",
-        fontFamily: "monospace",
-        fontVariant: ["tabular-nums"],
-        textAlign: "center",
-        paddingVertical: 0,
-        paddingHorizontal: 2,
-      }}
+      style={[
+        {
+          width: 32,
+          height: 22,
+          borderRadius: 4,
+          borderWidth: 1,
+          borderColor: focused ? accent : c.border,
+          backgroundColor: c.surface1,
+          color: c.foreground,
+          fontSize: 11.5,
+          fontWeight: "600",
+          fontFamily: "monospace",
+          fontVariant: ["tabular-nums"],
+          textAlign: "center",
+          paddingVertical: 0,
+          paddingHorizontal: 2,
+        },
+        webFocuslessInputStyle(),
+      ]}
       {...webTextInputProps({
         selectAllOnInitialClick: true,
         onKeyDown: (event) => {
@@ -1515,21 +1518,24 @@ export function DateRangePicker({
                                   autoCapitalize="none"
                                   autoCorrect={false}
                                   maxLength={14}
-                                  style={{
-                                    flex: 1,
-                                    minWidth: 0,
-                                    color: c.foreground,
-                                    fontSize: 13,
-                                    fontWeight: "600",
-                                    fontFamily: "monospace",
-                                    fontVariant: ["tabular-nums"],
-                                    paddingHorizontal: 4,
-                                    paddingVertical: 2,
-                                    borderRadius: 4,
-                                    borderWidth: 1,
-                                    borderColor: focusedInput === "startDate" ? accent : "transparent",
-                                    backgroundColor: focusedInput === "startDate" ? c.surface1 : "transparent",
-                                  }}
+                                  style={[
+                                    {
+                                      flex: 1,
+                                      minWidth: 0,
+                                      color: c.foreground,
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      fontFamily: "monospace",
+                                      fontVariant: ["tabular-nums"],
+                                      paddingHorizontal: 4,
+                                      paddingVertical: 2,
+                                      borderRadius: 4,
+                                      borderWidth: 1,
+                                      borderColor: focusedInput === "startDate" ? accent : "transparent",
+                                      backgroundColor: focusedInput === "startDate" ? c.surface1 : "transparent",
+                                    },
+                                    webFocuslessInputStyle(),
+                                  ]}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
@@ -1562,22 +1568,25 @@ export function DateRangePicker({
                                   autoCapitalize="none"
                                   autoCorrect={false}
                                   maxLength={8}
-                                  style={{
-                                    width: 58,
-                                    height: 26,
-                                    color: c.foreground,
-                                    fontSize: 13,
-                                    fontWeight: "600",
-                                    fontFamily: "monospace",
-                                    fontVariant: ["tabular-nums"],
-                                    textAlign: "center",
-                                    paddingHorizontal: 5,
-                                    paddingVertical: 1,
-                                    borderRadius: 5,
-                                    borderWidth: 1,
-                                    borderColor: focusedInput === "startTime" ? accent : c.border,
-                                    backgroundColor: c.surface1,
-                                  }}
+                                  style={[
+                                    {
+                                      width: 58,
+                                      height: 26,
+                                      color: c.foreground,
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      fontFamily: "monospace",
+                                      fontVariant: ["tabular-nums"],
+                                      textAlign: "center",
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 5,
+                                      borderWidth: 1,
+                                      borderColor: focusedInput === "startTime" ? accent : c.border,
+                                      backgroundColor: c.surface1,
+                                    },
+                                    webFocuslessInputStyle(),
+                                  ]}
                                   {...webTextInputProps({
                                     selectAllOnInitialClick: true,
                                     onKeyDown: (event) => {
@@ -1682,21 +1691,24 @@ export function DateRangePicker({
                                   autoCapitalize="none"
                                   autoCorrect={false}
                                   maxLength={14}
-                                  style={{
-                                    flex: 1,
-                                    minWidth: 0,
-                                    color: c.foreground,
-                                    fontSize: 13,
-                                    fontWeight: "600",
-                                    fontFamily: "monospace",
-                                    fontVariant: ["tabular-nums"],
-                                    paddingHorizontal: 4,
-                                    paddingVertical: 2,
-                                    borderRadius: 4,
-                                    borderWidth: 1,
-                                    borderColor: !draftFollowNow && focusedInput === "endDate" ? accent : "transparent",
-                                    backgroundColor: !draftFollowNow && focusedInput === "endDate" ? c.surface1 : "transparent",
-                                  }}
+                                  style={[
+                                    {
+                                      flex: 1,
+                                      minWidth: 0,
+                                      color: c.foreground,
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      fontFamily: "monospace",
+                                      fontVariant: ["tabular-nums"],
+                                      paddingHorizontal: 4,
+                                      paddingVertical: 2,
+                                      borderRadius: 4,
+                                      borderWidth: 1,
+                                      borderColor: !draftFollowNow && focusedInput === "endDate" ? accent : "transparent",
+                                      backgroundColor: !draftFollowNow && focusedInput === "endDate" ? c.surface1 : "transparent",
+                                    },
+                                    webFocuslessInputStyle(),
+                                  ]}
                                 />
                                 <Pressable
                                   accessibilityRole="button"
@@ -1741,22 +1753,25 @@ export function DateRangePicker({
                                   autoCapitalize="none"
                                   autoCorrect={false}
                                   maxLength={8}
-                                  style={{
-                                    width: 58,
-                                    height: 26,
-                                    color: c.foreground,
-                                    fontSize: 13,
-                                    fontWeight: "600",
-                                    fontFamily: "monospace",
-                                    fontVariant: ["tabular-nums"],
-                                    textAlign: "center",
-                                    paddingHorizontal: 5,
-                                    paddingVertical: 1,
-                                    borderRadius: 5,
-                                    borderWidth: 1,
-                                    borderColor: !draftFollowNow && focusedInput === "endTime" ? accent : c.border,
-                                    backgroundColor: c.surface1,
-                                  }}
+                                  style={[
+                                    {
+                                      width: 58,
+                                      height: 26,
+                                      color: c.foreground,
+                                      fontSize: 13,
+                                      fontWeight: "600",
+                                      fontFamily: "monospace",
+                                      fontVariant: ["tabular-nums"],
+                                      textAlign: "center",
+                                      paddingHorizontal: 5,
+                                      paddingVertical: 1,
+                                      borderRadius: 5,
+                                      borderWidth: 1,
+                                      borderColor: !draftFollowNow && focusedInput === "endTime" ? accent : c.border,
+                                      backgroundColor: c.surface1,
+                                    },
+                                    webFocuslessInputStyle(),
+                                  ]}
                                   {...(!draftFollowNow
                                     ? webTextInputProps({
                                         selectAllOnInitialClick: true,

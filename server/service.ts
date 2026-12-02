@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { constants } from "node:fs";
+import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join, relative } from "node:path";
+import type {
+  PaseoAgentDeletePreviewEntry,
+  PaseoAgentSessionCleanup,
+  PaseoAgentSessionOutcome,
+  PaseoAgentsPreviewDeleteOutput,
+} from "../shared/agents-schema";
 import type {
   ConversationContentOutput,
   ConversationContentQuery,
@@ -37,36 +44,47 @@ import type {
   UsageQuery,
 } from "../shared/usage-schema";
 import { readAntigravityPreview } from "./antigravity-parser";
-import { createPlanContext, planSession } from "./artifacts";
+import { createPlanContext, planSession, type PlannedFile } from "./artifacts";
 import { readCodexPreview } from "./codex-parser";
 import { ConversationReader } from "./conversation";
 import {
+  antigravityPresenceLockMtime,
+  codexLockExists,
   codexLockMtime,
+  codexLockSessionIds,
+  createClaudeLiveChecker,
+  createPaseoLiveIndex,
   extractProviderProfiles,
+  hasRunningPaseoAgentForSession,
+  isAntigravitySessionLive,
   liveSessionIds,
   paseoAgentById,
-  paseoAgentRunning,
-  paseoAgents,
+  paseoAgentsSnapshot,
   processAlive,
   readPaseoProviderProfiles,
   resolveCanonicalProvider,
+  resolveProviderProfileDir,
   unwrapNativeSessionId,
   type AliveCheck,
   type PaseoAgent,
   type PaseoAgentRecord,
+  type PaseoAgentsSnapshot,
+  type PaseoLiveIndex,
   type ProviderProfileEntry,
 } from "./live";
 import { emptyTranscript, readPreview } from "./parser";
 import type { PaseoAgentsApiLike } from "./paseo-agents";
-import { discoverRoots, paseoHome, type AgentRoot } from "./roots";
-import { assertContained, mapConcurrent, SAFE_SEGMENT, toRelative, UnsafePathError } from "./safety";
+import { discoverRoots, expandHome, paseoHome, rootId, type AgentRoot } from "./roots";
+import { assertContained, isInside, mapConcurrent, SAFE_SEGMENT, toRelative, treeSize, UnsafePathError } from "./safety";
 import {
+  inspectClaudeSubagentsTree,
   normalizeCwd,
   PROJECT_DIR,
   Scanner,
   sessionIdLookupKey,
   sessionKey,
   type CatalogSession,
+  type DirBigIntSig,
   type FileInfo,
   type ScanResult,
 } from "./scanner";
@@ -74,7 +92,13 @@ import { BatchIndexSession } from "./sessions-index";
 import { querySqliteReadOnly } from "./sqlite";
 import { emptySwarmStatus, hasSwarmForSession, SwarmReader, type SwarmCatalogHint } from "./swarm";
 import { buildTelemetry, summarizeTelemetry, TelemetryReader, type ParsedTelemetry } from "./telemetry";
-import { OperationError, PartialRestoreError, PartialTrashError, Trash } from "./trash";
+import {
+  openRegularReadNoFollow,
+  OperationError,
+  PartialRestoreError,
+  PartialTrashError,
+  Trash,
+} from "./trash";
 import { aggregateUsage, type CatalogUsageRequest } from "./usage";
 
 function computeMatchRevision(inProject: readonly { actionableKeys: readonly string[] }[]): string {
@@ -106,6 +130,573 @@ const MAX_DIRECT_TARGET_CACHE = 128;
 const MAX_DIRECT_MISS_CACHE = 256;
 const MAX_DIR_LIST_CACHE = 64;
 const MAX_CLAUDE_LIVE_CACHE = 32;
+const MAX_SWARM_ROSTER_BYTES = 512 * 1024;
+const CLEANUP_BATCH_GROUP_TTL_MS = 60_000;
+
+export interface CatalogTreeStats {
+  key: string | null;
+  provider: ProviderId | null;
+  linkedSessionCount: number;
+  linkedSubagentCount: number;
+  hasSwarm: boolean;
+  ambiguousRoot?: boolean;
+}
+
+export interface PreviewSessionTreeInput {
+  agentId: string;
+  provider: ProviderId;
+  providerProfile?: string;
+  providerProfileDir?: string;
+  sessionId: string;
+  cwd?: string;
+}
+
+export interface DeleteSessionTreeInput {
+  provider: ProviderId;
+  providerProfile?: string;
+  providerProfileDir?: string;
+  sessionId: string;
+  cwd?: string;
+  excludePaseoAgentId?: string;
+  deadlineMs?: number;
+  expectedRootKey?: string | null;
+}
+
+export interface DeleteSessionTreesOptions {
+  deadlineMs?: number;
+  expectedSessionKeys?: readonly string[];
+  cleanupBatchGroupId?: string;
+}
+
+export interface DeleteSessionTreesBatchResult {
+  results: PaseoAgentSessionCleanup[];
+  deletedSessionsCount: number;
+  blockedSessionsCount: number;
+  failedSessionsCount: number;
+  sessionOutcomes: Record<string, PaseoAgentSessionOutcome>;
+}
+
+class CleanupTimeoutError extends Error {
+  constructor() {
+    super("Cleanup timeout budget expired before commit");
+    this.name = "CleanupTimeoutError";
+  }
+}
+
+class CleanupPlanChangedError extends Error {
+  constructor() {
+    super("Session tree changed before source claim");
+    this.name = "CleanupPlanChangedError";
+  }
+}
+
+function normalizeCanonicalRootPath(rootPath: string): string {
+  if (!rootPath) return "";
+  if (process.platform === "win32") {
+    const stripped = rootPath.replace(/[\\/]+$/, "");
+    return (stripped || rootPath).toLowerCase();
+  }
+  if (rootPath === "/") return "/";
+  return rootPath.replace(/\/+$/, "");
+}
+
+function sameCanonicalRoot(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return normalizeCanonicalRootPath(a) === normalizeCanonicalRootPath(b);
+}
+
+function sameDirBigIntSig(a: DirBigIntSig, b: DirBigIntSig): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs &&
+    a.size === b.size
+  );
+}
+
+async function statRealDirBigInt(dirPath: string): Promise<DirBigIntSig | null> {
+  try {
+    const info = await lstat(dirPath, { bigint: true });
+    if (info.isSymbolicLink() || !info.isDirectory()) return null;
+    return { dev: info.dev, ino: info.ino, mtimeNs: info.mtimeNs, ctimeNs: info.ctimeNs, size: info.size };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyClaudeSubagentsAtClaim(
+  session: CatalogSession,
+  expectedKeySet?: ReadonlySet<string> | null,
+  realpathCache?: Map<string, Promise<string>>,
+  targetDirPath = session.sessionDir,
+): Promise<void> {
+  if (session.provider !== "claude" || session.embedded || !session.sessionDir || !targetDirPath) return;
+  const sessionDirSig = await statRealDirBigInt(targetDirPath);
+  if (!sessionDirSig) {
+    throw new CleanupPlanChangedError();
+  }
+  const origSubagentsDir = join(session.sessionDir, "subagents");
+  const subagentsDir = join(targetDirPath, "subagents");
+  const scannedRelPaths = new Set((session.claudeSubagentFiles ?? []).map((f) => relative(origSubagentsDir, f.path)));
+  const inspection = await inspectClaudeSubagentsTree({
+    root: session.root,
+    projectDir: session.projectDir,
+    parentSessionId: session.sessionId,
+    subagentsDir,
+    realpathCache,
+    collectDirSigs: true,
+  });
+  // Conservatively block the directory move if ANY directory or transcript under `subagents/`
+  // could not be inspected cleanly (`EACCES`, symlink, non-dir file, depth, containment failure).
+  if (inspection.incomplete) {
+    throw new CleanupPlanChangedError();
+  }
+  for (const item of inspection.items) {
+    const relPath = relative(subagentsDir, item.file.path);
+    if (!scannedRelPaths.has(relPath)) {
+      throw new CleanupPlanChangedError();
+    }
+    if (expectedKeySet && !expectedKeySet.has(item.key)) {
+      throw new CleanupPlanChangedError();
+    }
+  }
+  // Revalidate directory signatures immediately before returning so any concurrent mutation
+  // inside `targetDirPath` or `subagents/` after live checks & tree walk fails closed!
+  const postSessionDirSig = await statRealDirBigInt(targetDirPath);
+  if (!postSessionDirSig || !sameDirBigIntSig(postSessionDirSig, sessionDirSig)) {
+    throw new CleanupPlanChangedError();
+  }
+  if (inspection.subagentsAbsent) {
+    try {
+      await lstat(subagentsDir);
+      throw new CleanupPlanChangedError();
+    } catch (error) {
+      if (error instanceof CleanupPlanChangedError) throw error;
+      const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+      if (code !== "ENOENT") {
+        throw new CleanupPlanChangedError();
+      }
+    }
+  } else {
+    if (!inspection.dirSigs || !inspection.dirSigs.has(subagentsDir)) {
+      throw new CleanupPlanChangedError();
+    }
+    for (const [dirPath, expectedSig] of inspection.dirSigs) {
+      const postSig = await statRealDirBigInt(dirPath);
+      if (!postSig || !sameDirBigIntSig(postSig, expectedSig)) {
+        throw new CleanupPlanChangedError();
+      }
+    }
+  }
+}
+
+/**
+ * Confirms `<projectDir>/<sessionId>` (and its `subagents/` child) is strictly absent (`ENOENT`)
+ * whenever a Claude parent session is being deleted WITHOUT a `"session-dir"` entry in the move plan.
+ * Allows transcript deletion ONLY on confirmed `ENOENT`; if `lstat` succeeds (dir/symlink exists!) OR
+ * fails with any non-`ENOENT` error (`EACCES`, `EPERM`, etc.), throws `CleanupPlanChangedError` so
+ * parent transcript and any subagent tree remain intact!
+ */
+async function assertClaudeSessionDirConfirmedAbsent(session: CatalogSession): Promise<void> {
+  if (session.provider !== "claude" || session.embedded) return;
+  const candidateDir = join(dirname(session.transcript.path), session.sessionId);
+  try {
+    await lstat(candidateDir);
+    throw new CleanupPlanChangedError();
+  } catch (error) {
+    if (error instanceof CleanupPlanChangedError) throw error;
+    const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code !== "ENOENT") {
+      throw new CleanupPlanChangedError();
+    }
+  }
+  const candidateSubDir = join(candidateDir, "subagents");
+  try {
+    await lstat(candidateSubDir);
+    throw new CleanupPlanChangedError();
+  } catch (error) {
+    if (error instanceof CleanupPlanChangedError) throw error;
+    const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      throw new CleanupPlanChangedError();
+    }
+  }
+}
+
+type CatalogMatchResult =
+  | { status: "matched"; session: CatalogSession }
+  | { status: "not_found" }
+  | { status: "ambiguous_root" };
+
+interface AgentTreeCollection {
+  standaloneTargets: CatalogSession[];
+  embeddedCountByParent: Map<string, number>;
+  embeddedKeysByParent: Map<string, string[]>;
+  allSessionKeys: string[];
+  hasSwarm: boolean;
+}
+
+interface CoordinatorSwarmDiscovery {
+  verifiedCoordinator: boolean;
+  workerIds: string[];
+}
+
+function emptySessionCleanup(
+  skippedReason: string | null = null,
+  resolvedSessionKey: string | null = null,
+  resolvedSessionKeys: string[] = [],
+): PaseoAgentSessionCleanup {
+  return {
+    matchedCount: 0,
+    deletedCount: 0,
+    embeddedCount: 0,
+    blockedCount: 0,
+    failedCount: 0,
+    trashedAny: false,
+    partialTrash: false,
+    timedOut: skippedReason === "timeout_budget",
+    planChangedCount: 0,
+    ambiguousRoot: skippedReason === "ambiguous_root",
+    notFound: skippedReason === "not_found",
+    invalidSessionId: skippedReason === "invalid_session_id",
+    skippedReason,
+    resolvedSessionKey,
+    resolvedSessionKeys,
+  };
+}
+
+function findExpectedSessionKeyHint(
+  provider: ProviderId,
+  sessionId: string,
+  expectedKeySet: ReadonlySet<string> | null,
+  resolvedProfileDirReal?: string | null,
+): { resolvedSessionKey: string | null; resolvedSessionKeys: string[] } {
+  if (!expectedKeySet || expectedKeySet.size === 0 || !sessionId) {
+    return { resolvedSessionKey: null, resolvedSessionKeys: [] };
+  }
+  const suffix = `/${sessionId}`;
+  const profileRootId =
+    typeof resolvedProfileDirReal === "string" && resolvedProfileDirReal.trim().length > 0
+      ? rootId(resolvedProfileDirReal, provider)
+      : null;
+  const matches: string[] = [];
+  for (const key of expectedKeySet) {
+    if (!key.endsWith(suffix)) continue;
+    if (provider === "claude") {
+      if (key.startsWith("codex/") || key.startsWith("antigravity/")) continue;
+      if (
+        key.includes("/subagent/") ||
+        key.includes("/subagent-nested/") ||
+        key.includes("/legacy-subagent/") ||
+        key.includes("/subagent-hash/")
+      ) {
+        continue;
+      }
+      if (profileRootId && !key.startsWith(`${profileRootId}/`)) continue;
+      matches.push(key);
+    } else {
+      const prefix = profileRootId ? `${provider}/${profileRootId}/` : `${provider}/`;
+      if (!key.startsWith(prefix)) continue;
+      matches.push(key);
+    }
+  }
+  // Strictly unambiguous hint only: if >= 2 roots share `(provider, sessionId)`, return null/empty
+  // so multi-root `not_found` never suppresses a warning using the wrong root!
+  if (matches.length !== 1) {
+    return { resolvedSessionKey: null, resolvedSessionKeys: [] };
+  }
+  return {
+    resolvedSessionKey: matches[0],
+    resolvedSessionKeys: [matches[0]],
+  };
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+async function verifyNonSymlinkDirChain(dirs: readonly string[]): Promise<boolean> {
+  for (const dirPath of dirs) {
+    try {
+      const info = await lstat(dirPath);
+      if (info.isSymbolicLink() || !info.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+const COORDINATOR_ID_KEYS = [
+  "coordinator_conversation_id",
+  "coordinatorConversationId",
+  "coordinator_session_id",
+  "coordinatorSessionId",
+  "coordinator_id",
+  "coordinatorId",
+] as const;
+
+function inspectCoordinatorMeta(parsed: unknown, rootSessionId: string): "match" | "conflict" | "none" {
+  const rootObj = asPlainObject(parsed);
+  if (!rootObj) return "none";
+  let matched = false;
+  for (const key of COORDINATOR_ID_KEYS) {
+    const rawCoord = rootObj[key];
+    if (typeof rawCoord === "string") {
+      const coordId = unwrapNativeSessionId(rawCoord);
+      if (coordId && coordId !== rootSessionId) return "conflict";
+      if (coordId === rootSessionId) matched = true;
+    }
+  }
+  return matched ? "match" : "none";
+}
+
+function extractCoordinatorSwarmWorkerIds(
+  parsed: unknown,
+  rootSessionId: string,
+  externalCoordinatorProof = false,
+): { verifiedCoordinator: boolean; conflict: boolean; workerIds: string[] } {
+  const metaStatus = inspectCoordinatorMeta(parsed, rootSessionId);
+  if (metaStatus === "conflict") {
+    return { verifiedCoordinator: false, conflict: true, workerIds: [] };
+  }
+  let provenCoordinator = metaStatus === "match";
+
+  const rootObj = asPlainObject(parsed);
+  const entries: Record<string, unknown>[] = [];
+  const collectFromContainer = (container: unknown) => {
+    if (Array.isArray(container)) {
+      for (const item of container) {
+        const rec = asPlainObject(item);
+        if (rec) entries.push(rec);
+      }
+    } else {
+      const map = asPlainObject(container);
+      if (map) {
+        for (const value of Object.values(map)) {
+          const rec = asPlainObject(value);
+          if (rec) entries.push(rec);
+        }
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    collectFromContainer(parsed);
+  } else if (rootObj) {
+    if ("members" in rootObj) collectFromContainer(rootObj.members);
+    if ("roster" in rootObj) collectFromContainer(rootObj.roster);
+    if (!("members" in rootObj) && !("roster" in rootObj)) {
+      collectFromContainer(rootObj);
+    }
+  }
+
+  // Pass 1: Refuse on any conflicting coordinator/worker assignment, and require POSITIVE proof
+  // identifying `rootSessionId` as the coordinator before trusting any external worker IDs.
+  for (const rec of entries) {
+    const cid = unwrapNativeSessionId(rec.conversation_id) || unwrapNativeSessionId(rec.conversationId) || "";
+    const role = typeof rec.role === "string" ? rec.role.trim().toLowerCase() : "";
+    if (role === "coordinator") {
+      if (cid && cid !== rootSessionId) {
+        return { verifiedCoordinator: false, conflict: true, workerIds: [] };
+      }
+      if (cid === rootSessionId) {
+        provenCoordinator = true;
+      }
+    } else if (cid === rootSessionId && role) {
+      return { verifiedCoordinator: false, conflict: true, workerIds: [] };
+    }
+  }
+
+  if (!provenCoordinator && !externalCoordinatorProof) {
+    return { verifiedCoordinator: false, conflict: false, workerIds: [] };
+  }
+
+  // Pass 2: Collect unique, safe worker conversation IDs excluding `rootSessionId` and coordinators.
+  const workerIds = new Set<string>();
+  for (const rec of entries) {
+    const cid = unwrapNativeSessionId(rec.conversation_id) || unwrapNativeSessionId(rec.conversationId) || "";
+    const role = typeof rec.role === "string" ? rec.role.trim().toLowerCase() : "";
+    if (!cid || cid === rootSessionId || role === "coordinator") continue;
+    if (!SAFE_SEGMENT.test(cid)) continue;
+    workerIds.add(cid);
+  }
+  return { verifiedCoordinator: true, conflict: false, workerIds: [...workerIds] };
+}
+
+/**
+ * Reads an Antigravity `.system_generated/swarm/<fileName>` JSON file with full TOCTOU & size protection:
+ * - Requires both `O_NOFOLLOW` and `O_DIRECTORY`; conservatively returns `null` if unavailable on platform;
+ * - Pins every ancestor directory from `rootReal` down to `swarmDir` via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+ *   FDs and verifies `(dev, ino)` continuity before and after opening the file;
+ * - Opens file with `O_NOFOLLOW`, validates regular file & bounded size, post-open re-verifies pinned dir
+ *   `(dev, ino)`, `realpath(dirname(filePath))` containment in `realpath(rootReal)`, and `lstat(filePath)`
+ *   matching `(fhStat.dev, fhStat.ino)`;
+ * - Reads at most `MAX_SWARM_ROSTER_BYTES + 1` bytes via a bounded `fh.read()` loop (never unbounded `readFile`).
+ */
+async function readSafeSwarmJsonFile(
+  rootReal: string,
+  dirChain: readonly string[],
+  filePath: string,
+): Promise<unknown | null> {
+  const oNoFollow = constants.O_NOFOLLOW;
+  const oDirectory = constants.O_DIRECTORY;
+  if (typeof oNoFollow !== "number" || oNoFollow === 0 || typeof oDirectory !== "number" || oDirectory === 0) {
+    return null;
+  }
+
+  const pinnedDirs: { path: string; handle: FileHandle; dev: number; ino: number }[] = [];
+  let handle: FileHandle | undefined;
+  try {
+    // Open and pin every ancestor directory with O_DIRECTORY | O_NOFOLLOW and verify lstat (dev, ino).
+    for (const dirPath of dirChain) {
+      const preDir = await lstat(dirPath);
+      if (preDir.isSymbolicLink() || !preDir.isDirectory()) return null;
+      const dirHandle = await open(dirPath, constants.O_RDONLY | oDirectory | oNoFollow);
+      try {
+        const fdStat = await dirHandle.stat();
+        if (!fdStat.isDirectory() || fdStat.dev !== preDir.dev || fdStat.ino !== preDir.ino) {
+          await dirHandle.close().catch(() => undefined);
+          return null;
+        }
+        pinnedDirs.push({ path: dirPath, handle: dirHandle, dev: fdStat.dev, ino: fdStat.ino });
+      } catch (err) {
+        await dirHandle.close().catch(() => undefined);
+        throw err;
+      }
+    }
+
+    const preInfo = await lstat(filePath);
+    if (preInfo.isSymbolicLink() || !preInfo.isFile()) return null;
+    await assertContained(rootReal, filePath, "antigravity");
+
+    const opened = await openRegularReadNoFollow(filePath, { dev: preInfo.dev, ino: preInfo.ino });
+    handle = opened.fh;
+    const fhStat = opened.stat;
+    if (!fhStat.isFile() || fhStat.size <= 0 || fhStat.size > MAX_SWARM_ROSTER_BYTES) return null;
+
+    // Post-open TOCTOU re-verification: every pinned ancestor dir still matches (dev, ino),
+    // realpath(dirname(filePath)) is contained inside realpath(rootReal), and lstat(filePath) matches FD (dev, ino).
+    for (const pinned of pinnedDirs) {
+      const postDir = await lstat(pinned.path);
+      if (
+        postDir.isSymbolicLink() ||
+        !postDir.isDirectory() ||
+        postDir.dev !== pinned.dev ||
+        postDir.ino !== pinned.ino
+      ) {
+        return null;
+      }
+    }
+    const [canonicalRoot, postDirReal, postInfo] = await Promise.all([
+      realpath(rootReal),
+      realpath(dirname(filePath)),
+      lstat(filePath),
+    ]);
+    if (!isInside(canonicalRoot, postDirReal)) return null;
+    if (
+      postInfo.isSymbolicLink() ||
+      !postInfo.isFile() ||
+      postInfo.dev !== fhStat.dev ||
+      postInfo.ino !== fhStat.ino
+    ) {
+      return null;
+    }
+
+    // Bounded read loop capping at MAX_SWARM_ROSTER_BYTES + 1 bytes to guard against post-stat file growth.
+    const maxRead = MAX_SWARM_ROSTER_BYTES + 1;
+    const chunkSize = Math.min(maxRead, Math.max(4096, Math.min(65_536, fhStat.size + 1)));
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (total < maxRead) {
+      const remaining = maxRead - total;
+      const target = remaining < buf.length ? buf.subarray(0, remaining) : buf;
+      const { bytesRead } = await handle.read(target, 0, target.length, null);
+      if (bytesRead <= 0) break;
+      chunks.push(Buffer.from(target.subarray(0, bytesRead)));
+      total += bytesRead;
+      if (total > MAX_SWARM_ROSTER_BYTES) return null;
+    }
+    if (total === 0 || total > MAX_SWARM_ROSTER_BYTES) return null;
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+    for (let i = pinnedDirs.length - 1; i >= 0; i -= 1) {
+      await pinnedDirs[i].handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function readCoordinatorSwarmDiscovery(
+  catalog: Catalog,
+  rootSession: CatalogSession,
+): Promise<CoordinatorSwarmDiscovery> {
+  if (rootSession.provider !== "antigravity" || !SAFE_SEGMENT.test(rootSession.sessionId)) {
+    return { verifiedCoordinator: false, workerIds: [] };
+  }
+  // A session with a parent pointer is a worker/subagent and must NEVER seed external swarm IDs.
+  const rootEntry = catalog.indexedByKey.get(rootSession.key);
+  const summaryParentKey = rootEntry?.summary.parentKey ?? null;
+  const summaryParentId = rootEntry?.summary.parentSessionId ?? null;
+  const parsedParentId = rootSession.parsed.parentSessionId || null;
+  if (
+    summaryParentKey !== null ||
+    (summaryParentId !== null && summaryParentId !== rootSession.sessionId) ||
+    (parsedParentId !== null && parsedParentId !== rootSession.sessionId)
+  ) {
+    return { verifiedCoordinator: false, workerIds: [] };
+  }
+
+  const rootReal = rootSession.root.real;
+  const brainRoot = join(rootReal, "brain");
+  const sessionBrainDir = join(brainRoot, rootSession.sessionId);
+  const sysGenDir = join(sessionBrainDir, ".system_generated");
+  const swarmDir = join(sysGenDir, "swarm");
+  const dirChain = [brainRoot, sessionBrainDir, sysGenDir, swarmDir] as const;
+  if (!(await verifyNonSymlinkDirChain(dirChain))) {
+    return { verifiedCoordinator: false, workerIds: [] };
+  }
+
+  let externalProof = false;
+  for (const metaFile of ["swarm.json", "plan.json"] as const) {
+    const parsedMeta = await readSafeSwarmJsonFile(rootReal, dirChain, join(swarmDir, metaFile));
+    if (parsedMeta === null) continue;
+    const status = inspectCoordinatorMeta(parsedMeta, rootSession.sessionId);
+    if (status === "conflict") {
+      return { verifiedCoordinator: false, workerIds: [] };
+    }
+    if (status === "match") {
+      externalProof = true;
+    }
+  }
+
+  let verifiedCoordinator = externalProof;
+  const collected = new Set<string>();
+  for (const fileName of ["members.json", "roster.json"] as const) {
+    const parsed = await readSafeSwarmJsonFile(rootReal, dirChain, join(swarmDir, fileName));
+    if (parsed === null) continue;
+    const extracted = extractCoordinatorSwarmWorkerIds(parsed, rootSession.sessionId, externalProof);
+    if (extracted.conflict) {
+      return { verifiedCoordinator: false, workerIds: [] };
+    }
+    if (extracted.verifiedCoordinator) {
+      verifiedCoordinator = true;
+      for (const workerId of extracted.workerIds) {
+        collected.add(workerId);
+      }
+    }
+  }
+
+  return {
+    verifiedCoordinator,
+    workerIds: verifiedCoordinator ? [...collected] : [],
+  };
+}
 
 export interface ManagerOptions {
   /** Agent data directories; defaults to discovery from the daemon environment and Paseo config. */
@@ -133,6 +724,10 @@ interface Catalog extends ScanResult {
   scannedAt: number;
   live: Map<string, Set<string>>;
   agents: Map<string, PaseoAgent>;
+  agentsSnapshot: PaseoAgentsSnapshot;
+  profileRootReals: Map<string, string>;
+  coordinatorSwarmCache: Map<string, Promise<CoordinatorSwarmDiscovery>>;
+  treeStatsCache: Map<string, Promise<CatalogTreeStats>>;
   indexed: IndexedSession[];
   indexedByKey: Map<string, IndexedSession>;
   rootEntries: IndexedSession[];
@@ -233,6 +828,9 @@ export class SessionManager {
   private readonly inFlightClaudeLive = new Map<string, Promise<Set<string>>>();
   private readonly inFlightTelemetry = new Map<string, Promise<AgentTelemetryOutput>>();
   private lastMissRefreshAt = Number.NEGATIVE_INFINITY;
+  private lastFreshBatchGroup: { groupId: string; at: number } | null = null;
+  private readonly pendingCatalogDeletions = new Set<string>();
+  private pendingCatalogPartial = false;
   private epoch = 0;
   private progress = { done: 0, total: 0 };
   private lock: Promise<unknown> = Promise.resolve();
@@ -248,8 +846,33 @@ export class SessionManager {
     this.rootsSource = options.roots ?? (() => discoverRoots({ paseoHome: this.home }));
   }
 
+  protected onCatalogAssembled(): void {}
+
+  protected createLiveIndex(): Promise<PaseoLiveIndex> {
+    return createPaseoLiveIndex(this.home, this.now);
+  }
+
+  protected beforeCollectAgentTree(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  protected beforePlanSession(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  protected beforeBlockedNow(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  protected probeClaudeSessionDirAbsent(session: CatalogSession): Promise<void> {
+    return assertClaudeSessionDirConfirmedAbsent(session);
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.lastFreshBatchGroup = null;
+    this.pendingCatalogDeletions.clear();
+    this.pendingCatalogPartial = false;
   }
 
   get trashPath(): string {
@@ -258,9 +881,10 @@ export class SessionManager {
 
   /** Distinct discovered working directory paths across non-shell sessions (for project-scoped extension management). */
   knownProjectPaths(): string[] {
-    if (!this.catalog) return [];
+    const catalog = this.materializeCatalog();
+    if (!catalog) return [];
     const seen = new Set<string>();
-    for (const entry of this.catalog.indexed) {
+    for (const entry of catalog.indexed) {
       if (entry.session.isShell || entry.session.embedded) continue;
       const cwd = entry.summary.cwd.trim();
       if (cwd) seen.add(cwd);
@@ -300,7 +924,7 @@ export class SessionManager {
   private buildSummary(
     session: CatalogSession,
     live: Map<string, Set<string>>,
-    agents: Map<string, PaseoAgent>,
+    agentsSnapshot: PaseoAgentsSnapshot,
     bySessionId: Map<string, string[]>,
     scannedAt: number,
     parsedTelemetry?: ParsedTelemetry,
@@ -308,12 +932,14 @@ export class SessionManager {
     const p = session.parsed;
     const titleSource = p.customTitle ? "custom" : p.aiTitle ? "ai" : p.summary ? "summary" : p.firstPrompt ? "prompt" : "none";
     const title = clip(p.customTitle || p.aiTitle || p.summary || p.firstPrompt || p.lastPrompt || p.agentRole || "", 200);
-    const agent = session.embedded ? undefined : agents.get(session.sessionId);
+    const agent = session.embedded ? undefined : agentsSnapshot.bySession.get(session.sessionId);
     const newestMs = newestMtimeOf(session);
     const mtime = new Date(newestMs || scannedAt).toISOString();
     const health = p.badLines > 0 ? "damaged" : p.userMessages + p.assistantMessages === 0 ? "empty" : "ok";
     const lookup = sessionIdLookupKey(session.provider, session.sessionId);
-    const isRunning = !session.embedded && Boolean(live.get(session.root.id)?.has(session.sessionId) || paseoAgentRunning(agent));
+    const isRunning =
+      !session.embedded &&
+      Boolean(live.get(session.root.id)?.has(session.sessionId) || hasRunningPaseoAgentForSession(agentsSnapshot, session.sessionId));
     const state: SessionState = isRunning ? "running" : scannedAt - newestMs < this.recentMs ? "recent" : "idle";
     const telemetry = parsedTelemetry ? buildTelemetry(parsedTelemetry, session.provider, state, scannedAt) : null;
     const summary: SessionSummary = {
@@ -374,28 +1000,27 @@ export class SessionManager {
     base: ScanResult,
     rawIndexed: IndexedSession[],
     live: Map<string, Set<string>>,
-    agents: Map<string, PaseoAgent>,
+    agentsSnapshot: PaseoAgentsSnapshot,
+    profileRootReals: Map<string, string>,
     scannedAt: number,
   ): Catalog {
+    this.onCatalogAssembled();
     const indexedByKey = new Map<string, IndexedSession>();
     const byRootAndId = new Map<string, string>();
-    const byProviderAndId = new Map<string, string>();
     for (const entry of rawIndexed) {
       indexedByKey.set(entry.session.key, entry);
       if (entry.session.embedded) continue;
       const rootLookup = `${entry.session.provider}:${entry.session.root.id}:${entry.session.sessionId}`;
       if (!byRootAndId.has(rootLookup)) byRootAndId.set(rootLookup, entry.session.key);
-      const provLookup = sessionIdLookupKey(entry.session.provider, entry.session.sessionId);
-      if (!byProviderAndId.has(provLookup)) byProviderAndId.set(provLookup, entry.session.key);
     }
 
     const provisionalParent = new Map<string, string>();
     const explicitChildKeys = new Set<string>();
     const rejectedInferred = new Set<string>();
+    // Strictly isolate parent/child linkage within the same provider data root.
     const resolveTargetKey = (entry: IndexedSession, parentSessionId: string): string | undefined => {
       const rootLookup = `${entry.session.provider}:${entry.session.root.id}:${parentSessionId}`;
-      const provLookup = sessionIdLookupKey(entry.session.provider, parentSessionId);
-      return byRootAndId.get(rootLookup) ?? byProviderAndId.get(provLookup);
+      return byRootAndId.get(rootLookup);
     };
     const reachesKey = (start: string, target: string): boolean => {
       let curr: string | undefined = start;
@@ -415,10 +1040,13 @@ export class SessionManager {
     for (const entry of rawIndexed) {
       const key = entry.session.key;
       const hint = entry.session.parentKeyHint;
-      if (hint && hint !== key && indexedByKey.has(hint)) {
-        explicitChildKeys.add(key);
-        provisionalParent.set(key, hint);
-        continue;
+      if (hint && hint !== key) {
+        const hintTarget = indexedByKey.get(hint);
+        if (hintTarget && hintTarget.session.root.id === entry.session.root.id) {
+          explicitChildKeys.add(key);
+          provisionalParent.set(key, hint);
+          continue;
+        }
       }
       const parentSessionId = entry.session.parsed.parentSessionId;
       if (!parentSessionId || parentSessionId === entry.session.sessionId) continue;
@@ -659,7 +1287,11 @@ export class SessionManager {
       ...base,
       scannedAt,
       live,
-      agents,
+      agents: agentsSnapshot.bySession,
+      agentsSnapshot,
+      profileRootReals,
+      coordinatorSwarmCache: new Map(),
+      treeStatsCache: new Map(),
       indexed,
       indexedByKey,
       rootEntries,
@@ -675,6 +1307,39 @@ export class SessionManager {
     };
   }
 
+  private async resolveProfileRootReals(
+    profiles: Readonly<Record<string, ProviderProfileEntry>>,
+  ): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const profileNames = Object.keys(profiles);
+    if (profileNames.length === 0) return out;
+    const rawToPhysical = new Map<string, string>();
+    const resolveDir = async (dir: string): Promise<string> => {
+      const expanded = expandHome(dir);
+      const cached = rawToPhysical.get(expanded);
+      if (cached) return cached;
+      let physical: string;
+      try {
+        physical = await realpath(expanded);
+      } catch {
+        physical = expanded;
+      }
+      rawToPhysical.set(expanded, physical);
+      return physical;
+    };
+    for (const profileName of profileNames) {
+      const lower = profileName.trim().toLowerCase();
+      if (!lower) continue;
+      for (const provider of PROVIDERS) {
+        const dir = resolveProviderProfileDir(profileName, provider, profiles);
+        if (!dir) continue;
+        const physical = await resolveDir(dir);
+        out.set(`${lower}:${provider}`, physical);
+      }
+    }
+    return out;
+  }
+
   /** Starts a scan unless one is running. A mutation during a scan makes it scan again. */
   private ensureScan(): Promise<void> {
     if (!this.scanPromise) {
@@ -685,19 +1350,23 @@ export class SessionManager {
           const result = await this.scanner.scan(roots, (done, total) => {
             this.progress = { done, total };
           });
-          const [liveEntries, agents, telemetry] = await Promise.all([
+          const [liveEntries, agentsSnapshot, telemetry, profiles] = await Promise.all([
             Promise.all(roots.map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
-            paseoAgents(this.home),
+            paseoAgentsSnapshot(this.home),
             this.telemetryReader.scan([...result.sessions.values()]),
+            readPaseoProviderProfiles(this.home),
           ]);
+          const profileRootReals = await this.resolveProfileRootReals(profiles);
           const live = new Map<string, Set<string>>(liveEntries);
           if (epoch === this.epoch || this.disposed) {
             const scannedAt = this.now();
             const rawIndexed: IndexedSession[] = [];
             for (const session of result.sessions.values()) {
-              rawIndexed.push(this.buildSummary(session, live, agents, result.bySessionId, scannedAt, telemetry.get(session.key)));
+              rawIndexed.push(this.buildSummary(session, live, agentsSnapshot, result.bySessionId, scannedAt, telemetry.get(session.key)));
             }
-            this.catalog = this.assembleCatalog(result, rawIndexed, live, agents, scannedAt);
+            this.catalog = this.assembleCatalog(result, rawIndexed, live, agentsSnapshot, profileRootReals, scannedAt);
+            this.pendingCatalogDeletions.clear();
+            this.pendingCatalogPartial = false;
             return;
           }
         }
@@ -723,10 +1392,121 @@ export class SessionManager {
     return this.catalog;
   }
 
+  /**
+   * Awaits a read-only preparation promise bounded by `deadlineMs`.
+   * On expiry (BEFORE any Trash write begins), detaches cleanly with `.catch(() => undefined)`
+   * so the caller can release the mutation mutex promptly and report `timeout_budget`.
+   */
+  private async awaitReadOnlyWithinDeadline<T>(
+    promise: Promise<T>,
+    deadlineMs: number | undefined,
+  ): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+    if (this.isDeadlineExpired(deadlineMs)) {
+      promise.catch(() => undefined);
+      return { timedOut: true };
+    }
+    if (deadlineMs === undefined) {
+      return { timedOut: false, value: await promise };
+    }
+    const remaining = Math.min(2_147_483_647, Math.max(0, Math.ceil(deadlineMs - this.now())));
+    if (remaining <= 0) {
+      promise.catch(() => undefined);
+      return { timedOut: true };
+    }
+    return new Promise<{ timedOut: true } | { timedOut: false; value: T }>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        promise.catch(() => undefined);
+        resolve({ timedOut: true });
+      }, remaining);
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false, value });
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  /**
+   * Awaits a read-only `this.fresh()` scan bounded by `deadlineMs`.
+   * If `deadlineMs` expires BEFORE the read-only scan finishes (and before any Trash mutation starts),
+   * returns `null` promptly so the caller releases the mutation mutex and reports `timeout_budget`.
+   */
+  private async freshWithinDeadline(deadlineMs: number | undefined): Promise<Catalog | null> {
+    if (this.isDeadlineExpired(deadlineMs)) return null;
+    if (deadlineMs === undefined) return this.fresh();
+    const outcome = await this.awaitReadOnlyWithinDeadline(this.fresh(), deadlineMs);
+    return outcome.timedOut ? null : outcome.value;
+  }
+
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
     const next = this.lock.then(task, task);
     this.lock = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * Acquires the exclusive mutation mutex within `deadlineMs`.
+   * - If `deadlineMs` expires BEFORE the mutex is acquired, returns `onTimeoutBeforeAcquire()` promptly
+   *   and guarantees the queued callback short-circuits with ZERO disk writes when the prior holder releases.
+   * - Once the mutex IS acquired, ALWAYS awaits `task()` to full completion (no mid-write abandonment),
+   *   relying on `task()`'s own `deadlineMs` checks (including `moveIn` `beforeCommit`) to stop new moves cleanly.
+   */
+  private async exclusiveWithDeadline<T>(
+    deadlineMs: number | undefined,
+    task: () => Promise<T>,
+    onTimeoutBeforeAcquire: () => T,
+  ): Promise<T> {
+    if (this.isDeadlineExpired(deadlineMs)) {
+      return onTimeoutBeforeAcquire();
+    }
+    if (deadlineMs === undefined) {
+      return this.exclusive(task);
+    }
+
+    let cancelled = false;
+    let acquired = false;
+    let releaseWaiter: (() => void) | null = null;
+    const acquiredOrExpired = new Promise<"acquired" | "expired">((resolve) => {
+      const remaining = Math.min(2_147_483_647, Math.max(0, Math.ceil(deadlineMs - this.now())));
+      const timer = setTimeout(() => {
+        if (!acquired) {
+          cancelled = true;
+          resolve("expired");
+        }
+      }, remaining);
+      releaseWaiter = () => {
+        clearTimeout(timer);
+        resolve("acquired");
+      };
+    });
+
+    const runPromise = this.exclusive(async () => {
+      if (cancelled || this.isDeadlineExpired(deadlineMs)) {
+        return onTimeoutBeforeAcquire();
+      }
+      acquired = true;
+      releaseWaiter?.();
+      return task();
+    });
+
+    const outcome = await acquiredOrExpired;
+    if (outcome === "expired") {
+      void runPromise.catch(() => undefined);
+      return onTimeoutBeforeAcquire();
+    }
+    return runPromise;
   }
 
   private effectiveSummary(entry: IndexedSession, currentNow: number): SessionSummary {
@@ -747,10 +1527,13 @@ export class SessionManager {
   private collectDescendants(catalog: Catalog, rootKey: string, includeShells: boolean): IndexedSession[] {
     const out: IndexedSession[] = [];
     const seen = new Set<string>([rootKey]);
+    const rootId = catalog.indexedByKey.get(rootKey)?.session.root.id ?? null;
     const queue = [...(catalog.childrenByParent.get(rootKey) ?? [])];
-    while (queue.length) {
-      const child = queue.shift();
+    let head = 0;
+    while (head < queue.length) {
+      const child = queue[head++];
       if (!child || seen.has(child.session.key)) continue;
+      if (rootId !== null && child.session.root.id !== rootId) continue;
       seen.add(child.session.key);
       if (includeShells || !child.session.isShell) out.push(child);
       // Always traverse through shell intermediates so non-shell descendants are never hidden.
@@ -896,14 +1679,16 @@ export class SessionManager {
   }
 
   private async catalogForRead(refresh: boolean): Promise<Catalog | null> {
+    this.materializeCatalog();
     if (refresh || !this.catalog || this.now() - this.catalog.scannedAt > STALE_MS) void this.ensureScan().catch(() => undefined);
     if (this.scanPromise && !this.catalog) {
       await Promise.race([this.scanPromise.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, FIRST_WAIT_MS).unref?.())]);
     }
-    return this.catalog;
+    return this.materializeCatalog();
   }
 
   async queryUsage(query: UsageQuery): Promise<UsageOutput> {
+    this.materializeCatalog();
     const catalog = await this.catalogForRead(query.refresh);
     return aggregateUsage(
       catalog?.indexed.flatMap((entry) => entry.usage) ?? [], query, this.now(),
@@ -1096,7 +1881,8 @@ export class SessionManager {
 
   /** Returns actionable (non-embedded) session keys that directly match the current filters (capped at 10,000). */
   async listMatchingKeys(query: ListQuery): Promise<MatchingKeysOutput> {
-    const catalog = query.refresh || !this.catalog ? await this.fresh() : this.catalog;
+    const materialized = query.refresh ? null : this.materializeCatalog();
+    const catalog = materialized ?? (await this.fresh());
     const { inProject } = this.selectMatching(catalog, query, this.now());
     const limit = 10_000;
     const keys: string[] = [];
@@ -1121,8 +1907,9 @@ export class SessionManager {
    * immediately resolve in the detail pane and conversation viewer.
    */
   private async resolveCatalogSession(key: string): Promise<{ catalog: Catalog; session: CatalogSession }> {
-    const hadCatalog = this.catalog !== null;
-    let catalog = this.catalog ?? (await this.fresh());
+    const materialized = this.materializeCatalog();
+    const hadCatalog = materialized !== null;
+    let catalog = materialized ?? (await this.fresh());
     let session = catalog.sessions.get(key);
     if (!session && hadCatalog) {
       const currentNow = this.now();
@@ -1140,21 +1927,27 @@ export class SessionManager {
   }
 
   async detail(key: string): Promise<DetailOutput> {
+    this.materializeCatalog();
     const { catalog, session } = await this.resolveCatalogSession(key);
-    const [plan, nativeSessions, agents, lockMtime, freshTelemetry] = await Promise.all([
+    const [plan, nativeSessions, agentsSnapshot, lockMtime, freshTelemetry] = await Promise.all([
       planSession(session, catalog),
       liveSessionIds(session.root.real, session.provider, this.alive),
-      paseoAgents(this.home),
-      session.provider === "codex" ? codexLockMtime(session.root.real, session.sessionId) : 0,
+      paseoAgentsSnapshot(this.home),
+      session.provider === "codex"
+        ? codexLockMtime(session.root.real, session.sessionId)
+        : session.provider === "antigravity"
+          ? antigravityPresenceLockMtime(session.root.real, session.sessionId)
+          : 0,
       this.telemetryReader.readSession(session),
     ]);
     const currentNow = this.now();
-    const entry = catalog.indexedByKey.get(key) ?? this.buildSummary(session, catalog.live, catalog.agents, catalog.bySessionId, currentNow);
+    const entry = catalog.indexedByKey.get(key) ?? this.buildSummary(session, catalog.live, catalog.agentsSnapshot, catalog.bySessionId, currentNow);
     const nativeLive = !session.embedded && nativeSessions.has(session.sessionId);
-    const agent = session.embedded ? undefined : agents.get(session.sessionId);
-    const paseoLive = paseoAgentRunning(agent);
+    const agent = session.embedded ? undefined : agentsSnapshot.bySession.get(session.sessionId);
+    const paseoLive = !session.embedded && hasRunningPaseoAgentForSession(agentsSnapshot, session.sessionId);
     const newestMs = Math.max(entry.newestMs, freshTelemetry.newestMs, lockMtime);
     const state: SessionState = nativeLive || paseoLive ? "running" : currentNow - newestMs < this.recentMs ? "recent" : "idle";
+    const codexLocked = !session.embedded && session.provider === "codex" && lockMtime > 0;
     const blocked: ReasonCode | null = session.embedded
       ? "managed_by_parent"
       : nativeLive
@@ -1163,7 +1956,9 @@ export class SessionManager {
           ? "paseo_running"
           : state === "recent"
             ? "recent"
-            : null;
+            : codexLocked
+              ? "running"
+              : null;
     const telemetry = freshTelemetry.data ? buildTelemetry(freshTelemetry.data, session.provider, state, currentNow) : null;
     const mtime = new Date(newestMs || currentNow).toISOString();
     const summary: SessionSummary = {
@@ -1248,32 +2043,122 @@ export class SessionManager {
     };
   }
 
-  /** Reads live session sets once per unique root and Paseo agents once per batch (avoids O(N) rescans). */
-  private async loadLiveBatch(sessions: CatalogSession[]): Promise<{ liveByRoot: Map<string, Set<string>>; agents: Map<string, PaseoAgent> }> {
+  /** Reads live session sets & Codex writer-lock sets once per unique root and Paseo agents once per batch. */
+  protected async loadLiveBatch(
+    sessions: CatalogSession[],
+    existingAgentsSnapshot?: PaseoAgentsSnapshot,
+  ): Promise<{
+    liveByRoot: Map<string, Set<string>>;
+    codexLocksByRoot: Map<string, Set<string> | null>;
+    agentsSnapshot: PaseoAgentsSnapshot;
+  }> {
     const uniqueRoots = new Map<string, AgentRoot>();
     for (const session of sessions) {
       if (!uniqueRoots.has(session.root.id)) uniqueRoots.set(session.root.id, session.root);
     }
-    const [liveEntries, agents] = await Promise.all([
+    const codexRoots = [...uniqueRoots.values()].filter((root) => root.provider === "codex");
+    const [liveEntries, codexLockEntries, agentsSnapshot] = await Promise.all([
       Promise.all([...uniqueRoots.values()].map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
-      paseoAgents(this.home),
+      Promise.all(codexRoots.map(async (root) => [root.id, await codexLockSessionIds(root.real)] as const)),
+      existingAgentsSnapshot ? Promise.resolve(existingAgentsSnapshot) : paseoAgentsSnapshot(this.home),
     ]);
-    return { liveByRoot: new Map(liveEntries), agents };
+    return {
+      liveByRoot: new Map(liveEntries),
+      codexLocksByRoot: new Map(codexLockEntries),
+      agentsSnapshot,
+    };
   }
 
-  /** Checks liveness for one session using batch-cached root/agent sets plus per-session Codex lock freshness. */
+  /**
+   * Checks liveness for one session using batch-cached root/lock/agent sets plus per-session Codex writer-lock
+   * and Antigravity presence-lock checks. Any existing Codex `.lock` file protects the thread regardless of mtime
+   * (Codex removes locks on clean exit and holds OS flock without updating mtime); writer/presence locks and
+   * running Paseo checks are NEVER bypassed by `skipRecentGuardKeys`.
+   */
   private async blockedNow(
     session: CatalogSession,
     liveByRoot?: Map<string, Set<string>>,
-    agents?: Map<string, PaseoAgent>,
+    agentsSnapshot?: PaseoAgentsSnapshot,
+    codexLocksByRoot?: Map<string, Set<string> | null>,
+    options: { excludePaseoAgentIds?: ReadonlySet<string> | string } = {},
   ): Promise<ReasonCode | null> {
     const live = liveByRoot?.get(session.root.id) ?? (await liveSessionIds(session.root.real, session.provider, this.alive));
     if (live.has(session.sessionId)) return "running";
-    const agentMap = agents ?? (await paseoAgents(this.home));
-    if (paseoAgentRunning(agentMap.get(session.sessionId))) return "paseo_running";
+    const snapshot = agentsSnapshot ?? (await paseoAgentsSnapshot(this.home));
+    if (hasRunningPaseoAgentForSession(snapshot, session.sessionId, options.excludePaseoAgentIds)) {
+      return "paseo_running";
+    }
     if (session.provider === "codex") {
-      const lockMs = await codexLockMtime(session.root.real, session.sessionId);
-      if (lockMs > 0 && this.recentlyWritten(lockMs)) return "recent";
+      const rootLocks = codexLocksByRoot?.get(session.root.id);
+      const hasLock = rootLocks ? rootLocks.has(session.sessionId) : await codexLockExists(session.root.real, session.sessionId);
+      if (hasLock) {
+        const lockMs = await codexLockMtime(session.root.real, session.sessionId);
+        if (lockMs > 0) return this.recentlyWritten(lockMs) ? "recent" : "running";
+        if (await codexLockExists(session.root.real, session.sessionId)) return "running";
+      }
+    } else if (session.provider === "antigravity") {
+      const presenceLockMs = await antigravityPresenceLockMtime(session.root.real, session.sessionId);
+      if (presenceLockMs > 0 && this.recentlyWritten(presenceLockMs)) return "recent";
+    }
+    return null;
+  }
+
+  /**
+   * Targeted O(1) commit-time liveness revalidation run inside `Trash.moveIn`'s `beforeCommit` hook
+   * immediately before staging for one session, protecting sessions that became active mid-batch
+   * without repeating full-directory or full-table scans.
+   */
+  private async revalidateLiveAtCommit(
+    session: CatalogSession,
+    files: readonly PlannedFile[],
+    bypassRecentFileGuard: boolean,
+    options: {
+      excludePaseoAgentIds?: ReadonlySet<string> | string;
+      paseoLiveIndex?: PaseoLiveIndex;
+      isClaudeSessionLiveNow?: (rootPath: string, sessionId: string, opts?: { bypassCache?: boolean }) => Promise<boolean>;
+    } = {},
+  ): Promise<ReasonCode | null> {
+    if (session.provider === "codex") {
+      if (await codexLockExists(session.root.real, session.sessionId)) {
+        const lockMs = await codexLockMtime(session.root.real, session.sessionId);
+        return lockMs > 0 && this.recentlyWritten(lockMs) ? "recent" : "running";
+      }
+    } else if (session.provider === "antigravity") {
+      const agyLive = await isAntigravitySessionLive(session.root.real, session.sessionId, this.now(), this.recentMs);
+      if (agyLive) return agyLive;
+    } else {
+      const claudeLive = options.isClaudeSessionLiveNow
+        ? await options.isClaudeSessionLiveNow(session.root.real, session.sessionId)
+        : (await liveSessionIds(session.root.real, "claude", this.alive)).has(session.sessionId);
+      if (claudeLive) return "running";
+    }
+
+    if (options.paseoLiveIndex) {
+      if (
+        await options.paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+          cwd: session.parsed.cwd,
+        })
+      ) {
+        return "paseo_running";
+      }
+    } else {
+      const freshAgents = await paseoAgentsSnapshot(this.home);
+      if (hasRunningPaseoAgentForSession(freshAgents, session.sessionId, options.excludePaseoAgentIds)) {
+        return "paseo_running";
+      }
+    }
+
+    if (!bypassRecentFileGuard && this.recentMs > 0) {
+      for (const file of files) {
+        try {
+          const info = await lstat(file.absolute);
+          if (info.isSymbolicLink()) continue;
+          const newestMs = info.isDirectory() ? (await treeSize(file.absolute)).newestMs : info.mtimeMs;
+          if (this.recentlyWritten(newestMs)) return "recent";
+        } catch {
+          // Missing file is handled by Trash.moveIn.
+        }
+      }
     }
     return null;
   }
@@ -1282,14 +2167,106 @@ export class SessionManager {
     return this.now() - newestMs < this.recentMs;
   }
 
+  private isDeadlineExpired(deadlineMs: number | undefined): boolean {
+    return deadlineMs !== undefined && this.now() >= deadlineMs;
+  }
+
   private async catalogForKeys(keys: readonly string[]): Promise<Catalog> {
-    if (this.catalog && this.now() - this.catalog.scannedAt < STALE_MS && keys.every((key) => this.catalog!.sessions.has(key))) {
-      return this.catalog;
+    const materialized = this.materializeCatalog();
+    if (materialized && this.now() - materialized.scannedAt < STALE_MS && keys.every((key) => materialized.sessions.has(key))) {
+      return materialized;
     }
     return this.fresh();
   }
 
-  private rebuildCatalogFromRemaining(catalog: Catalog, deletedKeys: ReadonlySet<string>): Catalog {
+  /**
+   * Applies O(P + D) incremental removals directly to the live catalog maps (grouping sibling &
+   * duplicate-ID removals once per parent/lookup instead of quadratic per-deletion filtering)
+   * without walking `catalog.indexed` or re-assembling the entire catalog on every delete chunk.
+   * Deferred deletions are coalesced into AT MOST ONE `assembleCatalog` pass on the next full-catalog read!
+   */
+  private applyIncrementalDeletions(catalog: Catalog, deletedKeys: ReadonlySet<string>): void {
+    const removed = new Set<string>(deletedKeys);
+    for (const dk of deletedKeys) {
+      const directChildren = catalog.childrenByParent.get(dk);
+      if (directChildren) {
+        for (const child of directChildren) {
+          if (child.session.embedded) {
+            removed.add(child.session.key);
+          }
+        }
+      }
+    }
+    const removedChildrenByParent = new Map<string, Set<string>>();
+    const removedByLookup = new Map<string, Set<string>>();
+    for (const rk of removed) {
+      const indexedEntry = catalog.indexedByKey.get(rk);
+      const parentKey = indexedEntry?.summary.parentKey ?? indexedEntry?.session.parentKeyHint ?? null;
+      const session = catalog.sessions.get(rk) ?? indexedEntry?.session;
+      if (session) {
+        const lookup = sessionIdLookupKey(session.provider, session.sessionId);
+        let lookupSet = removedByLookup.get(lookup);
+        if (!lookupSet) {
+          lookupSet = new Set<string>();
+          removedByLookup.set(lookup, lookupSet);
+        }
+        lookupSet.add(rk);
+      }
+      if (parentKey && !removed.has(parentKey)) {
+        let childSet = removedChildrenByParent.get(parentKey);
+        if (!childSet) {
+          childSet = new Set<string>();
+          removedChildrenByParent.set(parentKey, childSet);
+        }
+        childSet.add(rk);
+      }
+      catalog.sessions.delete(rk);
+      catalog.indexedByKey.delete(rk);
+      catalog.childrenByParent.delete(rk);
+      catalog.coordinatorSwarmCache.delete(rk);
+      this.pendingCatalogDeletions.add(rk);
+    }
+    for (const [lookup, keysToDrop] of removedByLookup) {
+      const existing = catalog.bySessionId.get(lookup);
+      if (!existing) continue;
+      const next = existing.filter((other) => !keysToDrop.has(other));
+      if (next.length > 0) catalog.bySessionId.set(lookup, next);
+      else catalog.bySessionId.delete(lookup);
+    }
+    for (const [parentKey, keysToDrop] of removedChildrenByParent) {
+      const existing = catalog.childrenByParent.get(parentKey);
+      if (!existing) continue;
+      const next = existing.filter((c) => !keysToDrop.has(c.session.key));
+      if (next.length > 0) catalog.childrenByParent.set(parentKey, next);
+      else catalog.childrenByParent.delete(parentKey);
+    }
+    catalog.treeStatsCache.clear();
+  }
+
+  private materializeCatalog(): Catalog | null {
+    if (!this.catalog) {
+      this.pendingCatalogDeletions.clear();
+      this.pendingCatalogPartial = false;
+      return null;
+    }
+    if (this.pendingCatalogDeletions.size === 0) {
+      return this.catalog;
+    }
+    const pending = new Set(this.pendingCatalogDeletions);
+    const wasPartial = this.pendingCatalogPartial;
+    const prevScannedAt = this.catalog.scannedAt;
+    this.pendingCatalogDeletions.clear();
+    this.pendingCatalogPartial = false;
+    const rebuilt = this.rebuildCatalogFromRemaining(this.catalog, pending, wasPartial ? 0 : prevScannedAt);
+    this.catalog = rebuilt;
+    return rebuilt;
+  }
+
+  private rebuildCatalogFromRemaining(
+    catalog: Catalog,
+    deletedKeys: ReadonlySet<string>,
+    scannedAt = this.now(),
+  ): Catalog {
     // Embedded Claude subagents are moved to trash along with their parent directory.
     const removedKeys = new Set<string>(deletedKeys);
     for (const entry of catalog.indexed) {
@@ -1307,14 +2284,14 @@ export class SessionManager {
       const nextDup = !entry.session.embedded && (catalog.bySessionId.get(lookup)?.length ?? 0) > 1;
       remaining.push(entry.summary.duplicateId === nextDup ? entry : { ...entry, summary: { ...entry.summary, duplicateId: nextDup } });
     }
-    return this.assembleCatalog(catalog, remaining, catalog.live, catalog.agents, this.now());
+    return this.assembleCatalog(catalog, remaining, catalog.live, catalog.agentsSnapshot, catalog.profileRootReals, scannedAt);
   }
 
   async previewDelete(keys: string[]): Promise<PreviewOutput> {
     const uniqueKeys = [...new Set(keys)];
     const catalog = await this.catalogForKeys(uniqueKeys);
     const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
-    const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
+    const { liveByRoot, codexLocksByRoot, agentsSnapshot } = await this.loadLiveBatch(targetSessions);
     const planCtx = createPlanContext();
 
     const items = await mapConcurrent(uniqueKeys, 16, async (key): Promise<PreviewItem> => {
@@ -1338,7 +2315,9 @@ export class SessionManager {
         return { key, provider: session.provider, title: catalog.indexedByKey.get(key)?.summary.title ?? "", fingerprint: "", files: [], bytes: 0, blocked: "not_found" };
       }
       const newest = Math.max(0, ...plan.files.map((file) => file.newestMs));
-      const blocked = (await this.blockedNow(session, liveByRoot, agents)) ?? (this.recentlyWritten(newest) ? "recent" : null);
+      const blocked =
+        (await this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot)) ??
+        (this.recentlyWritten(newest) ? "recent" : null);
       return {
         key,
         provider: session.provider,
@@ -1358,8 +2337,411 @@ export class SessionManager {
     };
   }
 
+  private async executeDeleteTargets(
+    catalog: Catalog,
+    uniqueItems: readonly { key: string; fingerprint: string | null; index: number }[],
+    options: {
+      excludePaseoAgentIds?: ReadonlySet<string> | string;
+      skipRecentGuardKeys?: ReadonlySet<string>;
+      realpathCache?: Map<string, Promise<string>>;
+      deadlineMs?: number;
+      expectedKeySet?: ReadonlySet<string> | null;
+    } = {},
+  ): Promise<{
+    results: OperationResult[];
+    timedOutIndices: Set<number>;
+    partialTrashIndices: Set<number>;
+    planChangedIndices: Set<number>;
+  }> {
+    const results = new Array<OperationResult>(uniqueItems.length);
+    const timedOutIndices = new Set<number>();
+    const partialTrashIndices = new Set<number>();
+    const planChangedIndices = new Set<number>();
+    const markAllRemainingTimedOut = () => {
+      for (const item of uniqueItems) {
+        if (!results[item.index]) {
+          timedOutIndices.add(item.index);
+          results[item.index] = { id: item.key, ok: false, reason: "io_error", trashId: null };
+        }
+      }
+    };
+
+    if (this.isDeadlineExpired(options.deadlineMs)) {
+      markAllRemainingTimedOut();
+      return { results, timedOutIndices, partialTrashIndices, planChangedIndices };
+    }
+
+    const targetSessions = uniqueItems.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
+    const paseoLiveOutcome = await this.awaitReadOnlyWithinDeadline(this.createLiveIndex(), options.deadlineMs);
+    if (paseoLiveOutcome.timedOut || this.isDeadlineExpired(options.deadlineMs)) {
+      markAllRemainingTimedOut();
+      return { results, timedOutIndices, partialTrashIndices, planChangedIndices };
+    }
+    const paseoLiveIndex = paseoLiveOutcome.value;
+    const liveBatchOutcome = await this.awaitReadOnlyWithinDeadline(
+      this.loadLiveBatch(targetSessions, paseoLiveIndex.snapshot),
+      options.deadlineMs,
+    );
+    if (liveBatchOutcome.timedOut || this.isDeadlineExpired(options.deadlineMs)) {
+      markAllRemainingTimedOut();
+      return { results, timedOutIndices, partialTrashIndices, planChangedIndices };
+    }
+    const { liveByRoot, codexLocksByRoot, agentsSnapshot } = liveBatchOutcome.value;
+    const isClaudeSessionLiveNow = createClaudeLiveChecker(this.alive, this.now);
+
+    const planCtx = createPlanContext();
+    const realpathCache = options.realpathCache ?? new Map<string, Promise<string>>();
+    const indexBatch = new BatchIndexSession();
+
+    // Serialize only duplicate-ID siblings (same provider:sessionId) so shared-artifact retention stays deterministic.
+    const groupMap = new Map<string, { key: string; fingerprint: string | null; index: number }[]>();
+    for (const item of uniqueItems) {
+      const session = catalog.sessions.get(item.key);
+      const groupKey = session ? sessionIdLookupKey(session.provider, session.sessionId) : `missing:${item.key}`;
+      const bucket = groupMap.get(groupKey);
+      if (bucket) bucket.push(item);
+      else groupMap.set(groupKey, [item]);
+    }
+
+    const deletedKeys = new Set<string>();
+    const partialSessions = new Map<string, CatalogSession>();
+    const removeFromCatalogMaps = (targetKey: string, targetSession: CatalogSession) => {
+      catalog.sessions.delete(targetKey);
+      const lookup = sessionIdLookupKey(targetSession.provider, targetSession.sessionId);
+      const siblings = (catalog.bySessionId.get(lookup) ?? []).filter((other) => other !== targetKey);
+      if (siblings.length) catalog.bySessionId.set(lookup, siblings);
+      else catalog.bySessionId.delete(lookup);
+      deletedKeys.add(targetKey);
+    };
+    // When bounded by an RPC deadline, run sequentially so at most ONE move can be in-flight at cutoff.
+    const concurrency = options.deadlineMs !== undefined ? 1 : 16;
+    try {
+      await mapConcurrent([...groupMap.values()], concurrency, async (group) => {
+        for (const { key, fingerprint, index } of group) {
+          if (this.isDeadlineExpired(options.deadlineMs)) {
+            timedOutIndices.add(index);
+            results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
+            continue;
+          }
+          const session = catalog.sessions.get(key);
+          if (!session) {
+            results[index] = { id: key, ok: false, reason: "not_found", trashId: null };
+            continue;
+          }
+          try {
+            if (session.embedded) throw new OperationError("managed_by_parent");
+            const planOutcome = await this.awaitReadOnlyWithinDeadline(
+              this.beforePlanSession().then(() => planSession(session, catalog, planCtx)),
+              options.deadlineMs,
+            );
+            if (planOutcome.timedOut) {
+              timedOutIndices.add(index);
+              results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
+              continue;
+            }
+            const plan = planOutcome.value;
+            if (plan.files.length === 0) throw new OperationError("not_found");
+            if (fingerprint !== null && plan.fingerprint !== fingerprint) throw new OperationError("changed");
+            const blockedOutcome = await this.awaitReadOnlyWithinDeadline(
+              this.beforeBlockedNow().then(() =>
+                this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot, options),
+              ),
+              options.deadlineMs,
+            );
+            if (blockedOutcome.timedOut) {
+              timedOutIndices.add(index);
+              results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
+              continue;
+            }
+            const blocked = blockedOutcome.value;
+            if (blocked) throw new OperationError(blocked);
+            // `skipRecentGuardKeys` is scoped strictly to the archived agent's own root session;
+            // all descendants/forks/subagents/swarm workers retain `recentlyWritten` protection.
+            const bypassRecentFileGuard = Boolean(options.skipRecentGuardKeys?.has(key));
+            if (!bypassRecentFileGuard && this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) {
+              throw new OperationError("recent");
+            }
+            if (this.isDeadlineExpired(options.deadlineMs)) {
+              timedOutIndices.add(index);
+              results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
+              continue;
+            }
+            const movesClaudeSessionDir = Boolean(
+              session.provider === "claude" &&
+                !session.embedded &&
+                session.sessionDir &&
+                plan.files.some((file) => file.kind === "session-dir" && file.absolute === session.sessionDir),
+            );
+            const summary = catalog.indexedByKey.get(key)?.summary;
+            const moved = await this.trash.moveIn(
+              {
+                key,
+                provider: session.provider,
+                sessionId: session.sessionId,
+                title: summary?.title ?? "",
+                cwd: summary?.cwd ?? session.parsed.cwd,
+                root: session.root,
+                projectDir: session.projectDir,
+              },
+              plan.files,
+              async () => {
+                if (session.provider === "claude") return (await indexBatch.removeClaude(session.projectPath, session.sessionId)).removed;
+                if (session.provider === "codex") return (await indexBatch.removeCodex(session.root.real, session.sessionId)).removed;
+                return (await indexBatch.removeAntigravity(session.root.real, session.sessionId)).removed;
+              },
+              realpathCache,
+              async () => {
+                if (this.isDeadlineExpired(options.deadlineMs)) {
+                  throw new CleanupTimeoutError();
+                }
+                const liveAtCommit = await this.revalidateLiveAtCommit(session, plan.files, bypassRecentFileGuard, {
+                  excludePaseoAgentIds: options.excludePaseoAgentIds,
+                  paseoLiveIndex,
+                  isClaudeSessionLiveNow,
+                });
+                if (liveAtCommit) {
+                  throw new OperationError(liveAtCommit);
+                }
+                if (this.isDeadlineExpired(options.deadlineMs)) {
+                  throw new CleanupTimeoutError();
+                }
+              },
+              async () => {
+                if (this.isDeadlineExpired(options.deadlineMs)) {
+                  throw new CleanupTimeoutError();
+                }
+                if (session.provider === "codex") {
+                  if (await codexLockExists(session.root.real, session.sessionId)) {
+                    const lockMs = await codexLockMtime(session.root.real, session.sessionId);
+                    throw new OperationError(lockMs > 0 && this.recentlyWritten(lockMs) ? "recent" : "running");
+                  }
+                } else if (session.provider === "antigravity") {
+                  const agyLive = await isAntigravitySessionLive(
+                    session.root.real,
+                    session.sessionId,
+                    this.now(),
+                    this.recentMs,
+                  );
+                  if (agyLive) {
+                    throw new OperationError(agyLive);
+                  }
+                }
+                if (
+                  await paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+                    directOnly: true,
+                    cwd: session.parsed.cwd,
+                  })
+                ) {
+                  throw new OperationError("paseo_running");
+                }
+                if (this.isDeadlineExpired(options.deadlineMs)) {
+                  throw new CleanupTimeoutError();
+                }
+              },
+              async (file, fileIndex) => {
+                if (session.provider === "codex" && file.kind === "rollout") {
+                  if (await codexLockExists(session.root.real, session.sessionId)) {
+                    const lockMs = await codexLockMtime(session.root.real, session.sessionId);
+                    throw new OperationError(lockMs > 0 && this.recentlyWritten(lockMs) ? "recent" : "running");
+                  }
+                  if (
+                    await paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+                      directOnly: true,
+                      cwd: session.parsed.cwd,
+                    })
+                  ) {
+                    throw new OperationError("paseo_running");
+                  }
+                } else if (session.provider === "claude") {
+                  if (file.kind === "transcript") {
+                    const claudeLiveNow = await isClaudeSessionLiveNow(session.root.real, session.sessionId, {
+                      bypassCache: true,
+                    });
+                    if (claudeLiveNow) {
+                      throw new OperationError("running");
+                    }
+                    if (
+                      await paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+                        directOnly: true,
+                        cwd: session.parsed.cwd,
+                      })
+                    ) {
+                      throw new OperationError("paseo_running");
+                    }
+                    // Whenever the move plan omits `session-dir` (REGARDLESS of whether `session.sessionDir`
+                    // was set in the catalog!), confirm strict `ENOENT` on `<projectDir>/<sessionId>` right
+                    // before transcript rename (AFTER live guards) so any existing/unreadable/symlink dir fails closed!
+                    if (!movesClaudeSessionDir) {
+                      await assertClaudeSessionDirConfirmedAbsent(session);
+                    }
+                  } else if (file.kind === "session-dir" && movesClaudeSessionDir) {
+                    // Run live checks FIRST (fresh uncached Claude PID & targeted workspace-dir Paseo live check),
+                    // then run `verifyClaudeSubagentsAtClaim` (with pre- & post-walk directory signature revalidation)
+                    // IMMEDIATELY before returning to `rename()` with zero awaits after it!
+                    const claudeLiveNow = await isClaudeSessionLiveNow(session.root.real, session.sessionId, {
+                      bypassCache: true,
+                    });
+                    if (claudeLiveNow) {
+                      throw new OperationError("running");
+                    }
+                    if (
+                      await paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+                        directOnly: true,
+                        cwd: session.parsed.cwd,
+                      })
+                    ) {
+                      throw new OperationError("paseo_running");
+                    }
+                    await verifyClaudeSubagentsAtClaim(session, options.expectedKeySet, realpathCache);
+                  }
+                } else if (session.provider === "antigravity" && fileIndex === 0) {
+                  const agyLive = await isAntigravitySessionLive(
+                    session.root.real,
+                    session.sessionId,
+                    this.now(),
+                    this.recentMs,
+                  );
+                  if (agyLive) {
+                    throw new OperationError(agyLive);
+                  }
+                  if (
+                    await paseoLiveIndex.isSessionRunningNow(session.sessionId, options.excludePaseoAgentIds, {
+                      directOnly: true,
+                      cwd: session.parsed.cwd,
+                    })
+                  ) {
+                    throw new OperationError("paseo_running");
+                  }
+                }
+                // On the first file of a session (before ANY file of this session has moved), re-check
+                // the deadline AFTER all async liveness/inventory guards complete. Once file #0 has moved
+                // (`fileIndex > 0`), let the session finish moving & reconciling cleanly without mid-session abort!
+                if (fileIndex === 0 && this.isDeadlineExpired(options.deadlineMs)) {
+                  throw new CleanupTimeoutError();
+                }
+              },
+              async (file, _fileIndex, claimedPath) => {
+                // Re-verify Claude `session-dir` subagent inventory ON the isolated journaled `.sm-claim-...`
+                // directory after rename (before moving into Trash) so any late subagent written right before
+                // rename triggers clean rollback of both `session-dir` and `transcript` with zero Trash residue!
+                if (session.provider === "claude" && file.kind === "session-dir" && movesClaudeSessionDir) {
+                  await verifyClaudeSubagentsAtClaim(session, options.expectedKeySet, realpathCache, claimedPath);
+                }
+              },
+              options.deadlineMs !== undefined
+                ? {
+                    checkDeadline: () => {
+                      if (this.isDeadlineExpired(options.deadlineMs)) {
+                        throw new CleanupTimeoutError();
+                      }
+                    },
+                    boundReadOnly: async <T>(promise: Promise<T>): Promise<T> => {
+                      const outcome = await this.awaitReadOnlyWithinDeadline(promise, options.deadlineMs);
+                      if (outcome.timedOut) {
+                        throw new CleanupTimeoutError();
+                      }
+                      return outcome.value;
+                    },
+                  }
+                : undefined,
+            );
+            removeFromCatalogMaps(key, session);
+            if (movesClaudeSessionDir && moved.complete && session.claudeSubagentKeys) {
+              for (const subKey of session.claudeSubagentKeys) {
+                deletedKeys.add(subKey);
+              }
+            }
+            if (moved.complete) {
+              const localChildren = catalog.childrenByParent.get(key);
+              if (localChildren) {
+                for (const child of localChildren) {
+                  if (child.session.embedded) {
+                    deletedKeys.add(child.session.key);
+                  }
+                }
+              }
+            }
+            if (!moved.complete) {
+              partialSessions.set(key, session);
+              partialTrashIndices.add(index);
+            }
+            results[index] = { id: key, ok: true, reason: null, trashId: moved.trashId };
+          } catch (error) {
+            if (error instanceof CleanupTimeoutError) {
+              timedOutIndices.add(index);
+              results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
+              continue;
+            }
+            if (error instanceof CleanupPlanChangedError) {
+              planChangedIndices.add(index);
+              results[index] = { id: key, ok: false, reason: "changed", trashId: null };
+              continue;
+            }
+            if (error instanceof PartialTrashError) {
+              partialSessions.set(key, session);
+              partialTrashIndices.add(index);
+            }
+            results[index] = {
+              id: key,
+              ok: false,
+              reason: reasonOf(error),
+              trashId: error instanceof PartialTrashError ? error.trashId : null,
+            };
+          }
+        }
+      });
+    } finally {
+      await indexBatch.flush();
+    }
+
+    // Reconcile any partial-trash failures (even single-item failures): remove sessions whose
+    // primary artifact already moved into Trash and expire catalog freshness so disk state resyncs.
+    for (const [pKey, pSession] of partialSessions) {
+      const primaryStillPresent = await lstat(pSession.transcript.path).then(
+        () => true,
+        () => false,
+      );
+      if (!primaryStillPresent) {
+        removeFromCatalogMaps(pKey, pSession);
+      }
+      if (pSession.provider === "claude" && pSession.sessionDir && pSession.claudeSubagentKeys?.length) {
+        const sessionDirMoved = await lstat(pSession.sessionDir).then(
+          () => false,
+          (error: unknown) => (error as NodeJS.ErrnoException | null)?.code === "ENOENT",
+        );
+        if (sessionDirMoved) {
+          for (const subKey of pSession.claudeSubagentKeys) {
+            deletedKeys.add(subKey);
+          }
+        }
+      }
+    }
+    if (deletedKeys.size > 0 || partialSessions.size > 0) {
+      // Commit deletions strictly against the CURRENT `this.catalog` generation — NEVER assign
+      // `this.catalog = catalog`, which could overwrite a concurrent `materializeCatalog()` or scan
+      // and resurrect previously deleted rows!
+      const currentCatalog = this.catalog;
+      if (currentCatalog) {
+        if (deletedKeys.size > 0) {
+          this.applyIncrementalDeletions(currentCatalog, deletedKeys);
+        }
+        if (partialSessions.size > 0) {
+          this.pendingCatalogPartial = true;
+          this.catalog = { ...currentCatalog, scannedAt: 0 };
+        }
+      }
+      this.epoch += 1;
+      this.trashCache = null;
+      this.directTargetCache.clear();
+      this.directMissCache.clear();
+      this.dirListCache.clear();
+    }
+    return { results, timedOutIndices, partialTrashIndices, planChangedIndices };
+  }
+
   async deleteSessions(items: { key: string; fingerprint: string }[]): Promise<OperationOutput> {
     return this.exclusive(async () => {
+      this.lastFreshBatchGroup = null;
       const seen = new Set<string>();
       const uniqueItems: { key: string; fingerprint: string; index: number }[] = [];
       for (const item of items) {
@@ -1368,111 +2750,812 @@ export class SessionManager {
         uniqueItems.push({ key: item.key, fingerprint: item.fingerprint, index: uniqueItems.length });
       }
       const catalog = await this.catalogForKeys(uniqueItems.map((item) => item.key));
-      const targetSessions = uniqueItems.map(({ key }) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
-      const { liveByRoot, agents } = await this.loadLiveBatch(targetSessions);
-      const planCtx = createPlanContext();
-      const realpathCache = new Map<string, Promise<string>>();
-      const indexBatch = new BatchIndexSession();
-
-      // Serialize only duplicate-ID siblings (same provider:sessionId) so shared-artifact retention stays deterministic.
-      const groupMap = new Map<string, { key: string; fingerprint: string; index: number }[]>();
-      for (const item of uniqueItems) {
-        const session = catalog.sessions.get(item.key);
-        const groupKey = session ? sessionIdLookupKey(session.provider, session.sessionId) : `missing:${item.key}`;
-        const bucket = groupMap.get(groupKey);
-        if (bucket) bucket.push(item);
-        else groupMap.set(groupKey, [item]);
-      }
-
-      const results = new Array<OperationResult>(uniqueItems.length);
-      const deletedKeys = new Set<string>();
-      const partialSessions = new Map<string, CatalogSession>();
-      const removeFromCatalogMaps = (targetKey: string, targetSession: CatalogSession) => {
-        catalog.sessions.delete(targetKey);
-        const lookup = sessionIdLookupKey(targetSession.provider, targetSession.sessionId);
-        const siblings = (catalog.bySessionId.get(lookup) ?? []).filter((other) => other !== targetKey);
-        if (siblings.length) catalog.bySessionId.set(lookup, siblings);
-        else catalog.bySessionId.delete(lookup);
-        deletedKeys.add(targetKey);
-      };
-      try {
-        await mapConcurrent([...groupMap.values()], 16, async (group) => {
-          for (const { key, fingerprint, index } of group) {
-            const session = catalog.sessions.get(key);
-            if (!session) {
-              results[index] = { id: key, ok: false, reason: "not_found", trashId: null };
-              continue;
-            }
-            try {
-              if (session.embedded) throw new OperationError("managed_by_parent");
-              const plan = await planSession(session, catalog, planCtx);
-              if (plan.files.length === 0) throw new OperationError("not_found");
-              if (plan.fingerprint !== fingerprint) throw new OperationError("changed");
-              const blocked = await this.blockedNow(session, liveByRoot, agents);
-              if (blocked) throw new OperationError(blocked);
-              if (this.recentlyWritten(Math.max(0, ...plan.files.map((file) => file.newestMs)))) throw new OperationError("recent");
-              const summary = catalog.indexedByKey.get(key)?.summary;
-              const { trashId } = await this.trash.moveIn(
-                {
-                  key,
-                  provider: session.provider,
-                  sessionId: session.sessionId,
-                  title: summary?.title ?? "",
-                  cwd: summary?.cwd ?? session.parsed.cwd,
-                  root: session.root,
-                  projectDir: session.projectDir,
-                },
-                plan.files,
-                async () => {
-                  if (session.provider === "claude") return (await indexBatch.removeClaude(session.projectPath, session.sessionId)).removed;
-                  if (session.provider === "codex") return (await indexBatch.removeCodex(session.root.real, session.sessionId)).removed;
-                  return (await indexBatch.removeAntigravity(session.root.real, session.sessionId)).removed;
-                },
-                realpathCache,
-              );
-              removeFromCatalogMaps(key, session);
-              results[index] = { id: key, ok: true, reason: null, trashId };
-            } catch (error) {
-              if (error instanceof PartialTrashError) {
-                partialSessions.set(key, session);
-              }
-              results[index] = {
-                id: key,
-                ok: false,
-                reason: reasonOf(error),
-                trashId: error instanceof PartialTrashError ? error.trashId : null,
-              };
-            }
-          }
-        });
-      } finally {
-        await indexBatch.flush();
-      }
-
-      // Reconcile any partial-trash failures (even single-item failures): remove sessions whose
-      // primary artifact already moved into Trash and expire catalog freshness so disk state resyncs.
-      for (const [pKey, pSession] of partialSessions) {
-        const primaryStillPresent = await lstat(pSession.transcript.path).then(
-          () => true,
-          () => false,
-        );
-        if (!primaryStillPresent) {
-          removeFromCatalogMaps(pKey, pSession);
-        }
-      }
-      if (deletedKeys.size > 0) {
-        const rebuilt = this.rebuildCatalogFromRemaining(catalog, deletedKeys);
-        this.catalog = partialSessions.size > 0 ? { ...rebuilt, scannedAt: 0 } : rebuilt;
-      } else if (partialSessions.size > 0) {
-        this.catalog = { ...catalog, scannedAt: 0 };
-      }
-      this.epoch += 1;
-      this.trashCache = null;
-      this.directTargetCache.clear();
-      this.directMissCache.clear();
-      this.dirListCache.clear();
+      const { results } = await this.executeDeleteTargets(catalog, uniqueItems);
       return { results };
     });
+  }
+
+  private getCoordinatorSwarmDiscovery(catalog: Catalog, root: CatalogSession): Promise<CoordinatorSwarmDiscovery> {
+    if (root.provider !== "antigravity") {
+      return Promise.resolve({ verifiedCoordinator: false, workerIds: [] });
+    }
+    const cached = catalog.coordinatorSwarmCache.get(root.key);
+    if (cached) return cached;
+    const promise = readCoordinatorSwarmDiscovery(catalog, root).catch(() => ({
+      verifiedCoordinator: false,
+      workerIds: [],
+    }));
+    catalog.coordinatorSwarmCache.set(root.key, promise);
+    return promise;
+  }
+
+  private async collectAgentTree(catalog: Catalog, root: CatalogSession): Promise<AgentTreeCollection> {
+    await this.beforeCollectAgentTree();
+    const rootEntry = catalog.indexedByKey.get(root.key);
+    let hasSwarm =
+      root.provider === "antigravity" &&
+      Boolean(rootEntry?.summary.swarmId || root.parsed.swarmId || rootEntry?.summary.relation === "swarm");
+
+    const visited = new Set<string>([root.key]);
+    const queue: CatalogSession[] = [root];
+
+    if (root.provider === "antigravity") {
+      const discovery = await this.getCoordinatorSwarmDiscovery(catalog, root);
+      if (discovery.verifiedCoordinator) {
+        hasSwarm = true;
+        for (const workerId of discovery.workerIds) {
+          const workerSession = this.findSameRootSession(catalog, "antigravity", root.root.id, workerId);
+          if (workerSession && workerSession.root.id === root.root.id && !visited.has(workerSession.key)) {
+            visited.add(workerSession.key);
+            queue.push(workerSession);
+          }
+        }
+      }
+    }
+
+    const standaloneTargets: CatalogSession[] = [];
+    const embeddedKeySetsByParent = new Map<string, Set<string>>();
+    const allSessionKeySet = new Set<string>();
+    const addEmbeddedKey = (parentKey: string, childKey: string) => {
+      allSessionKeySet.add(childKey);
+      let bucket = embeddedKeySetsByParent.get(parentKey);
+      if (!bucket) {
+        bucket = new Set<string>();
+        embeddedKeySetsByParent.set(parentKey, bucket);
+      }
+      bucket.add(childKey);
+    };
+    let head = 0;
+    while (head < queue.length) {
+      const current = queue[head++];
+      if (!current) continue;
+      allSessionKeySet.add(current.key);
+      const currentEntry = catalog.indexedByKey.get(current.key);
+      if (
+        root.provider === "antigravity" &&
+        (currentEntry?.summary.swarmId || current.parsed.swarmId || currentEntry?.summary.relation === "swarm")
+      ) {
+        hasSwarm = true;
+      }
+      if (current.embedded) {
+        const parentKey = currentEntry?.summary.parentKey ?? current.parentKeyHint ?? root.key;
+        addEmbeddedKey(parentKey, current.key);
+      } else {
+        standaloneTargets.push(current);
+        // Include canonical physical keys for EVERY `.jsonl` under `<sessionId>/subagents/`
+        // (independent of transcript parsing success) so preview, confirmation, and claim match 100%.
+        if (current.provider === "claude" && current.claudeSubagentKeys?.length) {
+          for (const physicalKey of current.claudeSubagentKeys) {
+            addEmbeddedKey(current.key, physicalKey);
+          }
+        }
+      }
+      for (const childEntry of catalog.childrenByParent.get(current.key) ?? []) {
+        // Never cross provider data roots during descendant traversal.
+        if (childEntry.session.root.id !== root.root.id) continue;
+        if (visited.has(childEntry.session.key)) continue;
+        visited.add(childEntry.session.key);
+        queue.push(childEntry.session);
+      }
+    }
+
+    const embeddedCountByParent = new Map<string, number>();
+    const embeddedKeysByParent = new Map<string, string[]>();
+    for (const [parentKey, keySet] of embeddedKeySetsByParent) {
+      const keys = [...keySet];
+      embeddedKeysByParent.set(parentKey, keys);
+      embeddedCountByParent.set(parentKey, keys.length);
+    }
+
+    return {
+      standaloneTargets,
+      embeddedCountByParent,
+      embeddedKeysByParent,
+      allSessionKeys: [...allSessionKeySet],
+      hasSwarm,
+    };
+  }
+
+  private topAncestorKey(catalog: Catalog, startKey: string): string {
+    let curr = startKey;
+    const seen = new Set<string>([curr]);
+    for (let hops = 0; hops < 16; hops += 1) {
+      const parentKey = catalog.indexedByKey.get(curr)?.summary.parentKey ?? null;
+      if (!parentKey || seen.has(parentKey) || !catalog.indexedByKey.has(parentKey)) break;
+      seen.add(parentKey);
+      curr = parentKey;
+    }
+    return curr;
+  }
+
+  /**
+   * Runs ONE fresh scan, resolves each agent's native session tree using strict provider-profile &
+   * cross-root ambiguity rules, deduplicates overlapping native session keys across all selected
+   * agents, and returns an authoritative confirmation preview plan + deduplicated `treesByRootKey`.
+   */
+  async previewSessionTreesForAgents(
+    targets: readonly PreviewSessionTreeInput[],
+  ): Promise<PaseoAgentsPreviewDeleteOutput> {
+    if (targets.length === 0) {
+      return {
+        uniqueSessionsCount: 0,
+        uniqueSubagentCount: 0,
+        swarmCount: 0,
+        sessionKeys: [],
+        rootSessionKeys: [],
+        subagentSessionKeys: [],
+        swarmIds: [],
+        treesByRootKey: {},
+        byAgent: {},
+      };
+    }
+
+    if (this.scanPromise !== null) {
+      this.epoch += 1;
+    }
+    const catalog = await this.fresh();
+
+    const byAgent: Record<string, PaseoAgentDeletePreviewEntry> = {};
+    const treesByRootKey: Record<string, string[]> = {};
+    const treeByRootKey = new Map<string, AgentTreeCollection>();
+    const uniqueRootKeys = new Set<string>();
+    const uniqueStandaloneEmbedded = new Map<string, number>();
+    const confirmedSessionKeys = new Set<string>();
+    const uniqueSwarmKeys = new Set<string>();
+
+    for (const target of targets) {
+      const unwrappedId = unwrapNativeSessionId(target.sessionId);
+      if (!unwrappedId || !SAFE_SEGMENT.test(unwrappedId)) {
+        byAgent[target.agentId] = {
+          linkedSessionCount: 0,
+          linkedSubagentCount: 0,
+          hasSwarm: false,
+          ambiguousRoot: false,
+          rootSessionKey: null,
+        };
+        continue;
+      }
+
+      const resolvedProfileDirReal = target.providerProfileDir
+        ? await this.resolveCanonicalDir(target.providerProfileDir)
+        : undefined;
+      const match = this.resolveCatalogMatchIn(
+        catalog,
+        target.provider,
+        unwrappedId,
+        target.cwd ?? "",
+        target.providerProfile,
+        resolvedProfileDirReal,
+      );
+      if (match.status === "ambiguous_root") {
+        byAgent[target.agentId] = {
+          linkedSessionCount: 0,
+          linkedSubagentCount: 0,
+          hasSwarm: false,
+          ambiguousRoot: true,
+          rootSessionKey: null,
+        };
+        continue;
+      }
+      if (match.status !== "matched") {
+        byAgent[target.agentId] = {
+          linkedSessionCount: 0,
+          linkedSubagentCount: 0,
+          hasSwarm: false,
+          ambiguousRoot: false,
+          rootSessionKey: null,
+        };
+        continue;
+      }
+
+      const root = match.session;
+      let tree = treeByRootKey.get(root.key);
+      if (!tree) {
+        tree = await this.collectAgentTree(catalog, root);
+        treeByRootKey.set(root.key, tree);
+        treesByRootKey[root.key] = [...new Set(tree.allSessionKeys)].sort();
+      }
+
+      let agentLinkedSessions = 0;
+      for (const standalone of tree.standaloneTargets) {
+        const tracked = tree.embeddedCountByParent.get(standalone.key) ?? 0;
+        const emb = standalone.provider === "claude" ? Math.max(tracked, standalone.subagentCount) : tracked;
+        agentLinkedSessions += 1 + emb;
+        const prev = uniqueStandaloneEmbedded.get(standalone.key) ?? 0;
+        uniqueStandaloneEmbedded.set(standalone.key, Math.max(prev, emb));
+      }
+      for (const key of tree.allSessionKeys) {
+        confirmedSessionKeys.add(key);
+      }
+      uniqueRootKeys.add(root.key);
+      if (tree.hasSwarm) {
+        uniqueSwarmKeys.add(this.topAncestorKey(catalog, root.key));
+      }
+
+      byAgent[target.agentId] = {
+        linkedSessionCount: agentLinkedSessions,
+        linkedSubagentCount: Math.max(0, agentLinkedSessions - 1),
+        hasSwarm: tree.hasSwarm,
+        ambiguousRoot: false,
+        rootSessionKey: root.key,
+      };
+    }
+
+    let uniqueSessionsCount = 0;
+    for (const emb of uniqueStandaloneEmbedded.values()) {
+      uniqueSessionsCount += 1 + emb;
+    }
+    const uniqueSubagentCount = Math.max(0, uniqueSessionsCount - uniqueRootKeys.size);
+    const rootSessionKeys = [...uniqueRootKeys].sort();
+    const subagentSessionKeys = [...confirmedSessionKeys].filter((key) => !uniqueRootKeys.has(key)).sort();
+    const swarmIds = [...uniqueSwarmKeys].sort();
+
+    return {
+      uniqueSessionsCount,
+      uniqueSubagentCount,
+      swarmCount: uniqueSwarmKeys.size,
+      sessionKeys: [...confirmedSessionKeys].sort(),
+      rootSessionKeys,
+      subagentSessionKeys,
+      swarmIds,
+      treesByRootKey,
+      byAgent,
+    };
+  }
+
+  /**
+   * Moves one or more archived Paseo agents' native session trees safely into Trash in a single
+   * batched pass: ONE fresh scan, ONE `loadLiveBatch`, ONE `BatchIndexSession`, and ONE
+   * `rebuildCatalogFromRemaining`.
+   *
+   * Returns BOTH truthful per-agent `sessionCleanup` entries (propagating outcomes to all
+   * overlapping agents) AND deduplicated physical session totals (`deletedSessionsCount`,
+   * `blockedSessionsCount`, `failedSessionsCount`, `sessionOutcomes`) where each physical session
+   * is counted ONCE.
+   */
+  async deleteSessionTreesBatch(
+    targets: readonly DeleteSessionTreeInput[],
+    options: DeleteSessionTreesOptions = {},
+  ): Promise<DeleteSessionTreesBatchResult> {
+    if (targets.length === 0) {
+      return {
+        results: [],
+        deletedSessionsCount: 0,
+        blockedSessionsCount: 0,
+        failedSessionsCount: 0,
+        sessionOutcomes: {},
+      };
+    }
+    const deadlineMs = options.deadlineMs;
+    const expectedKeySet = options.expectedSessionKeys ? new Set<string>(options.expectedSessionKeys) : null;
+    const outputs = new Array<PaseoAgentSessionCleanup | undefined>(targets.length);
+    const validTargets: { index: number; input: DeleteSessionTreeInput; unwrappedId: string }[] = [];
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      const unwrappedId = unwrapNativeSessionId(target.sessionId);
+      if (!unwrappedId || !SAFE_SEGMENT.test(unwrappedId)) {
+        outputs[i] = emptySessionCleanup("invalid_session_id");
+      } else {
+        validTargets.push({ index: i, input: target, unwrappedId });
+      }
+    }
+
+    if (validTargets.length === 0) {
+      return {
+        results: outputs.map((o) => o ?? emptySessionCleanup("invalid_session_id")),
+        deletedSessionsCount: 0,
+        blockedSessionsCount: 0,
+        failedSessionsCount: 0,
+        sessionOutcomes: {},
+      };
+    }
+
+    const fillRemainingTimeout = () => {
+      for (const item of validTargets) {
+        if (!outputs[item.index]) {
+          outputs[item.index] = emptySessionCleanup("timeout_budget");
+        }
+      }
+    };
+
+    const makeTimeoutBatchResult = (): DeleteSessionTreesBatchResult => {
+      fillRemainingTimeout();
+      return {
+        results: outputs.map((o) => o ?? emptySessionCleanup("timeout_budget")),
+        deletedSessionsCount: 0,
+        blockedSessionsCount: 0,
+        failedSessionsCount: 0,
+        sessionOutcomes: {},
+      };
+    };
+
+    return this.exclusiveWithDeadline(
+      deadlineMs,
+      async () => {
+        if (this.isDeadlineExpired(deadlineMs)) {
+          return makeTimeoutBatchResult();
+        }
+
+        // Run ONE fresh scan per delete run (`cleanupBatchGroupId`), reusing the already-fresh,
+        // `rebuildCatalogFromRemaining`-updated catalog across consecutive chunks of the same run
+        // (within 60s) while preserving 100% of targeted per-source `beforeSourceRename` guards!
+        const groupId =
+          typeof options.cleanupBatchGroupId === "string" && options.cleanupBatchGroupId.trim().length > 0
+            ? options.cleanupBatchGroupId.trim()
+            : null;
+        const canReuseGroupCatalog = Boolean(
+          groupId &&
+            this.catalog &&
+            this.catalog.scannedAt > 0 &&
+            this.scanPromise === null &&
+            this.lastFreshBatchGroup &&
+            this.lastFreshBatchGroup.groupId === groupId &&
+            this.now() - this.lastFreshBatchGroup.at < CLEANUP_BATCH_GROUP_TTL_MS,
+        );
+        let catalog: Catalog;
+        if (canReuseGroupCatalog && this.catalog) {
+          catalog = this.catalog;
+        } else {
+          if (this.scanPromise !== null) {
+            this.epoch += 1;
+          }
+          const scanned = await this.freshWithinDeadline(deadlineMs);
+          if (!scanned) {
+            return makeTimeoutBatchResult();
+          }
+          catalog = scanned;
+          this.lastFreshBatchGroup = groupId ? { groupId, at: this.now() } : null;
+        }
+        if (this.isDeadlineExpired(deadlineMs)) {
+          return makeTimeoutBatchResult();
+        }
+
+        interface TargetTreePlan {
+          targetIndex: number;
+          rootKey: string;
+          tree: AgentTreeCollection;
+          unconfirmedKeys: Set<string>;
+        }
+
+        const treeByRootKey = new Map<string, AgentTreeCollection>();
+        const targetPlans: TargetTreePlan[] = [];
+        const uniqueConfirmedByKey = new Map<string, CatalogSession>();
+        const allBatchStandaloneMaxEmbedded = new Map<string, number>();
+        const allBatchEmbeddedKeysByStandalone = new Map<string, Set<string>>();
+        const unconfirmedNullRootTrees: AgentTreeCollection[] = [];
+        const batchUnconfirmedKeys = new Set<string>();
+        const skipRecentGuardKeys = new Set<string>();
+        const excludedPaseoAgentIds = new Set<string>();
+
+        for (const item of validTargets) {
+          if (this.isDeadlineExpired(deadlineMs)) {
+            fillRemainingTimeout();
+            break;
+          }
+          const hasExpectedRootKey =
+            Object.prototype.hasOwnProperty.call(item.input, "expectedRootKey") &&
+            item.input.expectedRootKey !== undefined;
+          const rawExpectedRootKey = hasExpectedRootKey ? item.input.expectedRootKey : undefined;
+          const expectedRootKey =
+            typeof rawExpectedRootKey === "string"
+              ? rawExpectedRootKey.trim() || null
+              : rawExpectedRootKey;
+
+          let match: CatalogMatchResult;
+          if (typeof expectedRootKey === "string") {
+            // Exact per-agent `expectedRootKey` matching: look up ONLY that exact root key in the catalog.
+            // Guard against mismatched/forged keys pointing at another `(provider, sessionId)`.
+            // If absent (e.g. already trashed by Batch 1), return `not_found` with `resolvedSessionKey`
+            // and NEVER fall back to matching a different root B sharing the same `sessionId`!
+            const exactSession = catalog.sessions.get(expectedRootKey);
+            if (!exactSession || exactSession.embedded) {
+              outputs[item.index] = emptySessionCleanup("not_found", expectedRootKey, [expectedRootKey]);
+              continue;
+            }
+            if (exactSession.provider !== item.input.provider || exactSession.sessionId !== item.unwrappedId) {
+              outputs[item.index] = {
+                ...emptySessionCleanup("plan_changed", expectedRootKey, [expectedRootKey]),
+                planChangedCount: 1,
+              };
+              continue;
+            }
+            match = { status: "matched", session: exactSession };
+          } else {
+            let resolvedProfileDirReal: string | undefined;
+            if (item.input.providerProfileDir) {
+              const dirOutcome = await this.awaitReadOnlyWithinDeadline(
+                this.resolveCanonicalDir(item.input.providerProfileDir),
+                deadlineMs,
+              );
+              if (dirOutcome.timedOut) {
+                fillRemainingTimeout();
+                break;
+              }
+              resolvedProfileDirReal = dirOutcome.value;
+            }
+            match = this.resolveCatalogMatchIn(
+              catalog,
+              item.input.provider,
+              item.unwrappedId,
+              item.input.cwd ?? "",
+              item.input.providerProfile,
+              resolvedProfileDirReal,
+            );
+            if (match.status === "ambiguous_root") {
+              outputs[item.index] = emptySessionCleanup("ambiguous_root");
+              continue;
+            }
+            if (match.status !== "matched") {
+              if (expectedRootKey === null) {
+                outputs[item.index] = emptySessionCleanup("not_found");
+              } else {
+                const hint = findExpectedSessionKeyHint(
+                  item.input.provider,
+                  item.unwrappedId,
+                  expectedKeySet,
+                  resolvedProfileDirReal,
+                );
+                outputs[item.index] = emptySessionCleanup("not_found", hint.resolvedSessionKey, hint.resolvedSessionKeys);
+              }
+              continue;
+            }
+            // Preview confirmed NO root existed (`expectedRootKey === null`), yet a session now exists on disk:
+            // report `plan_changed` ONLY for THIS unconfirmed agent and `continue` immediately — NEVER
+            // adding its key to `batchUnconfirmedKeys` or vetoing another agent in the same batch whose
+            // own `expectedRootKey` explicitly confirmed that root!
+            if (expectedRootKey === null) {
+              const unconfirmedRoot = match.session;
+              let unconfirmedTree = treeByRootKey.get(unconfirmedRoot.key);
+              if (!unconfirmedTree) {
+                const unconfirmedTreeOutcome = await this.awaitReadOnlyWithinDeadline(
+                  this.collectAgentTree(catalog, unconfirmedRoot),
+                  deadlineMs,
+                );
+                if (unconfirmedTreeOutcome.timedOut) {
+                  fillRemainingTimeout();
+                  break;
+                }
+                unconfirmedTree = unconfirmedTreeOutcome.value;
+                treeByRootKey.set(unconfirmedRoot.key, unconfirmedTree);
+              }
+              unconfirmedNullRootTrees.push(unconfirmedTree);
+              let matchedCount = 0;
+              for (const standalone of unconfirmedTree.standaloneTargets) {
+                const tracked = unconfirmedTree.embeddedCountByParent.get(standalone.key) ?? 0;
+                const emb = standalone.provider === "claude" ? Math.max(tracked, standalone.subagentCount) : tracked;
+                matchedCount += 1 + emb;
+              }
+              outputs[item.index] = {
+                matchedCount,
+                deletedCount: 0,
+                embeddedCount: 0,
+                blockedCount: matchedCount,
+                failedCount: 0,
+                trashedAny: false,
+                partialTrash: false,
+                timedOut: false,
+                planChangedCount: matchedCount,
+                ambiguousRoot: false,
+                notFound: false,
+                invalidSessionId: false,
+                skippedReason: "plan_changed",
+                resolvedSessionKey: unconfirmedRoot.key,
+                resolvedSessionKeys: [...unconfirmedTree.allSessionKeys].sort(),
+              };
+              continue;
+            }
+          }
+
+          const root = match.session;
+          // Reuse resolved tree plan when multiple selected agents map to the same native root session key.
+          let tree = treeByRootKey.get(root.key);
+          if (!tree) {
+            const treeOutcome = await this.awaitReadOnlyWithinDeadline(
+              this.collectAgentTree(catalog, root),
+              deadlineMs,
+            );
+            if (treeOutcome.timedOut) {
+              fillRemainingTimeout();
+              break;
+            }
+            tree = treeOutcome.value;
+            treeByRootKey.set(root.key, tree);
+          }
+
+          const unconfirmedKeys = new Set<string>();
+          let planningTimedOut = false;
+          for (const standalone of tree.standaloneTargets) {
+            const tracked = tree.embeddedCountByParent.get(standalone.key) ?? 0;
+            const emb = standalone.provider === "claude" ? Math.max(tracked, standalone.subagentCount) : tracked;
+            const prevEmb = allBatchStandaloneMaxEmbedded.get(standalone.key) ?? 0;
+            allBatchStandaloneMaxEmbedded.set(standalone.key, Math.max(prevEmb, emb));
+
+            const embeddedChildKeys = tree.embeddedKeysByParent.get(standalone.key) ?? [];
+            if (embeddedChildKeys.length > 0) {
+              let childSet = allBatchEmbeddedKeysByStandalone.get(standalone.key);
+              if (!childSet) {
+                childSet = new Set<string>();
+                allBatchEmbeddedKeysByStandalone.set(standalone.key, childSet);
+              }
+              for (const childKey of embeddedChildKeys) childSet.add(childKey);
+            }
+
+            // Probe absent-to-present `<sessionId>/` or `<sessionId>/subagents/` drift (or non-ENOENT error)
+            // for Claude targets whose cached/scanned catalog entry had NO `sessionDir` (e.g. reused across batches!).
+            if (standalone.provider === "claude" && !standalone.embedded && !standalone.sessionDir) {
+              const probeOutcome = await this.awaitReadOnlyWithinDeadline(
+                this.probeClaudeSessionDirAbsent(standalone).then(
+                  () => "absent" as const,
+                  (err: unknown) => {
+                    if (err instanceof CleanupPlanChangedError) return "drifted" as const;
+                    throw err;
+                  },
+                ),
+                deadlineMs,
+              );
+              if (probeOutcome.timedOut) {
+                planningTimedOut = true;
+                break;
+              }
+              if (probeOutcome.value === "drifted") {
+                unconfirmedKeys.add(standalone.key);
+                batchUnconfirmedKeys.add(standalone.key);
+                continue;
+              }
+            }
+
+            if (expectedKeySet) {
+              const hasUnconfirmedChild = embeddedChildKeys.some((childKey) => !expectedKeySet.has(childKey));
+              if (!expectedKeySet.has(standalone.key) || hasUnconfirmedChild || standalone.claudeSubagentTreeIncomplete) {
+                unconfirmedKeys.add(standalone.key);
+                batchUnconfirmedKeys.add(standalone.key);
+                continue;
+              }
+            }
+            if (!uniqueConfirmedByKey.has(standalone.key)) {
+              uniqueConfirmedByKey.set(standalone.key, standalone);
+            }
+          }
+          if (planningTimedOut) {
+            fillRemainingTimeout();
+            break;
+          }
+
+          // Scope recent-file guard bypass strictly to the archived agent's own confirmed root session.
+          if (!unconfirmedKeys.has(root.key)) {
+            skipRecentGuardKeys.add(root.key);
+          }
+          if (item.input.excludePaseoAgentId) {
+            excludedPaseoAgentIds.add(item.input.excludePaseoAgentId);
+          }
+          targetPlans.push({
+            targetIndex: item.index,
+            rootKey: root.key,
+            tree,
+            unconfirmedKeys,
+          });
+        }
+
+        // Remove any key flagged unconfirmed by expectedSessionKeys from physical deletion.
+        for (const key of batchUnconfirmedKeys) {
+          uniqueConfirmedByKey.delete(key);
+        }
+
+        const uniqueList = [...uniqueConfirmedByKey.values()];
+        const deleteItems = uniqueList.map((target, index) => ({
+          key: target.key,
+          fingerprint: null,
+          index,
+        }));
+
+        const outcomeByKey = new Map<
+          string,
+          { result: OperationResult; timedOut: boolean; partialTrash: boolean; planChanged: boolean }
+        >();
+        if (deleteItems.length > 0) {
+          const realpathCache = new Map<string, Promise<string>>();
+          const { results, timedOutIndices, partialTrashIndices, planChangedIndices } = await this.executeDeleteTargets(
+            catalog,
+            deleteItems,
+            {
+              excludePaseoAgentIds: excludedPaseoAgentIds.size > 0 ? excludedPaseoAgentIds : undefined,
+              skipRecentGuardKeys,
+              realpathCache,
+              deadlineMs,
+              expectedKeySet,
+            },
+          );
+          for (let i = 0; i < uniqueList.length; i += 1) {
+            outcomeByKey.set(uniqueList[i].key, {
+              result: results[i],
+              timedOut: timedOutIndices.has(i),
+              partialTrash: partialTrashIndices.has(i),
+              planChanged: planChangedIndices.has(i),
+            });
+          }
+        }
+
+        // Propagate truthful per-tree status (with independent outcome flags) to EVERY affected agent.
+        for (const plan of targetPlans) {
+          const embeddedFor = (session: CatalogSession): number => {
+            const tracked = plan.tree.embeddedCountByParent.get(session.key) ?? 0;
+            return session.provider === "claude" ? Math.max(tracked, session.subagentCount) : tracked;
+          };
+
+          let matchedCount = 0;
+          let deletedCount = 0;
+          let embeddedCount = 0;
+          let blockedCount = 0;
+          let failedCount = 0;
+          let planChangedCount = 0;
+          let trashedAny = false;
+          let anyTimedOut = false;
+          let anyPartialTrash = false;
+
+          for (const target of plan.tree.standaloneTargets) {
+            const emb = embeddedFor(target);
+            matchedCount += 1 + emb;
+            if (plan.unconfirmedKeys.has(target.key) || batchUnconfirmedKeys.has(target.key)) {
+              blockedCount += 1 + emb;
+              planChangedCount += 1 + emb;
+              continue;
+            }
+            const outcome = outcomeByKey.get(target.key);
+            if (!outcome || outcome.timedOut) {
+              anyTimedOut = true;
+              continue;
+            }
+            if (outcome.planChanged) {
+              blockedCount += 1 + emb;
+              planChangedCount += 1 + emb;
+              continue;
+            }
+            const res = outcome.result;
+            if (outcome.partialTrash) {
+              failedCount += 1 + emb;
+              trashedAny = true;
+              anyPartialTrash = true;
+            } else if (res?.ok) {
+              deletedCount += 1 + emb;
+              embeddedCount += emb;
+              trashedAny = true;
+            } else if (res?.reason === "running" || res?.reason === "paseo_running" || res?.reason === "recent") {
+              blockedCount += 1 + emb;
+            } else {
+              failedCount += 1 + emb;
+              if (res?.trashId) {
+                trashedAny = true;
+                anyPartialTrash = true;
+              }
+            }
+          }
+
+          const skippedReason = anyTimedOut
+            ? "timeout_budget"
+            : anyPartialTrash
+              ? "partial_trash"
+              : planChangedCount > 0
+                ? "plan_changed"
+                : null;
+          outputs[plan.targetIndex] = {
+            matchedCount,
+            deletedCount,
+            embeddedCount,
+            blockedCount,
+            failedCount,
+            trashedAny,
+            partialTrash: anyPartialTrash,
+            timedOut: anyTimedOut,
+            planChangedCount,
+            ambiguousRoot: false,
+            notFound: false,
+            invalidSessionId: false,
+            skippedReason,
+            resolvedSessionKey: plan.rootKey,
+            resolvedSessionKeys: [...plan.tree.allSessionKeys].sort(),
+          };
+        }
+
+        // Compute deduplicated physical session totals & per-session outcomes across the batch.
+        const sessionOutcomes: Record<string, PaseoAgentSessionOutcome> = {};
+        let deletedSessionsCount = 0;
+        let blockedSessionsCount = 0;
+        let failedSessionsCount = 0;
+        for (const [key, emb] of allBatchStandaloneMaxEmbedded) {
+          const weight = 1 + emb;
+          const embeddedChildren = allBatchEmbeddedKeysByStandalone.get(key);
+          const recordOutcome = (
+            standaloneOutcome: PaseoAgentSessionOutcome,
+            childOutcome: PaseoAgentSessionOutcome = standaloneOutcome,
+          ) => {
+            sessionOutcomes[key] = standaloneOutcome;
+            if (embeddedChildren) {
+              for (const childKey of embeddedChildren) {
+                sessionOutcomes[childKey] = childOutcome;
+              }
+            }
+          };
+          if (batchUnconfirmedKeys.has(key)) {
+            blockedSessionsCount += weight;
+            recordOutcome("plan_changed");
+            continue;
+          }
+          const outcome = outcomeByKey.get(key);
+          if (!outcome || outcome.timedOut) {
+            recordOutcome("timed_out");
+            continue;
+          }
+          if (outcome.planChanged) {
+            blockedSessionsCount += weight;
+            recordOutcome("plan_changed");
+            continue;
+          }
+          const res = outcome.result;
+          if (outcome.partialTrash) {
+            failedSessionsCount += weight;
+            recordOutcome("partial_trash");
+          } else if (res?.ok) {
+            deletedSessionsCount += weight;
+            recordOutcome("deleted", "embedded");
+          } else if (res?.reason === "running" || res?.reason === "paseo_running" || res?.reason === "recent") {
+            blockedSessionsCount += weight;
+            recordOutcome("blocked");
+          } else {
+            failedSessionsCount += weight;
+            recordOutcome(res?.trashId ? "partial_trash" : "failed");
+          }
+        }
+        // Account for `expectedRootKey === null` unconfirmed trees ONLY when no other confirmed agent
+        // in this batch claimed the same physical standalone key.
+        const accountedNullRootKeys = new Set<string>();
+        for (const unconfirmedTree of unconfirmedNullRootTrees) {
+          for (const standalone of unconfirmedTree.standaloneTargets) {
+            if (allBatchStandaloneMaxEmbedded.has(standalone.key) || accountedNullRootKeys.has(standalone.key)) {
+              continue;
+            }
+            accountedNullRootKeys.add(standalone.key);
+            const tracked = unconfirmedTree.embeddedCountByParent.get(standalone.key) ?? 0;
+            const emb = standalone.provider === "claude" ? Math.max(tracked, standalone.subagentCount) : tracked;
+            blockedSessionsCount += 1 + emb;
+            sessionOutcomes[standalone.key] = "plan_changed";
+            for (const childKey of unconfirmedTree.embeddedKeysByParent.get(standalone.key) ?? []) {
+              sessionOutcomes[childKey] = "plan_changed";
+            }
+          }
+        }
+
+        fillRemainingTimeout();
+        return {
+          results: outputs.map((o) => o ?? emptySessionCleanup(null)),
+          deletedSessionsCount,
+          blockedSessionsCount,
+          failedSessionsCount,
+          sessionOutcomes,
+        };
+      },
+      makeTimeoutBatchResult,
+    );
+  }
+
+  /**
+   * Moves one or more archived Paseo agents' native session trees safely into Trash in a single
+   * batched pass, returning per-agent `PaseoAgentSessionCleanup` entries.
+   */
+  async deleteSessionTreesForAgents(
+    targets: readonly DeleteSessionTreeInput[],
+    options: DeleteSessionTreesOptions = {},
+  ): Promise<PaseoAgentSessionCleanup[]> {
+    return (await this.deleteSessionTreesBatch(targets, options)).results;
+  }
+
+  /**
+   * Moves a single archived Paseo agent's native session tree safely into Trash.
+   * Delegates to `deleteSessionTreesBatch` for identical safety, freshness, and deadline invariants.
+   */
+  async deleteSessionTreeForAgent(input: DeleteSessionTreeInput): Promise<PaseoAgentSessionCleanup> {
+    const [result] = await this.deleteSessionTreesForAgents([input], { deadlineMs: input.deadlineMs });
+    return result ?? emptySessionCleanup(null);
   }
 
   async listTrash(): Promise<TrashListOutput> {
@@ -1483,6 +3566,7 @@ export class SessionManager {
 
   async restore(trashIds: string[]): Promise<OperationOutput> {
     return this.exclusive(async () => {
+      this.lastFreshBatchGroup = null;
       const roots = await this.rootsSource();
       const uniqueIds = [...new Set(trashIds)];
       const groupKeys = await mapConcurrent(uniqueIds, 24, async (trashId) => {
@@ -1569,9 +3653,78 @@ export class SessionManager {
     provider: ProviderId | null,
     sessionId: string | null,
     cwd = "",
+    providerProfile?: string | null,
   ): { sessionKey: string; provider: ProviderId } | null {
-    const match = this.findCatalogMatch(provider, sessionId, cwd);
+    const match = this.findCatalogMatch(provider, sessionId, cwd, providerProfile);
     return match ? { sessionKey: match.key, provider: match.provider } : null;
+  }
+
+  /**
+   * Memoized per-`Catalog` tree stats matching actual cascade-delete scope 100%, including
+   * strict canonical provider-profile root matching, cross-root ambiguity checks, and
+   * coordinator-verified Antigravity swarm roster discovery (read at most once per catalog scan).
+   */
+  async lookupCatalogTreeStats(
+    provider: ProviderId | null,
+    sessionId: string | null,
+    cwd = "",
+    providerProfile?: string | null,
+    providerProfileDir?: string | null,
+  ): Promise<CatalogTreeStats> {
+    const unwrapped = unwrapNativeSessionId(sessionId);
+    const catalog = this.materializeCatalog();
+    if (!catalog || !unwrapped) {
+      return { key: null, provider: null, linkedSessionCount: 0, linkedSubagentCount: 0, hasSwarm: false };
+    }
+    const resolvedProfileDirReal = providerProfileDir ? await this.resolveCanonicalDir(providerProfileDir) : undefined;
+    const match = this.resolveCatalogMatchIn(
+      catalog,
+      provider,
+      unwrapped,
+      cwd,
+      providerProfile,
+      resolvedProfileDirReal,
+    );
+    if (match.status === "ambiguous_root") {
+      return {
+        key: null,
+        provider: null,
+        linkedSessionCount: 0,
+        linkedSubagentCount: 0,
+        hasSwarm: false,
+        ambiguousRoot: true,
+      };
+    }
+    if (match.status !== "matched") {
+      return { key: null, provider: null, linkedSessionCount: 0, linkedSubagentCount: 0, hasSwarm: false };
+    }
+    const session = match.session;
+    const cached = catalog.treeStatsCache.get(session.key);
+    if (cached) return cached;
+    const promise = this.computeCatalogTreeStats(catalog, session).catch((error) => {
+      catalog.treeStatsCache.delete(session.key);
+      throw error;
+    });
+    catalog.treeStatsCache.set(session.key, promise);
+    return promise;
+  }
+
+  private async computeCatalogTreeStats(catalog: Catalog, match: CatalogSession): Promise<CatalogTreeStats> {
+    const { standaloneTargets, embeddedCountByParent, hasSwarm } = await this.collectAgentTree(catalog, match);
+    let linkedSessionCount = 0;
+    for (const target of standaloneTargets) {
+      const tracked = embeddedCountByParent.get(target.key) ?? 0;
+      const emb = target.provider === "claude" ? Math.max(tracked, target.subagentCount) : tracked;
+      linkedSessionCount += 1 + emb;
+    }
+    const linkedSubagentCount = Math.max(0, linkedSessionCount - 1);
+    return {
+      key: match.key,
+      provider: match.provider,
+      linkedSessionCount,
+      linkedSubagentCount,
+      hasSwarm,
+    };
   }
 
   async conversation(query: ConversationQuery): Promise<ConversationOutput> {
@@ -1620,29 +3773,143 @@ export class SessionManager {
     return profiles;
   }
 
-  private findCatalogMatch(provider: ProviderId | null, sessionId: string | null, cwd = ""): CatalogSession | null {
-    if (!this.catalog || !sessionId) return null;
+  private findSameRootSession(
+    catalog: Catalog,
+    provider: ProviderId,
+    rootId: string,
+    sessionId: string,
+  ): CatalogSession | null {
+    const keys = catalog.bySessionId.get(sessionIdLookupKey(provider, sessionId));
+    if (!keys?.length) return null;
+    for (const key of keys) {
+      const session = catalog.sessions.get(key);
+      if (session && !session.embedded && session.root.id === rootId) return session;
+    }
+    return null;
+  }
+
+  protected async resolveCanonicalDir(dir: string): Promise<string> {
+    const expanded = expandHome(dir);
+    try {
+      return await realpath(expanded);
+    } catch {
+      return expanded;
+    }
+  }
+
+  /**
+   * Resolves a native catalog session with strict provider-profile & cross-root safety:
+   * 1. When an explicit profile directory is known (`resolvedProfileDirReal` taking strict precedence over
+   *    cached `catalog.profileRootReals`), REQUIRES `sameCanonicalRoot(candidate.root.real, explicitRootReal)`
+   *    (exact POSIX canonical comparison preserving trailing spaces and case, with ZERO lexical `root.path`
+   *    fallback and ZERO cross-root fallback!).
+   * 2. When NO explicit profile directory is known and multiple candidates in DIFFERENT roots share `sessionId`,
+   *    ONLY matches if a single root uniquely matches normalized `cwd`; otherwise returns `{ status: "ambiguous_root" }`.
+   */
+  private resolveCatalogMatchIn(
+    catalog: Catalog,
+    provider: ProviderId | null,
+    sessionId: string | null,
+    cwd = "",
+    providerProfile?: string | null,
+    resolvedProfileDirReal?: string | null,
+  ): CatalogMatchResult {
+    const unwrapped = unwrapNativeSessionId(sessionId);
+    if (!unwrapped) return { status: "not_found" };
     const candidates: ProviderId[] = provider ? [provider] : [...PROVIDERS];
     const targetCwd = normalizeCwd(cwd);
-    let best: CatalogSession | null = null;
-    let bestScore = -1;
-    for (const candidateProvider of candidates) {
-      const keys = this.catalog.bySessionId.get(sessionIdLookupKey(candidateProvider, sessionId));
-      if (!keys?.length) continue;
-      for (const key of keys) {
-        const session = this.catalog.sessions.get(key);
-        if (!session || session.embedded) continue;
+    const normalizedProfile = typeof providerProfile === "string" ? providerProfile.trim().toLowerCase() : "";
+    const liveExplicitRootReal =
+      typeof resolvedProfileDirReal === "string" && resolvedProfileDirReal.trim().length > 0
+        ? resolvedProfileDirReal
+        : "";
+
+    const scoreWithinPool = (pool: readonly CatalogSession[]): CatalogSession | null => {
+      let best: CatalogSession | null = null;
+      let bestScore = -1;
+      let bestMtime = -1;
+      for (const session of pool) {
         let score = 0;
+        if (targetCwd && normalizeCwd(session.parsed.cwd) === targetCwd) score += 20;
         if (!session.codexArchived) score += 4;
-        if (targetCwd && normalizeCwd(session.parsed.cwd) === targetCwd) score += 2;
         if (!session.isShell) score += 1;
-        if (score > bestScore) {
+        const mtime = newestMtimeOf(session);
+        if (score > bestScore || (score === bestScore && mtime > bestMtime)) {
           best = session;
           bestScore = score;
+          bestMtime = mtime;
         }
       }
+      return best;
+    };
+
+    const allMatches: CatalogSession[] = [];
+    let explicitRootReal = liveExplicitRootReal;
+    for (const candidateProvider of candidates) {
+      if (!explicitRootReal && normalizedProfile) {
+        const cachedReal = catalog.profileRootReals.get(`${normalizedProfile}:${candidateProvider}`) ?? "";
+        if (cachedReal) explicitRootReal = cachedReal;
+      }
+      const keys = catalog.bySessionId.get(sessionIdLookupKey(candidateProvider, unwrapped));
+      if (!keys?.length) continue;
+      for (const key of keys) {
+        const session = catalog.sessions.get(key);
+        if (!session || session.embedded) continue;
+        allMatches.push(session);
+      }
     }
-    return best;
+
+    if (allMatches.length === 0) return { status: "not_found" };
+
+    // Rule 1: Explicit profile directory requires exact canonical root match — zero lexical/cross-root fallback!
+    if (explicitRootReal) {
+      const profileMatches = allMatches.filter((session) => sameCanonicalRoot(session.root.real, explicitRootReal));
+      if (profileMatches.length === 0) return { status: "not_found" };
+      const best = scoreWithinPool(profileMatches);
+      return best ? { status: "matched", session: best } : { status: "not_found" };
+    }
+
+    // Rule 2: Without an explicit profile directory, multiple distinct roots require a unique normalized `cwd` match.
+    const distinctRootIds = new Set<string>();
+    for (const session of allMatches) distinctRootIds.add(session.root.id);
+    if (distinctRootIds.size > 1) {
+      if (!targetCwd) return { status: "ambiguous_root" };
+      const cwdMatches = allMatches.filter((session) => normalizeCwd(session.parsed.cwd) === targetCwd);
+      const cwdRootIds = new Set<string>();
+      for (const session of cwdMatches) cwdRootIds.add(session.root.id);
+      if (cwdRootIds.size !== 1) return { status: "ambiguous_root" };
+      const best = scoreWithinPool(cwdMatches);
+      return best ? { status: "matched", session: best } : { status: "not_found" };
+    }
+
+    const best = scoreWithinPool(allMatches);
+    return best ? { status: "matched", session: best } : { status: "not_found" };
+  }
+
+  private findCatalogMatchIn(
+    catalog: Catalog,
+    provider: ProviderId | null,
+    sessionId: string | null,
+    cwd = "",
+    providerProfile?: string | null,
+    providerProfileDir?: string | null,
+  ): CatalogSession | null {
+    const expandedProfileDir =
+      typeof providerProfileDir === "string" && providerProfileDir.trim()
+        ? expandHome(providerProfileDir.trim())
+        : undefined;
+    const res = this.resolveCatalogMatchIn(catalog, provider, sessionId, cwd, providerProfile, expandedProfileDir);
+    return res.status === "matched" ? res.session : null;
+  }
+
+  private findCatalogMatch(
+    provider: ProviderId | null,
+    sessionId: string | null,
+    cwd = "",
+    providerProfile?: string | null,
+  ): CatalogSession | null {
+    if (!this.catalog || !sessionId) return null;
+    return this.findCatalogMatchIn(this.catalog, provider, sessionId, cwd, providerProfile);
   }
 
   private buildCatalogSwarmHint(sessionId: string): SwarmCatalogHint | null {
@@ -1666,6 +3933,8 @@ export class SessionManager {
     includeLiveStatus = false,
   ): Promise<{
     provider: ProviderId | null;
+    providerProfile: string | null;
+    providerProfileDir: string | null;
     sessionId: string | null;
     cwd: string;
     agentRecord: PaseoAgentRecord | null;
@@ -1753,7 +4022,9 @@ export class SessionManager {
     const sessionId = unwrapped && SAFE_SEGMENT.test(unwrapped) ? unwrapped : null;
     const profiles = await this.cachedProviderProfiles(paseo);
     const provider = resolveCanonicalProvider(rawProvider, profiles);
-    return { provider, sessionId, cwd, agentRecord, agentLive };
+    const providerProfile = rawProvider || null;
+    const providerProfileDir = resolveProviderProfileDir(providerProfile, provider, profiles);
+    return { provider, providerProfile, providerProfileDir, sessionId, cwd, agentRecord, agentLive };
   }
 
   private setDirectTargetCache(
@@ -2148,7 +4419,11 @@ export class SessionManager {
   }
 
   private async runAgentTelemetry(input: AgentTelemetryQuery, paseo?: PaseoAgentsApiLike): Promise<AgentTelemetryOutput> {
-    const { provider, sessionId, cwd, agentLive } = await this.resolveAgentTarget(input, paseo, true);
+    const { provider, providerProfile, providerProfileDir, sessionId, cwd, agentLive } = await this.resolveAgentTarget(
+      input,
+      paseo,
+      true,
+    );
 
     if (!sessionId) {
       return {
@@ -2165,8 +4440,12 @@ export class SessionManager {
     }
 
     const roots = await this.cachedRoots();
+    const resolvedProfileDirReal = providerProfileDir ? await this.resolveCanonicalDir(providerProfileDir) : undefined;
+    const catalogMatch = this.catalog
+      ? this.resolveCatalogMatchIn(this.catalog, provider, sessionId, cwd, providerProfile, resolvedProfileDirReal)
+      : null;
     const target =
-      this.findCatalogMatch(provider, sessionId, cwd) ??
+      (catalogMatch?.status === "matched" ? catalogMatch.session : null) ??
       (await this.probeDirectSession(provider, sessionId, cwd, roots));
 
     const effectiveProvider = target?.provider ?? provider;

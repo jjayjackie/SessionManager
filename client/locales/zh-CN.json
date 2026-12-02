@@ -623,19 +623,24 @@
   },
   "agentWidget": {
     "pillTitle": "上下文窗口与会话统计",
+    "pillTitleWithSummary": "上下文窗口与会话统计：{{summary}}",
     "pillFallback": "上下文",
     "swarmPillTitle": "Antigravity /swarm 实时状态",
     "swarmPillFallback": "Swarm",
-    "panelTitle": "上下文与 Swarm",
-    "commandOpenPanel": "打开上下文窗口与 Swarm 面板",
+    "contextPanelTitle": "上下文与统计",
+    "swarmPanelTitle": "Swarm 协作",
+    "commandOpenPanel": "打开上下文窗口与统计侧边栏",
+    "commandOpenSwarmPanel": "打开 Antigravity Swarm 侧边栏",
     "waitingForTranscript": "正在等待该 Agent 生成原生会话遥测数据…",
-    "openPanel": "完整面板",
-    "openSessionManager": "SessionManager",
+    "openFullModal": "展开完整面板",
+    "openSidebar": "打开侧边栏",
+    "switchToSwarm": "切换到 Swarm 侧边栏",
+    "switchToContext": "切换到上下文与统计侧边栏",
     "openSettings": "组件设置",
     "refresh": "刷新",
-    "tabTelemetry": "上下文与统计",
-    "tabSwarm": "Swarm 协作",
-    "tabStatus": "状态与额度",
+    "tabContext": "上下文",
+    "tabStats": "统计",
+    "tabStatusShort": "状态",
     "error": "无法加载 Agent 遥测数据：{{message}}",
     "swarmError": "无法加载 Swarm 状态：{{message}}",
     "untitledAgent": "当前 Agent"
@@ -691,21 +696,64 @@
     "agentWidgetsInfo": "选择在活跃的 Paseo Agent 输入栏上方显示哪些实时遥测胶囊组件。",
     "showAgentContextBar": {
       "label": "显示上下文窗口与会话统计胶囊",
-      "hint": "在 Agent 输入栏上方实时显示上下文占用、Token 总量与参考成本，点击弹出完整遥测卡片。"
+      "hint": "在 Agent 输入栏上方实时显示上下文占用与所选指标，点击弹出快速预览卡片。"
     },
     "showAgentSwarmBadge": {
       "label": "显示 Antigravity /swarm 实时状态胶囊",
       "hint": "当 Antigravity Agent 处于 /swarm 协作时，在输入栏上方显示成员进度、目标与近期留言板动态。"
     },
+    "fullPanelMode": {
+      "label": "完整面板打开方式",
+      "hint": "选择点击浮层右下角 + 按钮时打开完整遥测或 Swarm 面板的方式。",
+      "modal": "会话内弹窗（推荐）",
+      "explorer": "右侧 Explorer 侧边栏"
+    },
+    "pillMetricsTitle": "输入栏胶囊指标",
+    "pillMetricsInfo": "自定义 Agent 输入栏上方「上下文窗口与会话统计胶囊」中显示的实时指标。",
+    "pillPreviewLabel": "实时预览",
+    "pillPreviewHint": "Agent 输入栏上方的胶囊显示效果示例。",
+    "pillPreviewFallbackNote": "所有指标已关闭，将自动回退显示上下文占用量。",
+    "pillPreviewDisabledNote": "请先在上方开启「上下文窗口与会话统计胶囊」以显示这些指标。",
+    "pillPreviewSplitNote": "已自动拆分为多个精简联动胶囊，确保全部已选指标在 Paseo 160px 单胶囊宽度内完整显示不被截断。",
+    "pillShowContextSize": {
+      "label": "上下文占用量",
+      "hint": "显示当前上下文窗口的 Token 占用大小（如 236k 或 236k / 1M）。"
+    },
+    "pillShowSpeed": {
+      "label": "生成速率",
+      "hint": "显示近期输出吞吐速率（如 44 tok/s）。"
+    },
+    "pillShowContextPercent": {
+      "label": "上下文占用百分比",
+      "hint": "显示当前上下文窗口的填充比例（如 24%）。"
+    },
+    "pillShowCost": {
+      "label": "预估会话成本",
+      "hint": "显示当前会话的参考 API 成本估算（如 $1.84）。"
+    },
+    "pillShowCacheHit": {
+      "label": "缓存命中率",
+      "hint": "显示输入 Token 命中提示缓存的比例（如 Hit 96%）。"
+    },
+    "pillShowTotalTokens": {
+      "label": "会话累计 Token",
+      "hint": "显示当前会话全部轮次累计处理的 Token 总量（如 Σ639M）。"
+    },
     "defaultsTitle": "维护",
     "resetDefaultsLabel": "恢复默认设置",
-    "resetDefaultsHint": "重新开启「上下文窗口与会话统计胶囊」与「Antigravity /swarm 实时状态胶囊」。"
+    "resetDefaultsHint": "重新开启两个输入栏胶囊，将指标重置为上下文占用量与生成速率，并恢复会话内弹窗模式。"
   },
   "paseoAgents": {
-    "contextBarToggle": "Agent 输入栏遥测",
     "filterAll": "全部",
     "searchPlaceholder": "搜索 Agent 标题、路径、模型、提供方或 ID",
     "untitled": "未命名 Agent",
+    "noProject": "未设置目录",
+    "sort": {
+      "updated": "最近活动",
+      "created": "创建时间",
+      "name": "名称",
+      "state": "状态"
+    },
     "state": {
       "needs_input": "待输入",
       "running": "运行中",
@@ -715,13 +763,15 @@
       "doneError": "异常",
       "archived": "归档"
     },
+    "linkedSubagents_other": "+{{count}} 子代理",
     "pendingPermissions_other": "{{count}} 项待确认",
     "backgroundTasks_other": "{{count}} 个后台任务",
-    "archivedBarSummary_other": "当前主机共有 {{count}} 个已归档 Agent",
     "selectAllArchived": "全选归档",
+    "deselectAllArchived": "取消全选归档",
+    "selectPageArchived": "全选本页归档",
+    "selectedArchived_other": "已选 {{count}} 项归档",
     "deleteSelected": "永久删除已选归档",
     "deleteSelectedCount": "永久删除已选 ({{count}})",
-    "purgeAllArchived": "清空全部归档 ({{count}})",
     "emptyFiltered": "没有符合当前筛选条件的 Paseo Agent。",
     "emptyHost": "当前主机没有找到 Paseo Agent。",
     "loadError": "无法加载 Paseo Agent 列表：{{message}}",
@@ -732,7 +782,19 @@
       "archive": "归档",
       "unarchive": "取消归档",
       "deletePermanent": "永久删除",
-      "inspectSession": "查看原生会话"
+      "viewSession": "查看会话"
+    },
+    "detail": {
+      "title": "Agent 详情",
+      "placeholder": "选择一个 Agent 查看详情与操作",
+      "metaTitle": "Agent 信息",
+      "agentId": "Agent ID",
+      "provider": "提供方",
+      "model": "模型",
+      "createdAt": "创建时间",
+      "archivedAt": "归档时间",
+      "linkedSessionTitle": "关联原生会话",
+      "linkedTreeCount_other": "{{count}} 个关联原生会话"
     },
     "toast": {
       "stop": "已请求停止该 Agent。",
@@ -751,6 +813,16 @@
       "partSkipped": "跳过 {{count}} 个",
       "partDeferred": "延后 {{count}} 个",
       "partFailed": "失败 {{count}} 个",
+      "sessionSummary": "原生会话：{{summary}}。",
+      "sessionsTrashed_other": "{{count}} 个已移入回收站",
+      "sessionsBlocked_other": "{{count}} 个活跃受保护",
+      "sessionsFailed_other": "{{count}} 个清理失败",
+      "sessionsNotFound_other": "{{count}} 个未在磁盘找到",
+      "sessionsInvalidId_other": "{{count}} 个会话 ID 无效",
+      "sessionsPlanChanged_other": "{{count}} 个已跳过（预览后出现新关联会话）",
+      "sessionsAmbiguousRoot_other": "{{count}} 个已保留（根目录不唯一）",
+      "sessionsPartialTrash": "部分文件已移入回收站",
+      "sessionsTimeout": "清理因超时预算延后",
       "deleteFailed": "无法删除归档 Agent。"
     },
     "deleteReason": {
@@ -768,6 +840,17 @@
       "summary_other": "将从当前主机永久删除 {{count}} 个已归档的 Paseo Agent，此操作无法撤销。",
       "allPruned": "快照中的归档 Agent 均已不再符合删除条件（已取消归档、状态变更或已被移除）。",
       "prunedNotice_other": "对话框打开后有 {{count}} 个 Agent 状态发生变化，已自动排除。",
+      "deleteSessionsLabel": "同时清理关联的原生会话（主代理、子代理与蜂群，移入回收站）",
+      "deleteSessionsHint": "将匹配的 Claude Code、Codex 或 Antigravity 原生会话（含子代理与蜂群成员）移入回收站，可随时在「回收站」恢复。",
+      "previewLoading": "正在扫描关联的原生会话与子代理…",
+      "previewError": "无法校验关联原生会话：{{message}}。请重试预览，或取消勾选会话清理以仅删除 Paseo Agent 记录。",
+      "noLinkedSessions": "未在磁盘发现关联的原生会话，仅会删除 Paseo Agent 记录。",
+      "ambiguousRootNotice_other": "{{count}} 个 Agent 在多个数据根目录存在同名会话，为安全起见将保留其原生会话。",
+      "ambiguousBadge": "多目录冲突",
+      "linkedTreeSummary": "包含 {{sessions}} 个关联原生会话（含 {{subagents}} 个子代理 / Swarm 成员），将移入回收站，可随时恢复。",
+      "linkedSessionsSummary_other": "包含 {{count}} 个关联原生会话，将移入回收站，可随时恢复。",
+      "linkedSwarms_other": "{{count}} 个蜂群协作树",
+      "cascadeNote": "Paseo Agent 记录及时间线将被永久删除；关联的 Claude Code / Codex / Antigravity 原生会话树将安全移入回收站（正在运行的进程受保护不会被清理）。",
       "concurrencyNote": "每个归档 Agent 在永久删除前都会按精确 ID 进行实时复核；删除进行期间请勿在其他窗口取消归档或启动这些 Agent。",
       "progress": "正在删除 {{completed}} / {{total}} 个 Agent（第 {{batch}}/{{batches}} 批）…",
       "transcriptNote": "此操作将永久删除 Paseo Agent 记录及时间线存储，不会删除磁盘上的 Claude Code / Codex / Antigravity 原生会话记录文件（可在「会话」标签页中管理）。",

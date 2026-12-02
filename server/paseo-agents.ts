@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,15 +10,21 @@ import {
   type PaseoAgentControlInput,
   type PaseoAgentControlOutput,
   type PaseoAgentDeleteOutcome,
+  type PaseoAgentDeletePreviewEntry,
   type PaseoAgentDeleteReason,
   type PaseoAgentDeleteResult,
   type PaseoAgentDeleteTarget,
   type PaseoAgentItem,
+  type PaseoAgentSessionCleanup,
+  type PaseoAgentSessionOutcome,
   type PaseoAgentStatus,
   type PaseoAgentsDeleteInput,
   type PaseoAgentsDeleteOutput,
+  type PaseoAgentsDeleteStatusOutput,
   type PaseoAgentsListOutput,
   type PaseoAgentsListQuery,
+  type PaseoAgentsPreviewDeleteInput,
+  type PaseoAgentsPreviewDeleteOutput,
   type PaseoAttentionReason,
 } from "../shared/agents-schema";
 import type { ProviderId } from "../shared/schema";
@@ -25,11 +32,12 @@ import {
   extractProviderProfiles,
   readPaseoProviderProfiles,
   resolveCanonicalProvider,
+  resolveProviderProfileDir,
   unwrapNativeSessionId,
   type ProviderProfileEntry,
 } from "./live";
 import { paseoHome } from "./roots";
-import { SAFE_SEGMENT } from "./safety";
+import { mapConcurrent, SAFE_SEGMENT } from "./safety";
 
 /**
  * Paseo 5-state Agent management service.
@@ -59,9 +67,16 @@ import { SAFE_SEGMENT } from "./safety";
 const LIST_PAGE_LIMIT = 200;
 const MAX_LIST_PAGES = 50;
 const DEFAULT_RPC_BUDGET_MS = 18_000;
+const AGENT_DELETE_PHASE_BUDGET_MS = 6_000;
+const POST_DELETE_VERIFY_SLICE_MS = 2_000;
 const MIN_TARGET_BUDGET_FLOOR_MS = 1_500;
 const MAX_CLI_DELETE_TIMEOUT_MS = 8_000;
 const DEFAULT_CLI_TIMEOUT_MS = 10_000;
+const MAX_DELETE_OPERATIONS = 64;
+const DELETE_OPERATION_TTL_MS = 10 * 60_000;
+const MAX_PREVIEW_TOKENS = 64;
+const PREVIEW_TOKEN_TTL_MS = 15 * 60_000;
+const PREVIEW_TOKEN_MAX_LIFETIME_MS = 30 * 60_000;
 const HOST_MODULES = [
   "@getpaseo/client/internal/daemon-client",
   "@getpaseo/server/daemon-control",
@@ -127,20 +142,78 @@ export interface CliCommandResult {
   stderr: string;
 }
 
+export interface SessionLookupResult {
+  sessionKey: string;
+  provider: ProviderId;
+  linkedSessionCount?: number;
+  linkedSubagentCount?: number;
+  hasSwarm?: boolean;
+}
+
 export type SessionLookupFn = (
   provider: ProviderId | null,
   sessionId: string | null,
   cwd: string,
-) => { sessionKey: string; provider: ProviderId } | null;
+  providerProfile?: string | null,
+  providerProfileDir?: string | null,
+) => SessionLookupResult | null | Promise<SessionLookupResult | null>;
+
+export interface DeleteSessionTreeRequest {
+  provider: ProviderId;
+  providerProfile?: string;
+  providerProfileDir?: string;
+  sessionId: string;
+  cwd?: string;
+  excludePaseoAgentId?: string;
+  /** Exact catalog root key confirmed during preview (`null` = preview confirmed no root; `undefined` = legacy resolution). */
+  expectedRootKey?: string | null;
+  deadlineMs?: number;
+}
+
+export interface PreviewSessionTreeRequest {
+  agentId: string;
+  provider: ProviderId;
+  providerProfile?: string;
+  providerProfileDir?: string;
+  sessionId: string;
+  cwd?: string;
+}
+
+export type PreviewSessionTreesFn = (
+  targets: readonly PreviewSessionTreeRequest[],
+) => Promise<PaseoAgentsPreviewDeleteOutput>;
+
+export interface DeleteSessionTreesBatchResult {
+  results: PaseoAgentSessionCleanup[];
+  deletedSessionsCount: number;
+  blockedSessionsCount: number;
+  failedSessionsCount: number;
+  sessionOutcomes?: Record<string, PaseoAgentSessionOutcome>;
+}
+
+export type DeleteSessionTreeFn = (input: DeleteSessionTreeRequest) => Promise<PaseoAgentSessionCleanup>;
+
+export type DeleteSessionTreesBatchFn = (
+  targets: readonly DeleteSessionTreeRequest[],
+  options?: { deadlineMs?: number; expectedSessionKeys?: readonly string[]; cleanupBatchGroupId?: string },
+) => Promise<PaseoAgentSessionCleanup[] | DeleteSessionTreesBatchResult>;
 
 export interface PaseoAgentServiceOptions {
   paseoHome?: string;
   now?: () => number;
   deleteBudgetMs?: number;
   minTargetBudgetFloorMs?: number;
+  agentPhaseBudgetMs?: number;
   lookupSession?: SessionLookupFn;
+  previewSessionTrees?: PreviewSessionTreesFn;
+  deleteSessionTree?: DeleteSessionTreeFn;
+  deleteSessionTrees?: DeleteSessionTreesBatchFn;
   connectDaemon?: (connectTimeoutMs?: number) => Promise<HostDaemonClient | null>;
-  runCli?: (args: string[], timeoutMs?: number) => Promise<CliCommandResult | void>;
+  runCli?: (
+    args: string[],
+    timeoutMs?: number,
+    beforePathRetry?: () => Promise<boolean>,
+  ) => Promise<CliCommandResult | void>;
 }
 
 export class BudgetTimeoutError extends Error {
@@ -149,6 +222,17 @@ export class BudgetTimeoutError extends Error {
     super(message);
     this.name = "BudgetTimeoutError";
     this.preDispatch = preDispatch;
+  }
+}
+
+export class CliRetryAbortedError extends Error {
+  readonly reason: PaseoAgentDeleteReason;
+  readonly outcome: "skipped" | "failed";
+  constructor(reason: PaseoAgentDeleteReason, message: string, outcome: "skipped" | "failed" = "skipped") {
+    super(message);
+    this.name = "CliRetryAbortedError";
+    this.reason = reason;
+    this.outcome = outcome;
   }
 }
 
@@ -423,6 +507,8 @@ export interface RunPaseoCliOptions {
   now?: () => number;
   resolveCliBin?: () => string | null;
   exec?: (command: string, args: string[], options: { env: NodeJS.ProcessEnv; timeout: number }) => Promise<CliCommandResult>;
+  /** Invoked ONLY after a pre-dispatch spawn error on the bundled bin, immediately before PATH retry. */
+  beforePathRetry?: () => Promise<boolean>;
 }
 
 function defaultResolveHostCliBin(): string | null {
@@ -478,6 +564,16 @@ export async function runPaseoCli(
       // NEVER re-dispatch after subprocess launch (e.g. timeout or nonzero exit); fall back to PATH ONLY on pre-dispatch spawn error!
       if (!isPreDispatchSpawnError(error)) {
         throw error;
+      }
+      const remainingBeforeRevalidate = deadlineMs - now();
+      if (remainingBeforeRevalidate < 1_000) {
+        throw new BudgetTimeoutError("Insufficient budget for CLI PATH fallback after pre-dispatch spawn error", true);
+      }
+      if (opts.beforePathRetry) {
+        const allowed = await opts.beforePathRetry();
+        if (!allowed) {
+          throw new CliRetryAbortedError("conflict", "Agent eligibility changed before CLI PATH retry");
+        }
       }
       const remainingMs = deadlineMs - now();
       if (remainingMs < 1_000) {
@@ -545,25 +641,153 @@ function normalizeDeleteTargets(input: PaseoAgentsDeleteInput): PaseoAgentDelete
   return targets;
 }
 
+function normalizeExpectedRootKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function computeDeleteOperationFingerprint(input: PaseoAgentsDeleteInput): string {
+  const targets = normalizeDeleteTargets(input)
+    .map((target) => `${target.id}\0${target.expectedArchivedAt}`)
+    .sort();
+  const expectedSessionKeys =
+    input.expectedSessionKeys !== undefined ? [...new Set(input.expectedSessionKeys)].sort() : null;
+  const expectedRootKeysByAgent =
+    input.expectedRootKeysByAgent !== undefined
+      ? Object.keys(input.expectedRootKeysByAgent)
+          .sort()
+          .map((agentId) => [agentId, normalizeExpectedRootKey(input.expectedRootKeysByAgent![agentId])] as const)
+      : null;
+  const previewTokens =
+    input.previewTokens !== undefined
+      ? [...new Set(input.previewTokens.map((token) => token.trim()).filter(Boolean))].sort()
+      : null;
+  const cleanupBatchGroupId =
+    typeof input.cleanupBatchGroupId === "string" && input.cleanupBatchGroupId.trim().length > 0
+      ? input.cleanupBatchGroupId.trim()
+      : null;
+  return JSON.stringify({
+    targets,
+    deleteSessions: input.deleteSessions === true,
+    expectedSessionKeys,
+    expectedRootKeysByAgent,
+    previewTokens,
+    cleanupBatchGroupId,
+  });
+}
+
+function emptySessionCleanup(skippedReason: string | null = null): PaseoAgentSessionCleanup {
+  return {
+    matchedCount: 0,
+    deletedCount: 0,
+    embeddedCount: 0,
+    blockedCount: 0,
+    failedCount: 0,
+    trashedAny: false,
+    partialTrash: false,
+    timedOut: skippedReason === "timeout_budget",
+    planChangedCount: 0,
+    ambiguousRoot: skippedReason === "ambiguous_root",
+    notFound: skippedReason === "not_found",
+    invalidSessionId: skippedReason === "invalid_session_id",
+    skippedReason,
+    resolvedSessionKey: null,
+    resolvedSessionKeys: [],
+  };
+}
+
+interface CapturedSessionTarget {
+  resolvedProvider: ProviderId | null;
+  providerProfile: string | null;
+  providerProfileDir: string | null;
+  sessionId: string | null;
+  cwd: string;
+}
+
+type DeleteOperationEntry =
+  | { status: "running"; fingerprint: string; promise: Promise<PaseoAgentsDeleteOutput>; startedAt: number }
+  | { status: "completed"; fingerprint: string; result: PaseoAgentsDeleteOutput; completedAt: number };
+
+interface StoredDeletePreview {
+  createdAt: number;
+  lastUsedAt: number;
+  treesByRootKey: Map<string, readonly string[]>;
+  expectedRootByAgent: Map<string, string | null>;
+  allSessionKeys: readonly string[];
+}
+
 export class PaseoAgentService {
   private readonly home: string;
   private readonly now: () => number;
   private readonly deleteBudgetMs: number;
   private readonly minTargetBudgetFloorMs: number;
+  private readonly agentPhaseBudgetMs?: number;
   private readonly lookupSession?: SessionLookupFn;
+  private readonly previewSessionTrees?: PreviewSessionTreesFn;
+  private readonly deleteSessionTree?: DeleteSessionTreeFn;
+  private readonly deleteSessionTrees?: DeleteSessionTreesBatchFn;
   private readonly connectDaemon: (connectTimeoutMs?: number) => Promise<HostDaemonClient | null>;
-  private readonly runCli: (args: string[], timeoutMs?: number) => Promise<CliCommandResult>;
+  private readonly runCli: (
+    args: string[],
+    timeoutMs?: number,
+    beforePathRetry?: () => Promise<boolean>,
+  ) => Promise<CliCommandResult>;
+  private readonly deleteOperations = new Map<string, DeleteOperationEntry>();
+  private readonly activeAnonymousOps = new Set<symbol>();
+  private readonly previewTokens = new Map<string, StoredDeletePreview>();
 
   constructor(options: PaseoAgentServiceOptions = {}) {
     this.home = options.paseoHome ?? paseoHome();
     this.now = options.now ?? Date.now;
     this.minTargetBudgetFloorMs = Math.max(25, options.minTargetBudgetFloorMs ?? MIN_TARGET_BUDGET_FLOOR_MS);
     this.deleteBudgetMs = Math.max(this.minTargetBudgetFloorMs, options.deleteBudgetMs ?? DEFAULT_RPC_BUDGET_MS);
+    this.agentPhaseBudgetMs =
+      options.agentPhaseBudgetMs !== undefined
+        ? Math.max(this.minTargetBudgetFloorMs, options.agentPhaseBudgetMs)
+        : undefined;
     this.lookupSession = options.lookupSession;
+    this.previewSessionTrees = options.previewSessionTrees;
+    this.deleteSessionTree = options.deleteSessionTree;
+    this.deleteSessionTrees = options.deleteSessionTrees;
     this.connectDaemon = options.connectDaemon ?? ((timeoutMs) => connectHostDaemon(this.home, undefined, timeoutMs));
     this.runCli = options.runCli
-      ? async (args, timeoutMs) => (await options.runCli!(args, timeoutMs)) ?? { stdout: "", stderr: "" }
-      : (args, timeoutMs) => runPaseoCli(args, { homeOverride: this.home, timeoutMs, now: this.now });
+      ? async (args, timeoutMs, beforePathRetry) =>
+          (await options.runCli!(args, timeoutMs, beforePathRetry)) ?? { stdout: "", stderr: "" }
+      : (args, timeoutMs, beforePathRetry) =>
+          runPaseoCli(args, { homeOverride: this.home, timeoutMs, now: this.now, beforePathRetry });
+  }
+
+  private async resolveSnapshotSessionTarget(
+    agent: PaseoAgentSnapshotLike,
+    profiles: Readonly<Record<string, ProviderProfileEntry>>,
+  ): Promise<CapturedSessionTarget> {
+    const sessionId =
+      unwrapNativeSessionId(agent.persistence?.sessionId) ||
+      unwrapNativeSessionId(agent.persistence?.nativeHandle) ||
+      unwrapNativeSessionId(agent.runtimeInfo?.sessionId) ||
+      null;
+    const providerProfile =
+      (typeof agent.provider === "string" && agent.provider.trim()) ||
+      (typeof agent.persistence?.provider === "string" && agent.persistence.provider.trim()) ||
+      (typeof agent.runtimeInfo?.provider === "string" && agent.runtimeInfo.provider.trim()) ||
+      null;
+    let resolvedProvider = resolveCanonicalProvider(agent.provider, profiles);
+    if (!resolvedProvider && agent.persistence?.provider) {
+      resolvedProvider = resolveCanonicalProvider(agent.persistence.provider, profiles);
+    }
+    if (!resolvedProvider && agent.runtimeInfo?.provider) {
+      resolvedProvider = resolveCanonicalProvider(agent.runtimeInfo.provider, profiles);
+    }
+    let providerProfileDir = resolveProviderProfileDir(providerProfile, resolvedProvider, profiles);
+    if (!resolvedProvider && sessionId) {
+      const matched = await this.lookupSession?.(null, sessionId, agent.cwd, providerProfile, providerProfileDir);
+      resolvedProvider = matched?.provider ?? null;
+      if (resolvedProvider && !providerProfileDir) {
+        providerProfileDir = resolveProviderProfileDir(providerProfile, resolvedProvider, profiles);
+      }
+    }
+    return { resolvedProvider, providerProfile, providerProfileDir, sessionId, cwd: agent.cwd };
   }
 
   private async loadProfiles(paseo: PaseoAgentsApiLike): Promise<Record<string, ProviderProfileEntry>> {
@@ -594,13 +818,17 @@ export class PaseoAgentService {
       archived: 0,
     };
 
-    const items: PaseoAgentItem[] = [];
-    for (const agent of snapshots) {
-      if (!query.includeBackground && agent.background === true) continue;
+    const visibleSnapshots = snapshots.filter((agent) => query.includeBackground || agent.background !== true);
+    const items: PaseoAgentItem[] = await mapConcurrent(visibleSnapshots, 16, async (agent) => {
       const sessionId =
         unwrapNativeSessionId(agent.persistence?.sessionId) ||
         unwrapNativeSessionId(agent.persistence?.nativeHandle) ||
         unwrapNativeSessionId(agent.runtimeInfo?.sessionId) ||
+        null;
+      const providerProfile =
+        (typeof agent.provider === "string" && agent.provider.trim()) ||
+        (typeof agent.persistence?.provider === "string" && agent.persistence.provider.trim()) ||
+        (typeof agent.runtimeInfo?.provider === "string" && agent.runtimeInfo.provider.trim()) ||
         null;
       let resolvedProvider = resolveCanonicalProvider(agent.provider, profiles);
       if (!resolvedProvider && agent.persistence?.provider) {
@@ -609,14 +837,17 @@ export class PaseoAgentService {
       if (!resolvedProvider && agent.runtimeInfo?.provider) {
         resolvedProvider = resolveCanonicalProvider(agent.runtimeInfo.provider, profiles);
       }
-      const matchedSession = sessionId ? this.lookupSession?.(resolvedProvider, sessionId, agent.cwd) ?? null : null;
+      const providerProfileDir = resolveProviderProfileDir(providerProfile, resolvedProvider, profiles);
+      const matchedSession = sessionId
+        ? (await this.lookupSession?.(resolvedProvider, sessionId, agent.cwd, providerProfile, providerProfileDir)) ?? null
+        : null;
       if (!resolvedProvider && matchedSession) resolvedProvider = matchedSession.provider;
 
       const bucket = derivePaseoAgentBucket(agent);
       counts.total += 1;
       counts[bucket] += 1;
 
-      items.push({
+      return {
         id: agent.id,
         workspaceId: agent.workspaceId ?? null,
         title: agent.title ?? null,
@@ -637,10 +868,13 @@ export class PaseoAgentService {
         archivedAt: agent.archivedAt ?? null,
         sessionId,
         sessionKey: matchedSession?.sessionKey ?? null,
+        linkedSessionCount: matchedSession ? (matchedSession.linkedSessionCount ?? 1) : 0,
+        linkedSubagentCount: matchedSession?.linkedSubagentCount ?? 0,
+        hasSwarm: matchedSession?.hasSwarm ?? false,
         labels: agent.labels ? { ...agent.labels } : {},
         background: agent.background === true,
-      });
-    }
+      };
+    });
 
     items.sort((a, b) => {
       const rankDiff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket];
@@ -730,29 +964,480 @@ export class PaseoAgentService {
     }
   }
 
+  private prunePreviewTokens(): void {
+    const currentNow = this.now();
+    for (const [token, entry] of this.previewTokens) {
+      if (
+        currentNow - entry.lastUsedAt > PREVIEW_TOKEN_TTL_MS ||
+        currentNow - entry.createdAt > PREVIEW_TOKEN_MAX_LIFETIME_MS
+      ) {
+        this.previewTokens.delete(token);
+      }
+    }
+    while (this.previewTokens.size > MAX_PREVIEW_TOKENS) {
+      const oldest = this.previewTokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.previewTokens.delete(oldest);
+    }
+  }
+
+  private storePreviewToken(
+    uniqueAgentIds: readonly string[],
+    byAgent: Readonly<Record<string, PaseoAgentDeletePreviewEntry>>,
+    treesByRootKey: Readonly<Record<string, readonly string[]>>,
+    allSessionKeys: readonly string[],
+  ): string {
+    this.prunePreviewTokens();
+    while (this.previewTokens.size >= MAX_PREVIEW_TOKENS) {
+      const oldest = this.previewTokens.keys().next().value;
+      if (oldest === undefined) break;
+      this.previewTokens.delete(oldest);
+    }
+    const expectedRootByAgent = new Map<string, string | null>();
+    for (const agentId of uniqueAgentIds) {
+      const entry = Object.prototype.hasOwnProperty.call(byAgent, agentId) ? byAgent[agentId] : undefined;
+      expectedRootByAgent.set(agentId, normalizeExpectedRootKey(entry?.rootSessionKey));
+    }
+    const treesMap = new Map<string, readonly string[]>();
+    for (const rootKey of Object.keys(treesByRootKey)) {
+      treesMap.set(rootKey, [...treesByRootKey[rootKey]]);
+    }
+    const currentNow = this.now();
+    const token = `sm-preview-${randomUUID()}`;
+    this.previewTokens.set(token, {
+      createdAt: currentNow,
+      lastUsedAt: currentNow,
+      treesByRootKey: treesMap,
+      expectedRootByAgent,
+      allSessionKeys: [...allSessionKeys],
+    });
+    return token;
+  }
+
+  private resolvePreviewTokens(tokens: readonly string[]): {
+    treesByRootKey: Map<string, readonly string[]>;
+    expectedRootByAgent: Map<string, string | null>;
+    missingToken: boolean;
+  } {
+    this.prunePreviewTokens();
+    const currentNow = this.now();
+    const treesByRootKey = new Map<string, readonly string[]>();
+    const expectedRootByAgent = new Map<string, string | null>();
+    for (const raw of tokens) {
+      const token = raw.trim();
+      const stored = token ? this.previewTokens.get(token) : undefined;
+      if (!stored) {
+        return { treesByRootKey, expectedRootByAgent, missingToken: true };
+      }
+      // Sliding TTL refresh + LRU recency bump on valid chunk use (capped by PREVIEW_TOKEN_MAX_LIFETIME_MS).
+      stored.lastUsedAt = currentNow;
+      this.previewTokens.delete(token);
+      this.previewTokens.set(token, stored);
+      for (const [rootKey, keys] of stored.treesByRootKey) {
+        treesByRootKey.set(rootKey, keys);
+      }
+      for (const [agentId, rootKey] of stored.expectedRootByAgent) {
+        expectedRootByAgent.set(agentId, rootKey);
+      }
+    }
+    return { treesByRootKey, expectedRootByAgent, missingToken: false };
+  }
+
+  /**
+   * Computes a fresh, server-deduplicated native session deletion preview plan for the selected
+   * archived Paseo agents (`paseoAgentsPreviewDeleteRpc`), storing the plan behind an opaque
+   * `previewToken` and returning deduplicated `treesByRootKey` + exact unique counts.
+   */
+  async previewDeleteArchived(
+    paseo: PaseoAgentsApiLike,
+    input: PaseoAgentsPreviewDeleteInput,
+  ): Promise<PaseoAgentsPreviewDeleteOutput> {
+    const uniqueAgentIds = [...new Set((input.agentIds ?? []).map((id) => id.trim()).filter(Boolean))].slice(0, 500);
+    if (uniqueAgentIds.length === 0) {
+      return {
+        uniqueSessionsCount: 0,
+        uniqueSubagentCount: 0,
+        swarmCount: 0,
+        sessionKeys: [],
+        rootSessionKeys: [],
+        subagentSessionKeys: [],
+        swarmIds: [],
+        treesByRootKey: {},
+        byAgent: {},
+      };
+    }
+
+    // Do NOT swallow daemon/refresh failures here: propagate errors so callers show a retry state
+    // instead of displaying fake zero linked-session counts. Missing agents return `null` normally.
+    const [profiles, snapshots] = await Promise.all([
+      this.loadProfiles(paseo),
+      mapConcurrent(uniqueAgentIds, 16, (agentId) => fetchSingleLiveAgent(null, paseo, agentId)),
+    ]);
+
+    const byAgent: Record<string, PaseoAgentDeletePreviewEntry> = {};
+    const previewRequests: PreviewSessionTreeRequest[] = [];
+
+    for (let i = 0; i < uniqueAgentIds.length; i += 1) {
+      const agentId = uniqueAgentIds[i];
+      const snapshot = snapshots[i];
+      const zeroEntry: PaseoAgentDeletePreviewEntry = {
+        linkedSessionCount: 0,
+        linkedSubagentCount: 0,
+        hasSwarm: false,
+        ambiguousRoot: false,
+        rootSessionKey: null,
+      };
+      if (!snapshot || snapshot.id !== agentId || !snapshot.archivedAt) {
+        byAgent[agentId] = zeroEntry;
+        continue;
+      }
+      const captured = await this.resolveSnapshotSessionTarget(snapshot, profiles);
+      if (!captured.resolvedProvider || !captured.sessionId || !SAFE_SEGMENT.test(captured.sessionId)) {
+        byAgent[agentId] = zeroEntry;
+        continue;
+      }
+      byAgent[agentId] = zeroEntry;
+      previewRequests.push({
+        agentId,
+        provider: captured.resolvedProvider,
+        ...(captured.providerProfile ? { providerProfile: captured.providerProfile } : {}),
+        ...(captured.providerProfileDir ? { providerProfileDir: captured.providerProfileDir } : {}),
+        sessionId: captured.sessionId,
+        cwd: captured.cwd,
+      });
+    }
+
+    if (previewRequests.length === 0) {
+      const previewToken = this.storePreviewToken(uniqueAgentIds, byAgent, {}, []);
+      return {
+        uniqueSessionsCount: 0,
+        uniqueSubagentCount: 0,
+        swarmCount: 0,
+        sessionKeys: [],
+        rootSessionKeys: [],
+        subagentSessionKeys: [],
+        swarmIds: [],
+        treesByRootKey: {},
+        previewToken,
+        byAgent,
+      };
+    }
+
+    if (this.previewSessionTrees) {
+      const plan = await this.previewSessionTrees(previewRequests);
+      const mergedByAgent = { ...byAgent, ...plan.byAgent };
+      const treesByRootKey = plan.treesByRootKey ?? {};
+      const previewToken = this.storePreviewToken(uniqueAgentIds, mergedByAgent, treesByRootKey, plan.sessionKeys);
+      return {
+        uniqueSessionsCount: plan.uniqueSessionsCount,
+        uniqueSubagentCount: plan.uniqueSubagentCount,
+        swarmCount: plan.swarmCount,
+        sessionKeys: plan.sessionKeys,
+        rootSessionKeys: plan.rootSessionKeys ?? [],
+        subagentSessionKeys: plan.subagentSessionKeys ?? [],
+        swarmIds: plan.swarmIds ?? [],
+        treesByRootKey,
+        previewToken,
+        byAgent: mergedByAgent,
+      };
+    }
+
+    // Fallback when only `lookupSession` is wired (e.g. legacy unit tests).
+    const seenKeys = new Set<string>();
+    const seenSwarmIds = new Set<string>();
+    const treesByRootKey: Record<string, string[]> = {};
+    let uniqueSessionsCount = 0;
+    let uniqueSubagentCount = 0;
+    let swarmCount = 0;
+    for (const req of previewRequests) {
+      const matched = await this.lookupSession?.(
+        req.provider,
+        req.sessionId,
+        req.cwd ?? "",
+        req.providerProfile,
+        req.providerProfileDir,
+      );
+      if (!matched) continue;
+      const linkedSessionCount = matched.linkedSessionCount ?? 1;
+      const linkedSubagentCount = matched.linkedSubagentCount ?? Math.max(0, linkedSessionCount - 1);
+      const hasSwarm = matched.hasSwarm ?? false;
+      byAgent[req.agentId] = {
+        linkedSessionCount,
+        linkedSubagentCount,
+        hasSwarm,
+        ambiguousRoot: false,
+        rootSessionKey: matched.sessionKey,
+      };
+      if (!seenKeys.has(matched.sessionKey)) {
+        seenKeys.add(matched.sessionKey);
+        treesByRootKey[matched.sessionKey] = [matched.sessionKey];
+        uniqueSessionsCount += linkedSessionCount;
+        uniqueSubagentCount += linkedSubagentCount;
+        if (hasSwarm) {
+          swarmCount += 1;
+          seenSwarmIds.add(matched.sessionKey);
+        }
+      }
+    }
+    const sortedKeys = [...seenKeys].sort();
+    const previewToken = this.storePreviewToken(uniqueAgentIds, byAgent, treesByRootKey, sortedKeys);
+    return {
+      uniqueSessionsCount,
+      uniqueSubagentCount,
+      swarmCount,
+      sessionKeys: sortedKeys,
+      rootSessionKeys: sortedKeys,
+      subagentSessionKeys: [],
+      swarmIds: [...seenSwarmIds].sort(),
+      treesByRootKey,
+      previewToken,
+      byAgent,
+    };
+  }
+
+  private activeOperationCount(): number {
+    return this.deleteOperations.size + this.activeAnonymousOps.size;
+  }
+
+  private pruneDeleteOperations(): void {
+    const currentNow = this.now();
+    for (const [key, entry] of this.deleteOperations) {
+      if (entry.status === "completed" && currentNow - entry.completedAt > DELETE_OPERATION_TTL_MS) {
+        this.deleteOperations.delete(key);
+      }
+    }
+    if (this.activeOperationCount() <= MAX_DELETE_OPERATIONS) return;
+    // Evict oldest completed operations first; retain running entries until they settle.
+    for (const [key, entry] of this.deleteOperations) {
+      if (this.activeOperationCount() <= MAX_DELETE_OPERATIONS) break;
+      if (entry.status === "completed") {
+        this.deleteOperations.delete(key);
+      }
+    }
+  }
+
+  private reserveOperationCapacity(): void {
+    this.pruneDeleteOperations();
+    if (this.activeOperationCount() < MAX_DELETE_OPERATIONS) return;
+    // Evict oldest completed entries first; if all 64 slots are actively running, reject cleanly!
+    for (const [key, entry] of this.deleteOperations) {
+      if (this.activeOperationCount() < MAX_DELETE_OPERATIONS) break;
+      if (entry.status === "completed") {
+        this.deleteOperations.delete(key);
+      }
+    }
+    if (this.activeOperationCount() >= MAX_DELETE_OPERATIONS) {
+      throw new Error("Too many concurrent delete operations in progress; please retry shortly");
+    }
+  }
+
+  /**
+   * Returns durable recovery status (`"running" | "completed" | "not_found"`) for a prior
+   * `deleteArchived` invocation keyed by client-supplied `operationId`.
+   */
+  getDeleteOperationStatus(operationId: string): PaseoAgentsDeleteStatusOutput {
+    this.pruneDeleteOperations();
+    const key = operationId.trim();
+    if (!key) {
+      return { operationId, status: "not_found" };
+    }
+    const entry = this.deleteOperations.get(key);
+    if (!entry) {
+      return { operationId: key, status: "not_found" };
+    }
+    if (entry.status === "running") {
+      return { operationId: key, status: "running" };
+    }
+    return { operationId: key, status: "completed", result: entry.result };
+  }
+
   /**
    * Permanently deletes ONLY verified archived Paseo agents via host daemon `deleteAgent(id)`
    * (with `paseo agent delete <id> --json` fallback). Never touches `~/.paseo/agents/<workspace>/<id>.json` directly.
    *
-   * Enforces an 18 s server-side RPC deadline (deferring remaining targets with `outcome: "deferred"`,
-   * `reason: "timeout_budget"` before Paseo's 30 s plugin RPC timeout), validates exact agent IDs,
-   * re-verifies each target immediately before deleting, and verifies post-delete absence.
+   * Enforces an explicit 6 s agent-phase cutoff (deferring remaining archived targets cleanly) and
+   * a strict 18 s total cleanup admission cutoff (leaving 12 s headroom inside Paseo's 30 s RPC timeout),
+   * routes both named `operationId` and anonymous delete calls through the exact same 64-op active
+   * capacity cap (using private Symbol tokens for anonymous slots), re-verifies each target immediately
+   * before dispatch with zero intervening async I/O, and verifies post-delete absence within a bounded slice.
    */
   async deleteArchived(
     paseo: PaseoAgentsApiLike,
     input: PaseoAgentsDeleteInput,
   ): Promise<PaseoAgentsDeleteOutput> {
+    const operationId =
+      typeof input.operationId === "string" && input.operationId.trim().length > 0
+        ? input.operationId.trim()
+        : undefined;
+    if (!operationId) {
+      // Route ID-less delete requests through the exact same 64-op concurrent capacity cap using
+      // private Symbol tokens so anonymous slots never collide with public IDs like `"__anon_1"`,
+      // and release the ephemeral slot immediately on settlement.
+      this.reserveOperationCapacity();
+      const token = Symbol("anon-delete-op");
+      this.activeAnonymousOps.add(token);
+      return this.executeDeleteArchived(paseo, input, undefined).finally(() => {
+        this.activeAnonymousOps.delete(token);
+      });
+    }
+    const fingerprint = computeDeleteOperationFingerprint(input);
+    this.pruneDeleteOperations();
+    const existing = this.deleteOperations.get(operationId);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        throw new Error(`Operation ID "${operationId}" is already bound to a different delete request`);
+      }
+      return existing.status === "running" ? existing.promise : existing.result;
+    }
+    this.reserveOperationCapacity();
+    const tracked = this.executeDeleteArchived(paseo, input, operationId).then(
+      (result) => {
+        this.deleteOperations.set(operationId, {
+          status: "completed",
+          fingerprint,
+          result,
+          completedAt: this.now(),
+        });
+        this.pruneDeleteOperations();
+        return result;
+      },
+      (error) => {
+        this.deleteOperations.delete(operationId);
+        throw error;
+      },
+    );
+    this.deleteOperations.set(operationId, {
+      status: "running",
+      fingerprint,
+      promise: tracked,
+      startedAt: this.now(),
+    });
+    return tracked;
+  }
+
+  private async executeDeleteArchived(
+    paseo: PaseoAgentsApiLike,
+    input: PaseoAgentsDeleteInput,
+    operationId: string | undefined,
+  ): Promise<PaseoAgentsDeleteOutput> {
     const targets = normalizeDeleteTargets(input);
     const results: PaseoAgentDeleteResult[] = [];
-    const deadlineMs = this.now() + this.deleteBudgetMs;
+    const startMs = this.now();
+    const deadlineMs = startMs + this.deleteBudgetMs;
+    const shouldDeleteSessions = input.deleteSessions === true && Boolean(this.deleteSessionTrees || this.deleteSessionTree);
+    // Explicit separate agent-phase cutoff (`startedAt + 6_000` in production) stops admitting more
+    // Paseo agent deletes so already-deleted agents retain dedicated cleanup headroom strictly inside
+    // `deadlineMs` (`startedAt + 18_000`, leaving 12 s headroom below Paseo's 30 s RPC timeout).
+    const agentPhaseDeadlineMs = !shouldDeleteSessions
+      ? deadlineMs
+      : this.agentPhaseBudgetMs !== undefined
+        ? startMs + Math.min(this.deleteBudgetMs, this.agentPhaseBudgetMs)
+        : this.deleteBudgetMs > AGENT_DELETE_PHASE_BUDGET_MS
+          ? startMs + AGENT_DELETE_PHASE_BUDGET_MS
+          : deadlineMs;
+    const cleanupBatchGroupId =
+      typeof input.cleanupBatchGroupId === "string" && input.cleanupBatchGroupId.trim().length > 0
+        ? input.cleanupBatchGroupId.trim()
+        : undefined;
+
+    // Resolve server-side `previewTokens` BEFORE touching daemon `deleteAgent` so expired/missing
+    // preview tokens or uncovered targets fail closed with ZERO agents deleted!
+    const normalizedPreviewTokens =
+      input.previewTokens !== undefined
+        ? [...new Set(input.previewTokens.map((token) => token.trim()).filter(Boolean))]
+        : [];
+    let resolvedPreview: {
+      treesByRootKey: Map<string, readonly string[]>;
+      expectedRootByAgent: Map<string, string | null>;
+    } | null = null;
+    const hasExplicitRootFor = (agentId: string): boolean =>
+      Boolean(input.expectedRootKeysByAgent && Object.prototype.hasOwnProperty.call(input.expectedRootKeysByAgent, agentId));
+    if (shouldDeleteSessions) {
+      if (normalizedPreviewTokens.length > 0) {
+        const tokenLookup = this.resolvePreviewTokens(normalizedPreviewTokens);
+        if (tokenLookup.missingToken) {
+          if (input.expectedSessionKeys === undefined || !targets.every((target) => hasExplicitRootFor(target.id))) {
+            throw new Error("Delete preview expired; please reopen the delete dialog to refresh");
+          }
+        } else {
+          resolvedPreview = {
+            treesByRootKey: tokenLookup.treesByRootKey,
+            expectedRootByAgent: tokenLookup.expectedRootByAgent,
+          };
+          for (const target of targets) {
+            const coveredByToken = resolvedPreview.expectedRootByAgent.has(target.id);
+            const coveredByExplicitFallback = input.expectedSessionKeys !== undefined && hasExplicitRootFor(target.id);
+            if (!coveredByToken && !coveredByExplicitFallback) {
+              throw new Error("Delete preview expired; please reopen the delete dialog to refresh");
+            }
+          }
+        }
+      } else {
+        // Require complete explicit fallback coverage (`expectedSessionKeys` + per-agent
+        // `expectedRootKeysByAgent` for every target) whenever `previewTokens` is omitted or empty!
+        if (input.expectedSessionKeys === undefined || !targets.every((target) => hasExplicitRootFor(target.id))) {
+          throw new Error("Delete preview expired; please reopen the delete dialog to refresh");
+        }
+      }
+    }
+
+    interface PendingSessionCleanup {
+      resultIndex: number;
+      agentId: string;
+      request: DeleteSessionTreeRequest;
+    }
+    const pendingSessionCleanups: PendingSessionCleanup[] = [];
 
     const pushResult = (
       agentId: string,
       outcome: PaseoAgentDeleteOutcome,
       reason: PaseoAgentDeleteReason | null,
       error: string | null,
-    ) => {
-      results.push({ agentId, ok: outcome === "deleted", outcome, reason, error });
+      sessionCleanup: PaseoAgentSessionCleanup | null = null,
+    ): number => {
+      const index = results.length;
+      results.push({ agentId, ok: outcome === "deleted", outcome, reason, error, sessionCleanup });
+      return index;
+    };
+
+    const recordDeletedWithCleanup = (agentId: string, captured: CapturedSessionTarget | null) => {
+      if (!shouldDeleteSessions || !captured?.sessionId) {
+        pushResult(agentId, "deleted", null, null, null);
+        return;
+      }
+      if (!SAFE_SEGMENT.test(captured.sessionId)) {
+        pushResult(agentId, "deleted", null, null, emptySessionCleanup("invalid_session_id"));
+        return;
+      }
+      if (!captured.resolvedProvider) {
+        pushResult(agentId, "deleted", null, null, null);
+        return;
+      }
+      const hasExplicitExpectedRoot = Boolean(
+        input.expectedRootKeysByAgent && Object.prototype.hasOwnProperty.call(input.expectedRootKeysByAgent, agentId),
+      );
+      const hasTokenExpectedRoot = Boolean(!hasExplicitExpectedRoot && resolvedPreview?.expectedRootByAgent.has(agentId));
+      const hasExpectedRoot = hasExplicitExpectedRoot || hasTokenExpectedRoot;
+      const expectedRootKey = hasExplicitExpectedRoot
+        ? normalizeExpectedRootKey(input.expectedRootKeysByAgent![agentId])
+        : hasTokenExpectedRoot
+          ? resolvedPreview!.expectedRootByAgent.get(agentId) ?? null
+          : undefined;
+      const resultIndex = pushResult(agentId, "deleted", null, null, null);
+      pendingSessionCleanups.push({
+        resultIndex,
+        agentId,
+        request: {
+          provider: captured.resolvedProvider,
+          ...(captured.providerProfile ? { providerProfile: captured.providerProfile } : {}),
+          ...(captured.providerProfileDir ? { providerProfileDir: captured.providerProfileDir } : {}),
+          sessionId: captured.sessionId,
+          cwd: captured.cwd,
+          excludePaseoAgentId: agentId,
+          ...(hasExpectedRoot ? { expectedRootKey } : {}),
+          deadlineMs,
+        },
+      });
     };
 
     const deferRemaining = (startIndex: number) => {
@@ -767,9 +1452,132 @@ export class PaseoAgentService {
     };
 
     const remainingBudget = (): number => deadlineMs - this.now();
+    const agentRemaining = (): number => agentPhaseDeadlineMs - this.now();
+
+    let profilesLoaded = false;
+    let cachedProfiles: Record<string, ProviderProfileEntry> = {};
+    const captureSessionTarget = async (
+      live: PaseoAgentSnapshotLike,
+    ): Promise<CapturedSessionTarget | null> => {
+      if (!shouldDeleteSessions) return null;
+      const direct = await this.resolveSnapshotSessionTarget(live, cachedProfiles);
+      if (!direct.sessionId) return direct;
+      if (profilesLoaded) return direct;
+      // Load profiles whenever provider is unresolved OR a custom provider profile may define a custom data root.
+      const needsProfiles =
+        !direct.resolvedProvider ||
+        (direct.providerProfile !== null && direct.providerProfile.toLowerCase() !== direct.resolvedProvider);
+      if (!needsProfiles) return direct;
+      profilesLoaded = true;
+      const profileBudget = Math.min(1_000, Math.max(0, agentRemaining()));
+      if (profileBudget > 0) {
+        try {
+          cachedProfiles = await withTimeout(this.loadProfiles(paseo), profileBudget, "Load provider profiles");
+        } catch {
+          cachedProfiles = {};
+        }
+      }
+      return this.resolveSnapshotSessionTarget(live, cachedProfiles);
+    };
+
+    interface BatchCleanupSummary {
+      deletedSessionsCount: number;
+      blockedSessionsCount: number;
+      failedSessionsCount: number;
+      sessionOutcomes?: Record<string, PaseoAgentSessionOutcome>;
+    }
+
+    const runBatchedSessionCleanups = async (): Promise<BatchCleanupSummary | null> => {
+      if (!shouldDeleteSessions || pendingSessionCleanups.length === 0) return null;
+      const cleanupBudgetMs = deadlineMs - this.now();
+      if (cleanupBudgetMs <= 0) {
+        for (const pending of pendingSessionCleanups) {
+          results[pending.resultIndex].sessionCleanup = emptySessionCleanup("timeout_budget");
+        }
+        return null;
+      }
+      for (const pending of pendingSessionCleanups) {
+        pending.request.deadlineMs = deadlineMs;
+      }
+
+      if (this.deleteSessionTrees) {
+        const requests = pendingSessionCleanups.map((p) => p.request);
+        let batchExpectedSessionKeys: readonly string[] | undefined = input.expectedSessionKeys;
+        if (batchExpectedSessionKeys === undefined && resolvedPreview) {
+          const chunkKeys = new Set<string>();
+          const seenRoots = new Set<string>();
+          for (const pending of pendingSessionCleanups) {
+            const rootKey = pending.request.expectedRootKey;
+            if (typeof rootKey !== "string" || !rootKey || seenRoots.has(rootKey)) continue;
+            seenRoots.add(rootKey);
+            const treeKeys = resolvedPreview.treesByRootKey.get(rootKey);
+            if (treeKeys) {
+              for (const k of treeKeys) chunkKeys.add(k);
+            } else {
+              chunkKeys.add(rootKey);
+            }
+          }
+          batchExpectedSessionKeys = [...chunkKeys].sort();
+        }
+        try {
+          // Await `deleteSessionTrees` to completion without an outer Promise.race so already-admitted
+          // Trash moves always finish reconciliation and return truthful `deletedCount` & `trashedAny`,
+          // while `deadlineMs` (`startedAt + 18_000`) stops pre-acquire mutex waits and unstarted
+          // sessions right before file #0 rename.
+          const batchOut = await this.deleteSessionTrees(requests, {
+            deadlineMs,
+            ...(batchExpectedSessionKeys !== undefined ? { expectedSessionKeys: batchExpectedSessionKeys } : {}),
+            ...(cleanupBatchGroupId !== undefined ? { cleanupBatchGroupId } : {}),
+          });
+          const cleanups = Array.isArray(batchOut) ? batchOut : batchOut.results;
+          for (let idx = 0; idx < pendingSessionCleanups.length; idx += 1) {
+            const pending = pendingSessionCleanups[idx];
+            results[pending.resultIndex].sessionCleanup = cleanups[idx] ?? emptySessionCleanup("not_found");
+          }
+          if (!Array.isArray(batchOut)) {
+            return {
+              deletedSessionsCount: batchOut.deletedSessionsCount,
+              blockedSessionsCount: batchOut.blockedSessionsCount,
+              failedSessionsCount: batchOut.failedSessionsCount,
+              ...(batchOut.sessionOutcomes ? { sessionOutcomes: batchOut.sessionOutcomes } : {}),
+            };
+          }
+          return null;
+        } catch (error) {
+          const fallback: PaseoAgentSessionCleanup =
+            error instanceof BudgetTimeoutError
+              ? emptySessionCleanup("timeout_budget")
+              : { ...emptySessionCleanup(sanitizeError(error)), failedCount: 1 };
+          for (const pending of pendingSessionCleanups) {
+            if (!results[pending.resultIndex].sessionCleanup) {
+              results[pending.resultIndex].sessionCleanup = { ...fallback };
+            }
+          }
+          return null;
+        }
+      }
+
+      if (!this.deleteSessionTree) return null;
+      for (const pending of pendingSessionCleanups) {
+        const itemBudget = deadlineMs - this.now();
+        if (itemBudget <= 0) {
+          results[pending.resultIndex].sessionCleanup = emptySessionCleanup("timeout_budget");
+          continue;
+        }
+        try {
+          results[pending.resultIndex].sessionCleanup = await this.deleteSessionTree(pending.request);
+        } catch (error) {
+          results[pending.resultIndex].sessionCleanup =
+            error instanceof BudgetTimeoutError
+              ? emptySessionCleanup("timeout_budget")
+              : { ...emptySessionCleanup(sanitizeError(error)), failedCount: 1 };
+        }
+      }
+      return null;
+    };
 
     const tryFastVerifyAbsent = async (agentId: string): Promise<boolean | null> => {
-      const checkBudget = Math.min(750, remainingBudget());
+      const checkBudget = Math.min(750, Math.max(0, Math.min(remainingBudget(), Math.max(250, agentRemaining()))));
       if (checkBudget < 100) return null;
       try {
         const after = await withTimeout(fetchSingleLiveAgent(null, paseo, agentId), checkBudget, "Post-delete reconcile");
@@ -780,9 +1588,9 @@ export class PaseoAgentService {
     };
 
     // Connect FIRST with strictly bounded timeout so every per-target live re-check + delete shares one socket.
-    const connectBudget = Math.min(5_000, Math.max(100, remainingBudget() - this.minTargetBudgetFloorMs));
+    const connectBudget = Math.min(5_000, Math.max(100, agentRemaining() - this.minTargetBudgetFloorMs));
     let daemon: HostDaemonClient | null = null;
-    if (remainingBudget() >= this.minTargetBudgetFloorMs) {
+    if (agentRemaining() >= this.minTargetBudgetFloorMs) {
       const connectPromise = this.connectDaemon(connectBudget);
       try {
         daemon = await withTimeout(connectPromise, connectBudget, "Daemon connect");
@@ -797,7 +1605,7 @@ export class PaseoAgentService {
       try {
         for (let i = 0; i < targets.length; i += 1) {
           const target = targets[i];
-          if (remainingBudget() < this.minTargetBudgetFloorMs) {
+          if (agentRemaining() < this.minTargetBudgetFloorMs) {
             deferRemaining(i);
             break;
           }
@@ -813,7 +1621,7 @@ export class PaseoAgentService {
           try {
             live = await withTimeout(
               fetchSingleLiveAgent(daemon, paseo, target.id),
-              remainingBudget(),
+              agentRemaining(),
               "Pre-flight fetchAgent",
             );
           } catch (error) {
@@ -826,11 +1634,68 @@ export class PaseoAgentService {
             continue;
           }
           const check = checkArchivedDeleteEligibility(target.id, live, target.expectedArchivedAt);
-          if (!check.eligible) {
-            pushResult(target.id, "skipped", check.reason, check.error);
+          if (!check.eligible || !live) {
+            pushResult(
+              target.id,
+              "skipped",
+              check.eligible ? "not_found" : check.reason,
+              check.eligible ? "Agent not found" : check.error,
+            );
             continue;
           }
-          const beforeDeleteRemaining = remainingBudget();
+          // Capture native session coordinates (all async profile config/catalog I/O) BEFORE the final
+          // live archived snapshot check so ZERO async I/O runs between final eligibility check and dispatch!
+          let capturedSession: CapturedSessionTarget | null = null;
+          if (shouldDeleteSessions) {
+            if (agentRemaining() < this.minTargetBudgetFloorMs) {
+              deferRemaining(i);
+              break;
+            }
+            try {
+              capturedSession = await withTimeout(
+                captureSessionTarget(live),
+                Math.max(1, agentRemaining()),
+                "Capture session target",
+              );
+            } catch (error) {
+              if (error instanceof BudgetTimeoutError) {
+                deferRemaining(i);
+                break;
+              }
+              pushResult(target.id, "failed", "failed", sanitizeError(error));
+              continue;
+            }
+            if (agentRemaining() < this.minTargetBudgetFloorMs) {
+              deferRemaining(i);
+              break;
+            }
+            let finalLive: PaseoAgentSnapshotLike | null;
+            try {
+              finalLive = await withTimeout(
+                fetchSingleLiveAgent(daemon, paseo, target.id),
+                agentRemaining(),
+                "Final pre-delete fetchAgent",
+              );
+            } catch (error) {
+              if (error instanceof BudgetTimeoutError) {
+                deferRemaining(i);
+                break;
+              }
+              pushResult(target.id, "failed", "failed", sanitizeError(error));
+              continue;
+            }
+            const finalCheck = checkArchivedDeleteEligibility(target.id, finalLive, target.expectedArchivedAt);
+            if (!finalCheck.eligible || !finalLive) {
+              pushResult(
+                target.id,
+                "skipped",
+                finalCheck.eligible ? "not_found" : finalCheck.reason,
+                finalCheck.eligible ? "Agent not found" : finalCheck.error,
+              );
+              continue;
+            }
+          }
+          const beforeDeleteRemaining = agentRemaining();
           if (beforeDeleteRemaining < this.minTargetBudgetFloorMs) {
             deferRemaining(i);
             break;
@@ -845,7 +1710,7 @@ export class PaseoAgentService {
               // deleteAgent WAS dispatched; reconcile via handle if budget permits, otherwise report failed (not deferred).
               const confirmedAbsent = await tryFastVerifyAbsent(target.id);
               if (confirmedAbsent === true) {
-                pushResult(target.id, "deleted", null, null);
+                recordDeletedWithCleanup(target.id, capturedSession);
               } else {
                 pushResult(
                   target.id,
@@ -861,8 +1726,10 @@ export class PaseoAgentService {
             continue;
           }
           // Verify actual absence because Paseo 0.18.2 can still emit `agent_deleted` after caught removal errors.
+          // Bound verification strictly to a short agent-phase slice (`<= 2 s`) so a hung `fetchAgent`
+          // NEVER consumes the dedicated native session-cleanup budget reserved for already-deleted agents.
           try {
-            const verifyTimeout = remainingBudget();
+            const verifyTimeout = Math.min(POST_DELETE_VERIFY_SLICE_MS, remainingBudget(), Math.max(250, agentRemaining()));
             const after = await withTimeout(
               fetchSingleLiveAgent(daemon, paseo, target.id),
               verifyTimeout,
@@ -891,7 +1758,7 @@ export class PaseoAgentService {
             pushResult(target.id, "failed", "failed", `Post-delete verification failed: ${sanitizeError(error)}`);
             continue;
           }
-          pushResult(target.id, "deleted", null, null);
+          recordDeletedWithCleanup(target.id, capturedSession);
         }
       } finally {
         const closeBudget = Math.min(500, Math.max(0, remainingBudget()));
@@ -905,7 +1772,7 @@ export class PaseoAgentService {
     } else {
       for (let i = 0; i < targets.length; i += 1) {
         const target = targets[i];
-        if (remainingBudget() < this.minTargetBudgetFloorMs) {
+        if (agentRemaining() < this.minTargetBudgetFloorMs) {
           deferRemaining(i);
           break;
         }
@@ -921,7 +1788,7 @@ export class PaseoAgentService {
         try {
           live = await withTimeout(
             fetchSingleLiveAgent(null, paseo, target.id),
-            remainingBudget(),
+            agentRemaining(),
             "Pre-flight refresh",
           );
         } catch (error) {
@@ -933,11 +1800,66 @@ export class PaseoAgentService {
           continue;
         }
         const check = checkArchivedDeleteEligibility(target.id, live, target.expectedArchivedAt);
-        if (!check.eligible) {
-          pushResult(target.id, "skipped", check.reason, check.error);
+        if (!check.eligible || !live) {
+          pushResult(
+            target.id,
+            "skipped",
+            check.eligible ? "not_found" : check.reason,
+            check.eligible ? "Agent not found" : check.error,
+          );
           continue;
         }
-        const remainingBeforeCli = remainingBudget();
+        let capturedSession: CapturedSessionTarget | null = null;
+        if (shouldDeleteSessions) {
+          if (agentRemaining() < this.minTargetBudgetFloorMs) {
+            deferRemaining(i);
+            break;
+          }
+          try {
+            capturedSession = await withTimeout(
+              captureSessionTarget(live),
+              Math.max(1, agentRemaining()),
+              "Capture session target",
+            );
+          } catch (error) {
+            if (error instanceof BudgetTimeoutError) {
+              deferRemaining(i);
+              break;
+            }
+            pushResult(target.id, "failed", "failed", sanitizeError(error));
+            continue;
+          }
+          if (agentRemaining() < this.minTargetBudgetFloorMs) {
+            deferRemaining(i);
+            break;
+          }
+          let finalLive: PaseoAgentSnapshotLike | null;
+          try {
+            finalLive = await withTimeout(
+              fetchSingleLiveAgent(null, paseo, target.id),
+              agentRemaining(),
+              "Final pre-delete refresh",
+            );
+          } catch (error) {
+            if (error instanceof BudgetTimeoutError) {
+              deferRemaining(i);
+              break;
+            }
+            pushResult(target.id, "failed", "failed", sanitizeError(error));
+            continue;
+          }
+          const finalCheck = checkArchivedDeleteEligibility(target.id, finalLive, target.expectedArchivedAt);
+          if (!finalCheck.eligible || !finalLive) {
+            pushResult(
+              target.id,
+              "skipped",
+              finalCheck.eligible ? "not_found" : finalCheck.reason,
+              finalCheck.eligible ? "Agent not found" : finalCheck.error,
+            );
+            continue;
+          }
+        }
+        const remainingBeforeCli = agentRemaining();
         if (remainingBeforeCli < this.minTargetBudgetFloorMs) {
           deferRemaining(i);
           break;
@@ -947,9 +1869,38 @@ export class PaseoAgentService {
           MAX_CLI_DELETE_TIMEOUT_MS,
           remainingBeforeCli > 1_500 ? remainingBeforeCli - 500 : remainingBeforeCli,
         );
+        const beforePathRetry = async (): Promise<boolean> => {
+          const retryBudget = agentRemaining();
+          if (retryBudget < this.minTargetBudgetFloorMs) {
+            throw new BudgetTimeoutError("Insufficient agent-phase budget before CLI PATH retry", true);
+          }
+          let retryLive: PaseoAgentSnapshotLike | null;
+          try {
+            retryLive = await withTimeout(
+              fetchSingleLiveAgent(null, paseo, target.id),
+              retryBudget,
+              "Pre-retry CLI refresh",
+            );
+          } catch (retryErr) {
+            if (retryErr instanceof BudgetTimeoutError) {
+              throw new BudgetTimeoutError(retryErr.message, true);
+            }
+            // Classify pre-retry refresh/transport errors as pre-dispatch failures so they NEVER
+            // fall through to post-dispatch absence reconciliation or trigger native session cleanup!
+            throw new CliRetryAbortedError("failed", sanitizeError(retryErr), "failed");
+          }
+          const retryCheck = checkArchivedDeleteEligibility(target.id, retryLive, target.expectedArchivedAt);
+          if (!retryCheck.eligible || !retryLive) {
+            throw new CliRetryAbortedError(
+              retryCheck.eligible ? "not_found" : retryCheck.reason,
+              retryCheck.eligible ? "Agent not found" : retryCheck.error,
+            );
+          }
+          return true;
+        };
         try {
           const cliOut = await withTimeout(
-            this.runCli(["agent", "delete", target.id, "--json"], cliTimeoutMs),
+            this.runCli(["agent", "delete", target.id, "--json"], cliTimeoutMs, beforePathRetry),
             Math.max(1, remainingBudget()),
             "CLI delete",
           );
@@ -958,15 +1909,16 @@ export class PaseoAgentService {
             // Reconcile live state after CLI dispatch in case stdout had extra non-JSON output after a real deletion.
             const confirmedAbsent = await tryFastVerifyAbsent(target.id);
             if (confirmedAbsent === true) {
-              pushResult(target.id, "deleted", null, null);
+              recordDeletedWithCleanup(target.id, capturedSession);
               continue;
             }
             pushResult(target.id, "failed", "failed", parsed.error);
             continue;
           }
+          const cliVerifyTimeout = Math.min(POST_DELETE_VERIFY_SLICE_MS, remainingBudget(), Math.max(250, agentRemaining()));
           const after = await withTimeout(
             fetchSingleLiveAgent(null, paseo, target.id),
-            Math.max(1, remainingBudget()),
+            cliVerifyTimeout,
             "Post-delete CLI verification",
           );
           if (after !== null && after.id === target.id) {
@@ -978,8 +1930,12 @@ export class PaseoAgentService {
             );
             continue;
           }
-          pushResult(target.id, "deleted", null, null);
+          recordDeletedWithCleanup(target.id, capturedSession);
         } catch (error) {
+          if (error instanceof CliRetryAbortedError) {
+            pushResult(target.id, error.outcome, error.reason, error.message);
+            continue;
+          }
           if (error instanceof BudgetTimeoutError && error.preDispatch) {
             // Subprocess was never launched due to insufficient remaining budget -> defer untouched target and rest.
             deferRemaining(i);
@@ -991,7 +1947,7 @@ export class PaseoAgentService {
             // Subprocess may have run before failing/timing out -> reconcile live state within remaining budget.
             const confirmedAbsent = await tryFastVerifyAbsent(target.id);
             if (confirmedAbsent === true) {
-              pushResult(target.id, "deleted", null, null);
+              recordDeletedWithCleanup(target.id, capturedSession);
               if (timedOut) {
                 deferRemaining(i + 1);
                 break;
@@ -1014,15 +1970,31 @@ export class PaseoAgentService {
       }
     }
 
+    // Run ONE batched cascade session cleanup across all successfully deleted agents in this RPC.
+    const cleanupBatch = await runBatchedSessionCleanups();
+
     let deletedCount = 0;
     let skippedCount = 0;
     let deferredCount = 0;
     let failedCount = 0;
+    let deletedSessionsCount = 0;
+    let blockedSessionsCount = 0;
+    let failedSessionsCount = 0;
     for (const r of results) {
       if (r.outcome === "deleted") deletedCount += 1;
       else if (r.outcome === "skipped") skippedCount += 1;
       else if (r.outcome === "deferred") deferredCount += 1;
       else failedCount += 1;
+      if (!cleanupBatch && r.sessionCleanup) {
+        deletedSessionsCount += r.sessionCleanup.deletedCount;
+        blockedSessionsCount += r.sessionCleanup.blockedCount;
+        failedSessionsCount += r.sessionCleanup.failedCount;
+      }
+    }
+    if (cleanupBatch) {
+      deletedSessionsCount = cleanupBatch.deletedSessionsCount;
+      blockedSessionsCount = cleanupBatch.blockedSessionsCount;
+      failedSessionsCount = cleanupBatch.failedSessionsCount;
     }
     return {
       results,
@@ -1030,6 +2002,11 @@ export class PaseoAgentService {
       skippedCount,
       deferredCount,
       failedCount,
+      deletedSessionsCount,
+      blockedSessionsCount,
+      failedSessionsCount,
+      ...(operationId ? { operationId } : {}),
+      ...(cleanupBatch?.sessionOutcomes ? { sessionOutcomes: cleanupBatch.sessionOutcomes } : {}),
     };
   }
 }

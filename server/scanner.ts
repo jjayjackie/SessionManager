@@ -94,6 +94,10 @@ export interface CatalogSession {
   legacyAgents: FileInfo[];
   /** Validated recursive Claude subagent JSONL files under `<sessionId>/subagents/` owned by this parent session. */
   claudeSubagentFiles?: FileInfo[];
+  /** Canonical physical identity keys for EVERY `.jsonl` discovered under `<sessionId>/subagents/` (independent of parsing). */
+  claudeSubagentKeys?: string[];
+  /** True when `<sessionId>/subagents/` had any unreadable dir, symlink, excessive depth, or unassignable entry. */
+  claudeSubagentTreeIncomplete?: boolean;
   parsed: ParsedTranscript;
 }
 
@@ -129,27 +133,226 @@ export function normalizeCwd(cwd: string): string {
   return trimmed.replace(/[\\/]+$/, "");
 }
 
-async function countJsonl(directory: string, depth = 0): Promise<number> {
-  if (depth > 8) return 0;
+export interface ClaudeSubagentTreeItem {
+  id: string;
+  key: string;
+  relSubPath: string;
+  file: FileInfo;
+  metaFile: FileInfo | null;
+}
+
+export interface DirBigIntSig {
+  dev: bigint;
+  ino: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  size: bigint;
+}
+
+export interface ClaudeSubagentTreeInspection {
+  items: ClaudeSubagentTreeItem[];
+  /** True when any directory/entry under `subagents/` could not be inspected cleanly (EACCES, symlink, depth, containment). */
+  incomplete: boolean;
+  /** True ONLY when `subagents/` was confirmed strictly absent (`ENOENT`). */
+  subagentsAbsent?: boolean;
+  /** Captured directory signatures when `collectDirSigs` is enabled. */
+  dirSigs?: Map<string, DirBigIntSig>;
+}
+
+/**
+ * Canonical confirmation/catalog key for a Claude embedded or orphan subagent transcript.
+ * Shared identically by Scanner, Preview, Confirmation (`sessionKeys`/`subagentSessionKeys`), and Claim checks.
+ */
+export function computeClaudeSubagentKey(
+  rootId: string,
+  projectDir: string,
+  parentSessionId: string,
+  relSubPath: string,
+  subagentKind: "subagent" | "legacy-subagent",
+  subagentId: string,
+): string {
+  const parentSeg = parentSessionId || "orphan";
+  const stem = basename(relSubPath, ".jsonl");
+  const isNested = subagentKind === "subagent" && (relSubPath.includes("/") || !SAFE_SEGMENT.test(stem));
+  let key: string;
+  if (isNested) {
+    const hash = createHash("sha256").update(relSubPath).digest("hex").slice(0, 16);
+    const safeStem = stem.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "subagent";
+    key = `${rootId}/${projectDir}/${parentSeg}/subagent-nested/${hash}/${safeStem}`;
+  } else {
+    key = `${rootId}/${projectDir}/${parentSeg}/${subagentKind}/${subagentId}`;
+  }
+  if (key.length <= 560) return key;
+  const fullHash = createHash("sha256")
+    .update(`${projectDir}\0${parentSeg}\0${subagentKind}\0${relSubPath}`)
+    .digest("hex")
+    .slice(0, 24);
+  return `${rootId}/${projectDir.slice(0, 120)}/subagent-hash/${fullHash}`;
+}
+
+/**
+ * Single unified recursive Claude subagent inspector used identically by Scanner/Preview,
+ * confirmation `sessionKeys`/`subagentSessionKeys`, and claim-time verification.
+ *
+ * Recursively walks ALL regular non-symlink directories under `<sessionId>/subagents/`
+ * (including directories with spaces like `subagents/nested name/*.jsonl`) and emits a
+ * canonical key for every contained `.jsonl` transcript. Sets `incomplete: true` whenever any
+ * directory or entry cannot be inspected cleanly (`EACCES`, symlink, depth > 8, containment failure)
+ * so claim-time guards conservatively block directory deletion.
+ */
+export async function inspectClaudeSubagentsTree(options: {
+  root: AgentRoot;
+  projectDir: string;
+  parentSessionId: string;
+  subagentsDir: string;
+  realpathCache?: Map<string, Promise<string>>;
+  warn?: (code: ScanWarning["code"], path: string) => void;
+  maxDepth?: number;
+  collectDirSigs?: boolean;
+}): Promise<ClaudeSubagentTreeInspection> {
+  const { root, projectDir, parentSessionId, subagentsDir, realpathCache, warn, maxDepth = 8, collectDirSigs = false } = options;
+  const items: ClaudeSubagentTreeItem[] = [];
+  const dirSigs = collectDirSigs ? new Map<string, DirBigIntSig>() : undefined;
+  let incomplete = false;
+
+  const isContained = async (target: string): Promise<boolean> => {
+    try {
+      await assertContained(root.real, target, "claude", realpathCache);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let rootStat;
   try {
-    const dirInfo = await lstat(directory);
-    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return 0;
-  } catch {
-    return 0;
+    rootStat = await lstat(subagentsDir, { bigint: true });
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT") {
+      return { items, incomplete: false, subagentsAbsent: true, ...(dirSigs ? { dirSigs } : {}) };
+    }
+    // Treat ENOTDIR (regular file ancestor) and any permission/IO error as incomplete!
+    warn?.("unreadable_dir", subagentsDir);
+    return { items, incomplete: true, ...(dirSigs ? { dirSigs } : {}) };
   }
-  let count = 0;
-  let list: Dirent[];
-  try {
-    list = await readdir(directory, { withFileTypes: true });
-  } catch {
-    return 0;
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { items, incomplete: true, ...(dirSigs ? { dirSigs } : {}) };
   }
-  for (const entry of list) {
-    if (entry.isSymbolicLink()) continue;
-    if (entry.isDirectory()) count += await countJsonl(join(directory, entry.name), depth + 1);
-    else if (entry.isFile() && entry.name.endsWith(".jsonl")) count += 1;
+  if (dirSigs) {
+    dirSigs.set(subagentsDir, {
+      dev: rootStat.dev,
+      ino: rootStat.ino,
+      mtimeNs: rootStat.mtimeNs,
+      ctimeNs: rootStat.ctimeNs,
+      size: rootStat.size,
+    });
   }
-  return count;
+
+  const walk = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
+    if (depth > maxDepth) {
+      incomplete = true;
+      return;
+    }
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      const code = errorCode(error);
+      if (collectDirSigs || (code !== "ENOENT" && code !== "ENOTDIR")) {
+        incomplete = true;
+        warn?.("unreadable_dir", dir);
+      }
+      return;
+    }
+    for (const entry of entries) {
+      if (
+        entry.name === "." ||
+        entry.name === ".." ||
+        entry.name.includes("/") ||
+        entry.name.includes("\\") ||
+        entry.name.includes("\0")
+      ) {
+        incomplete = true;
+        continue;
+      }
+      if (entry.isSymbolicLink()) {
+        incomplete = true;
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        let dirInfo;
+        try {
+          dirInfo = await lstat(full, { bigint: true });
+        } catch (error) {
+          if (collectDirSigs || errorCode(error) !== "ENOENT") {
+            incomplete = true;
+            warn?.("unreadable_dir", full);
+          }
+          continue;
+        }
+        if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
+          incomplete = true;
+          continue;
+        }
+        if (dirSigs) {
+          dirSigs.set(full, {
+            dev: dirInfo.dev,
+            ino: dirInfo.ino,
+            mtimeNs: dirInfo.mtimeNs,
+            ctimeNs: dirInfo.ctimeNs,
+            size: dirInfo.size,
+          });
+        }
+        const nextPrefix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        await walk(full, nextPrefix, depth + 1);
+        continue;
+      }
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      let fileInfo: FileInfo;
+      try {
+        const s = await lstat(full);
+        if (s.isSymbolicLink() || !s.isFile()) {
+          incomplete = true;
+          continue;
+        }
+        fileInfo = { path: full, size: s.size, mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs };
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") {
+          incomplete = true;
+          warn?.("unreadable_file", full);
+        }
+        continue;
+      }
+      if (!(await isContained(fileInfo.path))) {
+        incomplete = true;
+        continue;
+      }
+      const stem = entry.name.slice(0, -6);
+      const relSubPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const safeStem = stem.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80) || "subagent";
+      const needsHash = Boolean(relPrefix) || !SAFE_SEGMENT.test(stem);
+      const id = needsHash
+        ? `${safeStem}-${createHash("sha256").update(relSubPath).digest("hex").slice(0, 10)}`
+        : stem;
+      const key = computeClaudeSubagentKey(root.id, projectDir, parentSessionId, relSubPath, "subagent", id);
+      let metaFile: FileInfo | null = null;
+      const metaPath = join(dir, `${stem}.meta.json`);
+      try {
+        const ms = await lstat(metaPath);
+        if (!ms.isSymbolicLink() && ms.isFile() && (await isContained(metaPath))) {
+          metaFile = { path: metaPath, size: ms.size, mtimeMs: ms.mtimeMs, ctimeMs: ms.ctimeMs };
+        }
+      } catch {
+        // Optional metadata file.
+      }
+      items.push({ id, key, relSubPath, file: fileInfo, metaFile });
+    }
+  };
+
+  await walk(subagentsDir, "", 0);
+  return { items, incomplete, subagentsAbsent: false, ...(dirSigs ? { dirSigs } : {}) };
 }
 
 async function dirMtimeMs(path: string): Promise<number> {
@@ -182,6 +385,8 @@ interface PendingClaude {
   hasDir: boolean;
   legacy: FileInfo[];
   subagentFiles: FileInfo[];
+  subagentKeys: string[];
+  subagentTreeIncomplete: boolean;
   /** Deterministic signature of validated subagent files (path/size/mtime) for dir-size cache invalidation. */
   subagentSignature: string;
 }
@@ -237,22 +442,14 @@ interface DirSizeCacheEntry {
 }
 
 function claudeSubagentKey(item: PendingClaudeSubagent): string {
-  const parentSeg = item.parentSessionId || "orphan";
-  const isNested = item.subagentKind === "subagent" && item.relSubPath.includes("/");
-  let key: string;
-  if (isNested) {
-    const hash = createHash("sha256").update(item.relSubPath).digest("hex").slice(0, 16);
-    const stem = basename(item.relSubPath, ".jsonl").slice(0, 80);
-    key = `${item.root.id}/${item.projectDir}/${parentSeg}/subagent-nested/${hash}/${stem}`;
-  } else {
-    key = `${item.root.id}/${item.projectDir}/${parentSeg}/${item.subagentKind}/${item.subagentId}`;
-  }
-  if (key.length <= 560) return key;
-  const fullHash = createHash("sha256")
-    .update(`${item.projectDir}\0${parentSeg}\0${item.subagentKind}\0${item.relSubPath}`)
-    .digest("hex")
-    .slice(0, 24);
-  return `${item.root.id}/${item.projectDir.slice(0, 120)}/subagent-hash/${fullHash}`;
+  return computeClaudeSubagentKey(
+    item.root.id,
+    item.projectDir,
+    item.parentSessionId,
+    item.relSubPath,
+    item.subagentKind,
+    item.subagentId,
+  );
 }
 
 function coversMultiset(superset: readonly string[], subset: readonly string[]): boolean {
@@ -342,22 +539,23 @@ export class Scanner {
     anchorSignature: string,
     countSubagents: boolean,
     warn: (code: ScanWarning["code"], path: string) => void,
+    knownSubagentCount = 0,
   ): Promise<{ bytes: number; newestMs: number; subagentCount: number }> {
     const rootMtime = await dirMtimeMs(dirPath);
     const subMtime = countSubagents ? await dirMtimeMs(join(dirPath, "subagents")) : await dirMtimeMs(join(dirPath, ".system_generated", "logs"));
     const signature = `${rootMtime}|${subMtime}|${anchorSignature}`;
     const cached = this.dirSizes.get(dirPath);
     if (cached && cached.signature === signature) {
-      return { bytes: cached.bytes, newestMs: cached.newestMs, subagentCount: cached.subagentCount };
+      return { bytes: cached.bytes, newestMs: cached.newestMs, subagentCount: countSubagents ? knownSubagentCount : cached.subagentCount };
     }
     try {
       const size = await treeSize(dirPath);
-      const subagentCount = countSubagents ? await countJsonl(join(dirPath, "subagents")) : 0;
+      const subagentCount = countSubagents ? knownSubagentCount : 0;
       this.dirSizes.set(dirPath, { signature, bytes: size.bytes, newestMs: size.newestMs, subagentCount });
       return { bytes: size.bytes, newestMs: size.newestMs, subagentCount };
     } catch {
       warn("unreadable_dir", dirPath);
-      return { bytes: 0, newestMs: 0, subagentCount: 0 };
+      return { bytes: 0, newestMs: 0, subagentCount: countSubagents ? knownSubagentCount : 0 };
     }
   }
 
@@ -429,45 +627,6 @@ export class Scanner {
       if (!root.available) continue;
 
       if (root.provider === "claude") {
-        const collectSubagentFiles = async (
-          dir: string,
-          relPrefix = "",
-          depth = 0,
-        ): Promise<Array<{ id: string; relSubPath: string; file: FileInfo; metaFile: FileInfo | null }>> => {
-          if (depth > 4) return [];
-          try {
-            const dirStat = await lstat(dir);
-            if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
-          } catch {
-            return [];
-          }
-          const out: Array<{ id: string; relSubPath: string; file: FileInfo; metaFile: FileInfo | null }> = [];
-          for (const entry of await list(dir)) {
-            if (entry.isSymbolicLink()) continue;
-            const full = join(dir, entry.name);
-            if (entry.isDirectory()) {
-              if (!SAFE_SEGMENT.test(entry.name)) continue;
-              const nextPrefix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-              const nested = await collectSubagentFiles(full, nextPrefix, depth + 1);
-              out.push(...nested);
-              continue;
-            }
-            if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-            const stem = entry.name.slice(0, -6);
-            if (!SAFE_SEGMENT.test(stem)) continue;
-            const file = await info(full);
-            if (!file) continue;
-            if (!(await contained(root, file.path))) continue;
-            const rawMeta = await info(join(dir, `${stem}.meta.json`), false);
-            const metaFile = rawMeta && (await contained(root, rawMeta.path)) ? rawMeta : null;
-            const relSubPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-            const id = relPrefix
-              ? `${stem.slice(0, 80)}-${createHash("sha256").update(relSubPath).digest("hex").slice(0, 10)}`
-              : stem;
-            out.push({ id, relSubPath, file, metaFile });
-          }
-          return out;
-        };
         const projectsPath = join(root.real, "projects");
         for (const projectEntry of await list(projectsPath)) {
           if (!projectEntry.isDirectory() || !PROJECT_DIR.test(projectEntry.name)) continue;
@@ -517,7 +676,17 @@ export class Scanner {
             const hasDir = directories.has(sessionId);
             const legacy = legacyBySession.get(sessionId) ?? [];
             const parentKeyHint = sessionKey(root.id, projectEntry.name, sessionId, "claude");
-            const subFiles = hasDir ? await collectSubagentFiles(join(projectPath, sessionId, "subagents")) : [];
+            const subInspection = hasDir
+              ? await inspectClaudeSubagentsTree({
+                  root,
+                  projectDir: projectEntry.name,
+                  parentSessionId: sessionId,
+                  subagentsDir: join(projectPath, sessionId, "subagents"),
+                  realpathCache,
+                  warn,
+                })
+              : { items: [], incomplete: false };
+            const subFiles = subInspection.items;
             const subagentSignature = subFiles
               .flatMap((sub) => [
                 `${sub.relSubPath}:${sub.file.size}:${sub.file.mtimeMs}`,
@@ -535,6 +704,8 @@ export class Scanner {
               hasDir,
               legacy,
               subagentFiles: subFiles.map((sub) => sub.file),
+              subagentKeys: subFiles.map((sub) => sub.key),
+              subagentTreeIncomplete: subInspection.incomplete,
               subagentSignature,
             });
             for (const sub of subFiles) {
@@ -575,8 +746,15 @@ export class Scanner {
           // Preserve modern orphan subagents under `<sessionId>/subagents/` whose parent `<sessionId>.jsonl` is missing.
           for (const dirName of directories) {
             if (transcripts.has(dirName)) continue;
-            const orphanSubs = await collectSubagentFiles(join(projectPath, dirName, "subagents"));
-            for (const sub of orphanSubs) {
+            const orphanInspection = await inspectClaudeSubagentsTree({
+              root,
+              projectDir: projectEntry.name,
+              parentSessionId: dirName,
+              subagentsDir: join(projectPath, dirName, "subagents"),
+              realpathCache,
+              warn,
+            });
+            for (const sub of orphanInspection.items) {
               seenPaths.add(sub.file.path);
               pending.push({
                 kind: "claude-subagent",
@@ -953,23 +1131,26 @@ export class Scanner {
     });
 
     // Pre-measure Claude session dirs and non-shell Antigravity brain dirs in parallel.
-    const dirMeasureJobs: Array<{ dir: string; anchor: string; countSubagents: boolean }> = [];
+    const dirMeasureJobs: Array<{ dir: string; anchor: string; countSubagents: boolean; knownSubagentCount: number }> = [];
     for (const item of pending) {
       if (!parsedMap.has(item)) continue;
       if (item.kind === "claude" && item.hasDir) {
         const sessionDir = join(item.projectPath, item.sessionId);
         seenDirs.add(sessionDir);
         const anchor = `${item.transcript.size}:${item.transcript.mtimeMs}|${item.subagentSignature}`;
-        dirMeasureJobs.push({ dir: sessionDir, anchor, countSubagents: true });
+        dirMeasureJobs.push({ dir: sessionDir, anchor, countSubagents: true, knownSubagentCount: item.subagentFiles.length });
       } else if (item.kind === "antigravity" && item.brainDir && !item.isShell) {
         seenDirs.add(item.brainDir);
         const anchor = `${item.dbFile?.size ?? 0}:${item.dbFile?.mtimeMs ?? 0}:${item.transcriptFile?.size ?? 0}:${item.transcriptFile?.mtimeMs ?? 0}:${item.fullTranscriptFile?.size ?? 0}:${item.fullTranscriptFile?.mtimeMs ?? 0}`;
-        dirMeasureJobs.push({ dir: item.brainDir, anchor, countSubagents: false });
+        dirMeasureJobs.push({ dir: item.brainDir, anchor, countSubagents: false, knownSubagentCount: 0 });
       }
     }
     const measuredDirs = new Map<string, { bytes: number; newestMs: number; subagentCount: number }>();
     await mapLimit(dirMeasureJobs, 16, async (job) => {
-      measuredDirs.set(job.dir, await this.measureSessionDir(job.dir, job.anchor, job.countSubagents, warn));
+      measuredDirs.set(
+        job.dir,
+        await this.measureSessionDir(job.dir, job.anchor, job.countSubagents, warn, job.knownSubagentCount),
+      );
     });
 
     const sessions = new Map<string, CatalogSession>();
@@ -1025,6 +1206,8 @@ export class Scanner {
           subagentCount: subagentCount + item.legacy.length,
           legacyAgents: item.legacy,
           claudeSubagentFiles: item.subagentFiles,
+          claudeSubagentKeys: item.subagentKeys,
+          claudeSubagentTreeIncomplete: item.subagentTreeIncomplete,
           parsed,
         };
         claudeRaw.push(catalogSession);
