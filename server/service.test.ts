@@ -6859,7 +6859,7 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
         const orphanSubKey = `${orphanRecHost.root.id}/${PROJECT}/${orphanParentId}/subagent/agent-a1`;
         let orphanScanTriggered = false;
         let sawOrphanRowInMidScan = false;
-        let orphanRecMgr!: SessionManager;
+        const orphanMgrRef: { current: SessionManager | null } = { current: null };
 
         class OrphanScanBetweenMovesTrash extends Trash {
           protected override async writeManifest(trashId: string, manifest: Manifest): Promise<void> {
@@ -6875,20 +6875,24 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
               // At this exact point `<parent>.jsonl` has moved away while `<parent>/subagents/agent-a1.jsonl`
               // is still at source -> await a synchronous fresh scan so `this.catalog` publishes the
               // standalone orphan row (`parentKey: null`, `embedded: false`) BEFORE `session-dir` moves!
-              await (orphanRecMgr as unknown as { fresh(): Promise<unknown> }).fresh();
-              const midList = await orphanRecMgr.list(query({ refresh: false }));
-              sawOrphanRowInMidScan =
-                midList.items.length === 1 &&
-                midList.items[0].key === orphanSubKey &&
-                midList.items[0].parentKey === null;
+              const activeMgr = orphanMgrRef.current;
+              if (activeMgr) {
+                await (activeMgr as unknown as { fresh(): Promise<unknown> }).fresh();
+                const midList = await activeMgr.list(query({ refresh: false }));
+                sawOrphanRowInMidScan =
+                  midList.items.length === 1 &&
+                  midList.items[0].key === orphanSubKey &&
+                  midList.items[0].parentKey === null;
+              }
             }
           }
         }
 
-        orphanRecMgr = manager(orphanRecHost, {
+        const orphanRecMgr = manager(orphanRecHost, {
           recentMs: 60_000,
           trash: new OrphanScanBetweenMovesTrash(orphanRecHost.trash),
         });
+        orphanMgrRef.current = orphanRecMgr;
         await orphanRecMgr.list(query({ refresh: true }));
 
         const orphanDelOut = await orphanRecMgr.deleteSessionTreesBatch([
