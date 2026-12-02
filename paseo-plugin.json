@@ -17,5 +17,5 @@
       "description": "在每台 Paseo 主机上统一管理 Claude Code、Codex 与 Antigravity 的原生会话与父子蜂群树、用量统计与热力图、/context 与 /status 遥测，以及 Skills、MCP 服务与插件开关。"
     }
   },
-  "requirements": { "paseo": ">=0.13.0" }
+  "requirements": { "paseo": ">=0.16.0" }
 }

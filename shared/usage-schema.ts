@@ -128,7 +128,8 @@ export type SessionContextStatus = z.infer<typeof SessionContextStatusSchema>;
 export const UsageRangeSchema = z.enum(["today", "24h", "7d", "14d", "30d", "month", "all", "custom"]);
 export type UsageRange = z.infer<typeof UsageRangeSchema>;
 export const UsageGranularitySchema = z.enum(["auto", "hour", "day", "week"]);
-export const UsageSortKeySchema = z.enum(["time", "tokens", "cost", "speed", "ttft"]);
+export const UsageSortKeySchema = z.enum(["time", "tokens", "cost", "speed", "ttft", "cacheHit"]);
+export type UsageSortKey = z.infer<typeof UsageSortKeySchema>;
 const customDate = z.iso.datetime({ offset: true }).nullable().default(null);
 export const UsageQueryInputSchema = z.object({
   range: UsageRangeSchema.default("today"),
@@ -185,10 +186,32 @@ export type UsageBreakdownRow = z.infer<typeof UsageBreakdownRowSchema>;
 export const UsageRequestLogSchema = z.object({
   id: z.string(), timestamp: nullableString, provider: ProviderSchema, vendor: z.string(), model: nullableString, normalizedModel: nullableString,
   sessionKey: z.string(), sessionTitle: z.string(), projectPath: z.string(), isSubagent: z.boolean(),
-  tokens: TokenBreakdownSchema, costUsd: measurement, speedTokPerSec: measurement, speedGranularity: speedGranularity.nullable(),
+  tokens: TokenBreakdownSchema, cacheHitRate: measurement.default(null), costUsd: measurement, speedTokPerSec: measurement, speedGranularity: speedGranularity.nullable(),
   ttftMs: measurement, durationMs: measurement, statusCode: measurement, isError: z.boolean(),
 });
 export type UsageRequestLog = z.infer<typeof UsageRequestLogSchema>;
+
+export const AgentTelemetryInputSchema = z.object({
+  agentId: z.string().min(1).max(200).optional(),
+  provider: z.string().min(1).max(120).optional(),
+  sessionId: z.string().min(1).max(200).optional(),
+  cwd: z.string().max(1000).optional(),
+});
+export type AgentTelemetryInput = z.input<typeof AgentTelemetryInputSchema>;
+export type AgentTelemetryQuery = z.output<typeof AgentTelemetryInputSchema>;
+
+export const AgentTelemetryOutputSchema = z.object({
+  found: z.boolean(),
+  sessionKey: nullableString,
+  provider: ProviderSchema.nullable(),
+  sessionId: nullableString,
+  state: SessionStateSchema,
+  models: z.array(z.string()),
+  telemetry: SessionContextStatusSchema.nullable(),
+  summary: SessionTelemetrySummarySchema.nullable(),
+  hasSwarm: z.boolean().default(false),
+});
+export type AgentTelemetryOutput = z.infer<typeof AgentTelemetryOutputSchema>;
 
 const facet = z.object({ id: z.string(), label: z.string(), requests: count });
 export const UsageOutputSchema = z.object({

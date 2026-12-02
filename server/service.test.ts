@@ -4,9 +4,10 @@ import { appendFile, cp, lstat, mkdir, readFile, readdir, rm, symlink, writeFile
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { ConversationInputSchema } from "../shared/conversation-schema";
 import { hostKey, resumeCommand } from "../shared/format";
 import { DeleteInputSchema, DetailOutputSchema, ListInputSchema, ListOutputSchema, PurgeInputSchema, RestoreInputSchema, TrashListOutputSchema } from "../shared/schema";
-import { UsageQueryInputSchema } from "../shared/usage-schema";
+import { AgentTelemetryInputSchema, UsageQueryInputSchema } from "../shared/usage-schema";
 import { discoverRoots, rootId } from "./roots";
 import { sessionKey } from "./scanner";
 import { SessionManager } from "./service";
@@ -3335,5 +3336,67 @@ describe("Parent-child swarm and subagent session hierarchy", () => {
     } finally {
       await host.cleanup();
     }
+  });
+
+  it("refreshes catalog on-demand (debounced) when detail() or conversation() misses a brand-new live session", async () => {
+    const initialId = randomUUID();
+    await writeTranscript(host, PROJECT, initialId, [user(initialId, "Initial session", { cwd: "/work/app" }), assistant(initialId, "Ready")]);
+
+    let nowMs = 1_750_000_000_000;
+    let rootsCalls = 0;
+    const m = new SessionManager({
+      paseoHome: host.paseo,
+      trashDir: host.trash,
+      now: () => nowMs,
+      alive: () => false,
+      roots: async () => {
+        rootsCalls += 1;
+        return host.roots;
+      },
+    });
+
+    // 1. Warm the catalog with the initial session (scan #1).
+    const firstList = await m.list(query());
+    assert.equal(firstList.total, 1);
+    assert.equal(rootsCalls, 1);
+
+    // 2. A brand-new live session appears on disk; agentTelemetry discovers its sessionKey without scanning.
+    const brandNewId = randomUUID();
+    await writeTranscript(host, PROJECT, brandNewId, [
+      user(brandNewId, "Brand new live prompt", { cwd: "/work/app" }),
+      assistant(brandNewId, "Brand new live reply"),
+    ]);
+    const telemetry = await m.agentTelemetry(
+      AgentTelemetryInputSchema.parse({ provider: "claude", sessionId: brandNewId, cwd: "/work/app" }),
+    );
+    assert.equal(telemetry.found, true);
+    assert.equal(telemetry.sessionKey, key(brandNewId));
+    assert.equal(m.lookupCatalogSession("claude", brandNewId, "/work/app"), null, "brand-new session is not yet in cached catalog");
+    const rootsBeforeDetail = rootsCalls;
+
+    // 3. Clicking "Open Session Manager" immediately resolves detail() AND conversation() via one debounced refresh!
+    const [detailOut, convOut] = await Promise.all([
+      m.detail(key(brandNewId)),
+      m.conversation(ConversationInputSchema.parse({ key: key(brandNewId), limit: 10 })),
+    ]);
+    assert.equal(DetailOutputSchema.parse(detailOut).session.sessionId, brandNewId);
+    assert.equal(convOut.totalTurns, 2);
+    assert.equal(rootsCalls, rootsBeforeDetail + 1, "concurrent detail() + conversation() join a single on-demand refresh");
+
+    // 4. Missing bogus keys within the 1.5s debounce window do NOT trigger extra full scans.
+    await assert.rejects(() => m.detail(key(randomUUID())), /not_found/);
+    await assert.rejects(() => m.detail(key(randomUUID())), /not_found/);
+    assert.equal(rootsCalls, rootsBeforeDetail + 1, "miss refreshes are debounced within 1.5s");
+
+    // 5. Once 2s elapse past the debounce window, another newly created session resolves cleanly on detail()!
+    nowMs += 2_000;
+    const laterId = randomUUID();
+    await writeTranscript(host, PROJECT, laterId, [
+      user(laterId, "Later live session", { cwd: "/work/app" }),
+      assistant(laterId, "Later reply"),
+    ]);
+    const laterDetail = DetailOutputSchema.parse(await m.detail(key(laterId)));
+    assert.equal(laterDetail.session.sessionId, laterId);
+    assert.equal(rootsCalls, rootsBeforeDetail + 2);
   });
 });

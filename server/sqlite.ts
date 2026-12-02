@@ -38,8 +38,11 @@ async function inspectSqliteFile(dbPath: string): Promise<{ valid: boolean; walH
  */
 
 interface SqliteStatement {
-  all(): Record<string, unknown>[];
+  all(...params: unknown[]): Record<string, unknown>[];
 }
+
+export type SqliteQueryParam = string | number | null;
+export type SqliteStatementSpec = string | { sql: string; params?: readonly SqliteQueryParam[] };
 
 interface SqliteDatabase {
   prepare(sql: string): SqliteStatement;
@@ -74,10 +77,15 @@ export interface SqliteBatchResult {
   failed: boolean;
 }
 
+function runStatement(db: SqliteDatabase, spec: SqliteStatementSpec): Record<string, unknown>[] {
+  if (typeof spec === "string") return db.prepare(spec).all();
+  return db.prepare(spec.sql).all(...(spec.params ?? []));
+}
+
 function tryQueryBatch(
   DatabaseSync: DatabaseSyncCtor,
   target: string,
-  sqls: readonly string[],
+  sqls: readonly SqliteStatementSpec[],
   options: { readOnly?: boolean; timeout?: number },
 ): (Record<string, unknown>[] | null)[] {
   let db: SqliteDatabase | null = null;
@@ -87,10 +95,10 @@ function tryQueryBatch(
     for (let i = 0; i < sqls.length; i += 1) {
       if (i === 0) {
         // Primary query must succeed on this open strategy; otherwise retry with next strategy.
-        out.push(db.prepare(sqls[i]).all());
+        out.push(runStatement(db, sqls[i]));
       } else {
         try {
-          out.push(db.prepare(sqls[i]).all());
+          out.push(runStatement(db, sqls[i]));
         } catch {
           // Optional secondary table (e.g. conversations_fts) may not exist on older schemas.
           out.push(null);
@@ -107,7 +115,7 @@ function tryQueryBatch(
   }
 }
 
-export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly string[]): Promise<SqliteBatchResult> {
+export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly SqliteStatementSpec[]): Promise<SqliteBatchResult> {
   if (sqls.length === 0) return { results: [], failed: false };
   const inspected = await inspectSqliteFile(dbPath);
   if (!inspected) return { results: sqls.map(() => null), failed: false };
@@ -147,12 +155,21 @@ export async function querySqliteReadOnlyBatch(dbPath: string, sqls: readonly st
   return { results: sqls.map(() => null), failed: true };
 }
 
-export async function querySqliteReadOnlyResult(dbPath: string, sql: string): Promise<SqliteQueryResult> {
-  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [sql]);
+export async function querySqliteReadOnlyResult(
+  dbPath: string,
+  sql: string,
+  params?: readonly SqliteQueryParam[],
+): Promise<SqliteQueryResult> {
+  const spec: SqliteStatementSpec = params && params.length > 0 ? { sql, params } : sql;
+  const { results, failed } = await querySqliteReadOnlyBatch(dbPath, [spec]);
   return { rows: results[0] ?? null, failed };
 }
 
-export async function querySqliteReadOnly(dbPath: string, sql: string): Promise<Record<string, unknown>[] | null> {
-  const { rows } = await querySqliteReadOnlyResult(dbPath, sql);
+export async function querySqliteReadOnly(
+  dbPath: string,
+  sql: string,
+  params?: readonly SqliteQueryParam[],
+): Promise<Record<string, unknown>[] | null> {
+  const { rows } = await querySqliteReadOnlyResult(dbPath, sql, params);
   return rows;
 }
