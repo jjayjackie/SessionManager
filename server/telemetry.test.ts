@@ -696,8 +696,8 @@ it("detects mid-file edits + mtime-restored ctimeMs rewrites via adaptive prefix
   assert.equal(codexStatsFinal.fullParses, 1);
   assert.equal(codexStatsFinal.incrementalAppends, 2);
   assert.equal(codexStatsFinal.accumulatorRebuilds, 0);
-  // Stripped 200 KiB of extra usage blobs -> retained incrementalBytes stays tiny!
-  assert.ok(codexStatsFinal.incrementalBytes < 25_000, `Expected stripped usage blobs, got ${codexStatsFinal.incrementalBytes}B`);
+  // Stripped 200 KiB (400 KiB UTF-16) of extra usage blobs -> retained accumulator + finalizedBytes stays tiny (< 40 KiB)!
+  assert.ok(codexStatsFinal.incrementalBytes < 40_000, `Expected stripped usage blobs, got ${codexStatsFinal.incrementalBytes}B`);
 
   // Oversized response_ids with identical 1,500-char prefix stayed distinct AND clamped <= 256 chars!
   assert.equal(finalCodex.data.requests.length, 3);

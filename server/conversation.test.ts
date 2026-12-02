@@ -2462,13 +2462,13 @@ it("compacts older step previews inside a single huge open turn under budget whi
 
   // 6. Search targeting a needle inside compacted step #12 finds Turn 1 cleanly and caches the search result!
   const search1 = ConversationOutputSchema.parse(
-    await compactReader.read(session, ConversationInputSchema.parse({ key: session.key, search: "STEP_NEEDLE_012", limit: 10 })),
+    await compactReader.read(session, ConversationInputSchema.parse({ key: session.key, search: "STEP_NEEDLE_012", limit: 10, maxInlineSteps: 6 })),
   );
   assert.equal(search1.matchedTurns, 1);
   assert.equal(search1.turns[0].id, openTurn.id);
   const stepHydrationsAfterSearch1 = compactReader.getStats().stepHydrations;
   const search2 = ConversationOutputSchema.parse(
-    await compactReader.read(session, ConversationInputSchema.parse({ key: session.key, search: "STEP_NEEDLE_012", limit: 10 })),
+    await compactReader.read(session, ConversationInputSchema.parse({ key: session.key, search: "STEP_NEEDLE_012", limit: 10, maxInlineSteps: 6 })),
   );
   assert.equal(search2.matchedTurns, 1);
   assert.equal(compactReader.getStats().searchCacheHits, 1);

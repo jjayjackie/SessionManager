@@ -165,9 +165,6 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label = "Operati
       settled = true;
       rejectPromise(new BudgetTimeoutError(`${label} timed out after ${Math.ceil(timeoutMs)}ms`));
     }, Math.ceil(timeoutMs));
-    if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
-      timer.unref();
-    }
     promise.then(
       (value) => {
         if (settled) return;

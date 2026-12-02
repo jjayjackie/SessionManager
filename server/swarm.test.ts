@@ -469,6 +469,8 @@ it("invalidates SwarmReader cache on same-size mtime-restored rewrites via ctime
   const mutatedBoard = `${JSON.stringify({ seq: 1, agent: "coordinator", time: "2026-02-01 12:00:01", text: "BRAVO_POST" })}\n`;
   assert.equal(Buffer.byteLength(initialBoard, "utf8"), Buffer.byteLength(mutatedBoard, "utf8"));
   await writeFileDeep(boardPath, initialBoard);
+  const fixedTime = new Date(Math.floor(Date.now() / 1000) * 1000 - 10_000);
+  await utimes(boardPath, fixedTime, fixedTime);
 
   const reader = new SwarmReader();
   const first = SwarmStatusOutputSchema.parse(await reader.read(host.roots, coordId, 10));
@@ -477,7 +479,7 @@ it("invalidates SwarmReader cache on same-size mtime-restored rewrites via ctime
   const stBefore = await stat(boardPath);
   await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
   await writeFileDeep(boardPath, mutatedBoard);
-  await utimes(boardPath, stBefore.atime, stBefore.mtime);
+  await utimes(boardPath, fixedTime, fixedTime);
   const stAfter = await stat(boardPath);
   assert.equal(stAfter.size, stBefore.size);
   assert.equal(stAfter.mtimeMs, stBefore.mtimeMs);
