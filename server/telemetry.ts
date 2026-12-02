@@ -1,7 +1,7 @@
-import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { createHash, type Hash } from "node:crypto";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { ProviderId, SessionState } from "../shared/schema";
 import {
   CONTEXT_CATEGORY_KEYS,
@@ -33,7 +33,7 @@ import type { CatalogSession, FileInfo } from "./scanner";
 import { summarizeUsage } from "./usage";
 
 type RecordValue = Record<string, unknown>;
-type Request = Omit<UsageRequestLog, "provider" | "sessionKey" | "sessionTitle" | "projectPath"> & {
+type Request = Omit<UsageRequestLog, "provider" | "sessionKey" | "sessionTitle" | "projectPath" | "cacheHitRate"> & {
   role: string;
   rawModel: string | null;
   displayLabel?: string | null;
@@ -58,6 +58,10 @@ export interface ParsedTelemetry {
   compactions: CompactionEvent[];
   quotas: QuotaGroupSnapshot[];
   timings: Timing[];
+  /** True when `timeline` is already sorted by `timeOrder` (enables O(1) tail slice without copying/sorting). */
+  timelineChronological?: boolean;
+  /** True when `timings` is already sorted by `timeOrder` (skips copying/sorting in `buildTelemetry`). */
+  timingsChronological?: boolean;
   turns: number | null;
   steps: number | null;
   toolTimeMs: number | null;
@@ -65,17 +69,76 @@ export interface ParsedTelemetry {
   contextCategories: { weights: Partial<Record<ContextCategoryKey, number>>; exact: boolean; nativeTokens?: boolean } | null;
 }
 
+const MAX_META_STRING_CHARS = 256;
+
 const object = (value: unknown): RecordValue =>
   value && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
 const str = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+const clampedStr = (value: unknown, max = MAX_META_STRING_CHARS): string => {
+  const raw = str(value);
+  return raw.length <= max ? raw : raw.slice(0, max);
+};
+const clampedId = (value: unknown, max = MAX_META_STRING_CHARS): string => {
+  const raw = str(value);
+  if (raw.length <= max) return raw;
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `${raw.slice(0, Math.max(0, max - 17))}:${digest}`;
+};
 const number = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
 const count = (value: unknown): number | null => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 const positive = (value: unknown): number | null => count(value) || null;
 
 function timestamp(value: unknown): string | null {
   const epoch = number(value);
-  const ms = epoch === null ? Date.parse(str(value)) : epoch < 1e12 ? epoch * 1000 : epoch;
+  if (epoch === null) {
+    const raw = str(value);
+    if (!raw || raw.length > 64) return null;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
+  }
+  const ms = epoch < 1e12 ? epoch * 1000 : epoch;
   return Number.isFinite(ms) && Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : null;
+}
+
+function strBytes(value: string | null | undefined): number {
+  return value ? value.length * 2 : 0;
+}
+
+function estimateRequestBytes(row: Request): number {
+  return (
+    320 +
+    strBytes(row.id) +
+    strBytes(row.timestamp) +
+    strBytes(row.vendor) +
+    strBytes(row.model) +
+    strBytes(row.normalizedModel) +
+    strBytes(row.role) +
+    strBytes(row.rawModel) +
+    strBytes(row.displayLabel) +
+    strBytes(row.timingId)
+  );
+}
+
+function estimateTimelineEventBytes(ev: StatusEvent): number {
+  return 112 + strBytes(ev.kind) + strBytes(ev.timestamp) + strBytes(ev.model) + strBytes(ev.detail);
+}
+
+function estimateTimingBytes(t: Timing): number {
+  return 128 + strBytes(t.id) + strBytes(t.timestamp) + strBytes(t.model);
+}
+
+function estimateCompactionBytes(c: CompactionEvent): number {
+  return 96 + strBytes(c.timestamp) + strBytes(c.model);
+}
+
+function estimateQuotaBytes(q: QuotaGroupSnapshot): number {
+  return (
+    160 +
+    strBytes(q.label) +
+    strBytes(q.observedAt) +
+    strBytes(q.fiveHour?.resetsAt) +
+    strBytes(q.weekly?.resetsAt)
+  );
 }
 
 function empty(): ParsedTelemetry {
@@ -145,7 +208,8 @@ function computeSpeed(outputTokens: number | null, durationMs: number | null): n
   return speed;
 }
 
-function tokensFor(provider: ProviderId, usage: RecordValue): TokenBreakdown {
+function tokensFor(provider: ProviderId, rawUsage: Partial<Record<string, unknown>>): TokenBreakdown {
+  const usage = object(rawUsage);
   if (provider === "antigravity") return normalizeAntigravityTokens(usage);
   const nativeInput = count(usage.input_tokens);
   const output = count(usage.output_tokens);
@@ -192,27 +256,31 @@ function request(
     timingId?: string;
   } = {},
 ): Request {
-  const vendor = options.vendor || "session_log";
-  const normalizedModel = model ? normalizeModelId(model) : null;
+  const safeId = clampedId(id);
+  const vendor = clampedStr(options.vendor) || "session_log";
+  const safeModel = model ? clampedStr(model) : null;
+  const normalizedModel = safeModel ? clampedStr(normalizeModelId(safeModel)) : null;
+  const safeRawModel = options.rawModel !== undefined ? (options.rawModel ? clampedStr(options.rawModel) : null) : safeModel;
   const durationMs = options.durationMs ?? options.generation?.durationMs ?? null;
   const ttftMs = options.ttftMs ?? options.generation?.ttftMs ?? null;
   const statusCode = options.statusCode ?? null;
   const isError = options.isError ?? (statusCode !== null && statusCode >= 400);
   const speedTokPerSec = isError ? null : computeSpeed(tokens.output, durationMs);
+  const rawDisplayLabel = options.displayLabel ?? options.generation?.tier ?? null;
   return {
-    id, timestamp: at, vendor, model, normalizedModel, tokens, costUsd: estimateCostUsd(provider, vendor, normalizedModel, tokens),
+    id: safeId, timestamp: at, vendor, model: safeModel, normalizedModel, tokens, costUsd: estimateCostUsd(provider, vendor, normalizedModel, tokens),
     isSubagent: options.isSubagent ?? false, statusCode, isError,
     speedTokPerSec,
     speedGranularity: !isError && (durationMs !== null || ttftMs !== null) ? "generation" : null,
     durationMs: isError ? null : durationMs,
     ttftMs: isError ? null : ttftMs,
-    role: options.role ?? "main",
-    rawModel: options.rawModel ?? model,
-    displayLabel: options.displayLabel ?? options.generation?.tier ?? null,
+    role: clampedStr(options.role) || "main",
+    rawModel: safeRawModel,
+    displayLabel: rawDisplayLabel ? clampedStr(rawDisplayLabel) : null,
     roleKind: options.roleKind,
     contextWindow: options.contextWindow ?? null,
     contextUsedOverride: options.contextUsedOverride ?? null,
-    timingId: options.timingId,
+    timingId: options.timingId ? clampedId(options.timingId) : undefined,
   };
 }
 
@@ -220,13 +288,15 @@ function event(
   kind: StatusEvent["kind"], at: string | null, model: string | null,
   detail: string | null = null, durationMs: number | null = null, ttftMs: number | null = null, errorStatus: number | null = null,
 ): StatusEvent {
-  return { kind, timestamp: at, model, detail, durationMs, ttftMs, errorStatus };
-}
-
-function compact(data: ParsedTelemetry, at: string | null, model: string | null, preTokens: number | null, postTokens: number | null) {
-  data.compactions.push({ timestamp: at, model, preTokens, postTokens });
-  data.timeline.push(event("compacted", at, model));
-  data.context = { request: null, model, window: null, postTokens };
+  return {
+    kind,
+    timestamp: at,
+    model: model ? clampedStr(model) : null,
+    detail: detail ? clampedStr(detail) : null,
+    durationMs,
+    ttftMs,
+    errorStatus,
+  };
 }
 
 function timeOrder<T extends { timestamp: string | null }>(a: T, b: T): number {
@@ -235,6 +305,12 @@ function timeOrder<T extends { timestamp: string | null }>(a: T, b: T): number {
 
 type ReadRecords = (record: (value: RecordValue, line: number) => void) => Promise<void>;
 
+interface TelemetryAccumulator {
+  readonly feed: (o: RecordValue, line: number) => void;
+  finalize(): ParsedTelemetry;
+  estimateBytes(): number;
+}
+
 interface ClaudeTimingTracker {
   startMs: number | null;
   firstFrameMs: number | null;
@@ -242,15 +318,20 @@ interface ClaudeTimingTracker {
   lastFrameMs: number | null;
 }
 
-async function parseClaude(
-  read: ReadRecords,
+function createClaudeAccumulator(
   sessionId: string,
   subagent: boolean,
   source: string,
   treatSidechainAsMain = false,
-): Promise<ParsedTelemetry> {
-  const data = empty();
+  appendErrorEvents = false,
+): TelemetryAccumulator {
+  const safeSessionId = clampedId(sessionId);
+  const safeSource = clampedStr(source);
   const requests = new Map<string, Request>();
+  const materializedRequests = new Map<string, Request>();
+  const materializedGenTimings = new Map<string, Timing>();
+  const materializedErrorEvents = new Map<string, StatusEvent>();
+  const dirtyRequestIds = new Set<string>();
   const byMessage = new Map<string, string>();
   const tools = new Map<string, number>();
   const turnRequests = new Set<string>();
@@ -259,17 +340,63 @@ async function parseClaude(
   const apiRequestSnapshots = new Map<string, Partial<Record<ContextCategoryKey, number>>>();
   const reqTimings = new Map<string, ClaudeTimingTracker>();
   const turnTimings: Timing[] = [];
+  const timeline: StatusEvent[] = [];
+  const compactions: CompactionEvent[] = [];
+  let turns: number | null = null;
+  let toolTimeMs: number | null = null;
+  let contextRequest: Request | null = null;
+  let contextRequestId: string | null = null;
+  let contextModel: string | null = null;
+  let contextPostTokens: number | null = null;
   let lastMainPromptMs: number | null = null;
   let lastSidePromptMs: number | null = null;
+
+  // O(1) chronological order flags & exact retained string-byte accounting.
+  let timelineChronological = true;
+  let lastTimelineTs = "";
+  let turnTimingsChronological = true;
+  let lastTurnTimingTs = "";
+  let genTimingsChronological = true;
+  let lastGenTimingTs = "";
+  let requestsBytes = 0;
+  let materializedRequestsBytes = 0;
+  let genTimingsBytes = 0;
+  let turnTimingsBytes = 0;
+  let timelineBytes = 0;
+  let compactionsBytes = 0;
+
+  const pushTimelineEvent = (ev: StatusEvent): void => {
+    const ts = ev.timestamp ?? "";
+    if (timelineChronological && lastTimelineTs.localeCompare(ts) > 0) {
+      timelineChronological = false;
+    } else if (timelineChronological) {
+      lastTimelineTs = ts;
+    }
+    timeline.push(ev);
+    timelineBytes += estimateTimelineEventBytes(ev);
+  };
+
+  const pushTurnTiming = (t: Timing): void => {
+    const ts = t.timestamp ?? "";
+    if (turnTimingsChronological && lastTurnTimingTs.localeCompare(ts) > 0) {
+      turnTimingsChronological = false;
+    } else if (turnTimingsChronological) {
+      lastTurnTimingTs = ts;
+    }
+    turnTimings.push(t);
+    turnTimingsBytes += estimateTimingBytes(t);
+  };
 
   // Context window category weights (system/tools from latest api-request-shape + post-compaction messages).
   let shapeWeights: Partial<Record<ContextCategoryKey, number>> = {};
   let msgWeights: Partial<Record<ContextCategoryKey, number>> = {};
   const assistantMsgWeights = new Map<string, { agent: number; tool: number; seen: Set<string> }>();
+  let assistantSeenCount = 0;
   let assistantAgentTotal = 0;
   let assistantToolTotal = 0;
   const promptSnapshots = new Map<string, Partial<Record<ContextCategoryKey, number>>>();
   let frozenContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
+
   // O(1) snapshot using rolling assistant totals minus the selected request's own contribution.
   const snapshotClaudeConversationWeights = (excludeReqId: string | null): Partial<Record<ContextCategoryKey, number>> => {
     const conv: Partial<Record<ContextCategoryKey, number>> = {};
@@ -287,11 +414,11 @@ async function parseClaude(
   const snapshotClaudePromptWeights = (excludeReqId: string | null): Partial<Record<ContextCategoryKey, number>> =>
     mergeClaudeShapeAndConv(snapshotClaudeConversationWeights(excludeReqId));
 
-  await read((o, line) => {
+  const feed = (o: RecordValue, line: number): void => {
     const at = timestamp(o.timestamp);
     const atMs = at ? Date.parse(at) : null;
     if (o.type === "api-request") {
-      const apiId = str(o.id);
+      const apiId = clampedId(o.id);
       if (apiId) {
         if (atMs !== null) apiRequests.set(apiId, atMs);
         // Freeze conversation weights at dispatch time; merge api-request-shape when the assistant frame arrives.
@@ -331,11 +458,11 @@ async function parseClaude(
       return;
     }
     const message = object(o.message);
-    const rawModel = str(message.model);
+    const rawModel = clampedStr(message.model);
     const model = rawModel === "<synthetic>" ? null : rawModel || null;
     const isSubagentRecord = subagent || o.isSidechain === true;
     const sidechain = treatSidechainAsMain ? false : isSubagentRecord;
-    const uuid = str(o.uuid);
+    const uuid = clampedId(o.uuid);
 
     if (o.type === "user" && atMs !== null) {
       if (sidechain) lastSidePromptMs = atMs;
@@ -346,14 +473,15 @@ async function parseClaude(
       for (const item of message.content) {
         const block = object(item);
         if (atMs !== null) {
-          if (o.type === "assistant" && block.type === "tool_use" && str(block.id) && !tools.has(str(block.id))) {
-            tools.set(str(block.id), atMs);
+          if (o.type === "assistant" && block.type === "tool_use") {
+            const toolId = clampedId(block.id);
+            if (toolId && !tools.has(toolId)) tools.set(toolId, atMs);
           }
           if (o.type === "user" && block.type === "tool_result") {
-            const id = str(block.tool_use_id);
+            const id = clampedId(block.tool_use_id);
             const start = tools.get(id);
             if (start !== undefined && atMs >= start) {
-              data.toolTimeMs = (data.toolTimeMs ?? 0) + atMs - start;
+              toolTimeMs = (toolTimeMs ?? 0) + atMs - start;
               tools.delete(id);
             }
           }
@@ -384,17 +512,18 @@ async function parseClaude(
       const statusCode = count(o.apiErrorStatus);
       if (rawModel === "<synthetic>" && (statusCode === null || statusCode < 400)) return;
       const tokens = tokensFor("claude", rawModel === "<synthetic>" ? {} : object(message.usage));
-      const requestId = str(o.requestId);
-      const messageId = str(message.id);
+      const requestId = clampedId(o.requestId);
+      const messageId = clampedId(message.id);
       if (tokens.total === null && tokens.input === null && tokens.output === null && statusCode === null) return;
-      const id = JSON.stringify([str(o.sessionId) || sessionId, requestId || messageId || uuid || [source, line]]);
+      const recSessionId = clampedId(o.sessionId) || safeSessionId;
+      const id = clampedId(JSON.stringify([recSessionId, requestId || messageId || uuid || [safeSource, line]]));
       const priorId = messageId ? byMessage.get(messageId) : undefined;
       const prior = requests.get(id) ?? (priorId ? requests.get(priorId) : undefined);
       const currentId = requestId ? id : priorId ?? id;
       // Preserve a stable generation timing ID derived from message.id (or first-seen ID) across late requestId rekeying.
       const stableTimingId =
         prior?.timingId ??
-        (messageId ? JSON.stringify([str(o.sessionId) || sessionId, "msg", messageId]) : currentId);
+        (messageId ? clampedId(JSON.stringify([recSessionId, "msg", messageId])) : currentId);
       const next = request("claude", currentId, prior?.timestamp ?? at, model ?? prior?.model ?? null,
         tokens.total === null && prior?.tokens.total != null ? prior.tokens : tokens, {
           isSubagent: isSubagentRecord,
@@ -405,6 +534,19 @@ async function parseClaude(
         });
       if (prior && prior.id !== currentId) {
         requests.delete(prior.id);
+        requestsBytes = Math.max(0, requestsBytes - estimateRequestBytes(prior));
+        const prevMat = materializedRequests.get(prior.id);
+        if (prevMat) {
+          materializedRequests.delete(prior.id);
+          materializedRequestsBytes = Math.max(0, materializedRequestsBytes - estimateRequestBytes(prevMat));
+        }
+        const prevGt = materializedGenTimings.get(prior.id);
+        if (prevGt) {
+          materializedGenTimings.delete(prior.id);
+          genTimingsBytes = Math.max(0, genTimingsBytes - estimateTimingBytes(prevGt));
+        }
+        materializedErrorEvents.delete(prior.id);
+        dirtyRequestIds.delete(prior.id);
         if (turnRequests.delete(prior.id)) turnRequests.add(currentId);
         const oldTiming = reqTimings.get(prior.id);
         if (oldTiming) {
@@ -423,11 +565,15 @@ async function parseClaude(
         }
       }
       if (messageId) byMessage.set(messageId, currentId);
+      const replaced = requests.get(currentId);
+      if (replaced) requestsBytes = Math.max(0, requestsBytes - estimateRequestBytes(replaced));
       requests.set(currentId, next);
+      requestsBytes += estimateRequestBytes(next);
+      dirtyRequestIds.add(currentId);
 
       // Track per-request timing from api-request / requestRef + thinkingDurationMs / toolInputStreamMs.
       const refRaw = o.requestRef;
-      const refId = typeof refRaw === "string" ? refRaw.trim() : str(object(refRaw).id);
+      const refId = clampedId(typeof refRaw === "string" ? refRaw : object(refRaw).id);
       const apiStart = refId ? apiRequests.get(refId) ?? null : null;
       const existingTiming = reqTimings.get(currentId);
       const streamHint = number(o.thinkingDurationMs) ?? number(o.toolInputStreamMs) ?? 0;
@@ -474,9 +620,17 @@ async function parseClaude(
               : typeof block.thinking === "string"
                 ? block.thinking
                 : "";
-          const sig = JSON.stringify([str(block.type), str(block.id), str(block.name), blockLen, preview.slice(0, 64), preview.slice(-32)]);
+          const sig = JSON.stringify([
+            clampedStr(block.type, 64),
+            clampedId(block.id, 128),
+            clampedStr(block.name, 128),
+            blockLen,
+            preview.slice(0, 64),
+            preview.slice(-32),
+          ]);
           if (entry.seen.has(sig)) continue;
           entry.seen.add(sig);
+          assistantSeenCount += 1;
           if (isTool) {
             entry.tool += blockLen;
             assistantToolTotal += blockLen;
@@ -488,7 +642,10 @@ async function parseClaude(
       }
 
       if (!sidechain && totalInput(next.tokens) !== null) {
-        data.context = { request: next, model: next.model, window: null, postTokens: null };
+        contextRequest = next;
+        contextRequestId = currentId;
+        contextModel = next.model;
+        contextPostTokens = null;
         frozenContextWeights = promptSnapshots.get(currentId) ?? snapshotClaudePromptWeights(currentId);
         turnRequests.add(currentId);
       }
@@ -498,9 +655,18 @@ async function parseClaude(
     if (o.subtype === "compact_boundary") {
       if (uuid) boundaryIds.add(uuid);
       const metadata = object(o.compactMetadata);
-      compact(data, at, data.context.model, count(metadata.preTokens ?? o.preTokens), count(metadata.postTokens ?? o.postTokens));
+      const preTokens = count(metadata.preTokens ?? o.preTokens);
+      const postTokens = count(metadata.postTokens ?? o.postTokens);
+      const compEv: CompactionEvent = { timestamp: at, model: contextModel, preTokens, postTokens };
+      compactions.push(compEv);
+      compactionsBytes += estimateCompactionBytes(compEv);
+      pushTimelineEvent(event("compacted", at, contextModel));
+      contextRequest = null;
+      contextRequestId = null;
+      contextPostTokens = postTokens;
       msgWeights = {};
       assistantMsgWeights.clear();
+      assistantSeenCount = 0;
       assistantAgentTotal = 0;
       assistantToolTotal = 0;
       promptSnapshots.clear();
@@ -514,9 +680,9 @@ async function parseClaude(
         ? rows.reduce((sum, row) => sum + (row?.tokens.output ?? 0), 0) : null;
       const models = new Set(rows.map((row) => row?.model ?? null));
       const turnModel = models.size === 1 ? rows[0]?.model ?? null : null;
-      data.turns = (data.turns ?? 0) + 1;
-      turnTimings.push({
-        id: uuid ? `claude-turn:${uuid}` : `claude-turn:${sessionId}:${line}`,
+      turns = (turns ?? 0) + 1;
+      pushTurnTiming({
+        id: uuid ? `claude-turn:${uuid}` : `claude-turn:${safeSessionId}:${line}`,
         timestamp: at,
         model: turnModel,
         output,
@@ -524,85 +690,221 @@ async function parseClaude(
         ttftMs: null,
         granularity: "turn",
       });
-      data.timeline.push(event("turn_complete", at, turnModel, null, duration));
+      pushTimelineEvent(event("turn_complete", at, turnModel, null, duration));
       turnRequests.clear();
     }
-  });
+  };
 
-  // Finalize per-request TTFT and generation speed on Claude requests.
-  const genTimings: Timing[] = [];
-  for (const row of requests.values()) {
-    const tr = reqTimings.get(row.id);
-    if (!tr || row.isError) continue;
-    let ttftMs: number | null = null;
-    if (tr.startMs !== null && tr.firstFrameMs !== null && tr.firstFrameMs >= tr.startMs) {
-      ttftMs = Math.max(0, tr.firstFrameMs - tr.firstStreamMs - tr.startMs);
+  const setGenTiming = (id: string, timing: Timing): void => {
+    const prev = materializedGenTimings.get(id);
+    if (prev) {
+      genTimingsBytes = Math.max(0, genTimingsBytes - estimateTimingBytes(prev));
+      if (prev.timestamp !== timing.timestamp) genTimingsChronological = false;
+    } else if (genTimingsChronological) {
+      const ts = timing.timestamp ?? "";
+      if (lastGenTimingTs.localeCompare(ts) > 0) genTimingsChronological = false;
+      else lastGenTimingTs = ts;
     }
-    let durationMs: number | null = null;
-    if (tr.startMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.startMs) {
-      durationMs = tr.lastFrameMs - tr.startMs;
-    } else if (tr.firstFrameMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.firstFrameMs) {
-      durationMs = tr.lastFrameMs - tr.firstFrameMs + tr.firstStreamMs;
-    }
-    if (durationMs !== null && durationMs >= 25) {
-      row.durationMs = durationMs;
-      row.ttftMs = ttftMs;
-      row.speedTokPerSec = computeSpeed(row.tokens.output, durationMs);
-      row.speedGranularity = "generation";
-      if (treatSidechainAsMain || !row.isSubagent) {
-        genTimings.push({
-          id: `claude-gen:${row.timingId ?? row.id}`,
-          timestamp: row.timestamp,
-          model: row.model,
-          output: row.tokens.output,
-          durationMs,
-          ttftMs,
-          granularity: "generation",
-        });
+    materializedGenTimings.set(id, timing);
+    genTimingsBytes += estimateTimingBytes(timing);
+  };
+
+  const deleteGenTiming = (id: string): void => {
+    const prev = materializedGenTimings.get(id);
+    if (!prev) return;
+    materializedGenTimings.delete(id);
+    genTimingsBytes = Math.max(0, genTimingsBytes - estimateTimingBytes(prev));
+  };
+
+  const finalize = (): ParsedTelemetry => {
+    for (const id of dirtyRequestIds) {
+      const rawRow = requests.get(id);
+      if (!rawRow) {
+        const prevMat = materializedRequests.get(id);
+        if (prevMat) {
+          materializedRequests.delete(id);
+          materializedRequestsBytes = Math.max(0, materializedRequestsBytes - estimateRequestBytes(prevMat));
+        }
+        deleteGenTiming(id);
+        materializedErrorEvents.delete(id);
+        continue;
       }
-    } else if (ttftMs !== null) {
-      row.ttftMs = ttftMs;
+      const row: Request = { ...rawRow };
+      const tr = reqTimings.get(id);
+      if (tr && !row.isError) {
+        let ttftMs: number | null = null;
+        if (tr.startMs !== null && tr.firstFrameMs !== null && tr.firstFrameMs >= tr.startMs) {
+          ttftMs = Math.max(0, tr.firstFrameMs - tr.firstStreamMs - tr.startMs);
+        }
+        let durationMs: number | null = null;
+        if (tr.startMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.startMs) {
+          durationMs = tr.lastFrameMs - tr.startMs;
+        } else if (tr.firstFrameMs !== null && tr.lastFrameMs !== null && tr.lastFrameMs > tr.firstFrameMs) {
+          durationMs = tr.lastFrameMs - tr.firstFrameMs + tr.firstStreamMs;
+        }
+        if (durationMs !== null && durationMs >= 25) {
+          row.durationMs = durationMs;
+          row.ttftMs = ttftMs;
+          row.speedTokPerSec = computeSpeed(row.tokens.output, durationMs);
+          row.speedGranularity = "generation";
+          if (treatSidechainAsMain || !row.isSubagent) {
+            setGenTiming(id, {
+              id: `claude-gen:${row.timingId ?? row.id}`,
+              timestamp: row.timestamp,
+              model: row.model,
+              output: row.tokens.output,
+              durationMs,
+              ttftMs,
+              granularity: "generation",
+            });
+          } else {
+            deleteGenTiming(id);
+          }
+        } else {
+          if (ttftMs !== null) row.ttftMs = ttftMs;
+          deleteGenTiming(id);
+        }
+      } else {
+        deleteGenTiming(id);
+      }
+      const prevMat = materializedRequests.get(id);
+      if (prevMat) materializedRequestsBytes = Math.max(0, materializedRequestsBytes - estimateRequestBytes(prevMat));
+      materializedRequests.set(id, row);
+      materializedRequestsBytes += estimateRequestBytes(row);
+      if (appendErrorEvents && row.isError) {
+        materializedErrorEvents.set(id, event("error", row.timestamp, row.model, null, null, null, row.statusCode));
+      } else {
+        materializedErrorEvents.delete(id);
+      }
     }
-  }
-  data.timings = genTimings.length > 0 ? genTimings : turnTimings;
-  data.requests = [...requests.values()];
+    dirtyRequestIds.clear();
 
-  if ((treatSidechainAsMain || !subagent) && frozenContextWeights && Object.keys(frozenContextWeights).length > 0) {
-    data.contextCategories = { weights: frozenContextWeights, exact: false };
-  }
-  return data;
+    const data = empty();
+    data.toolTimeMs = toolTimeMs;
+    data.turns = turns;
+    data.compactions = compactions.map((item) => ({ ...item }));
+    if (materializedGenTimings.size > 0) {
+      data.timings = [...materializedGenTimings.values()];
+      data.timingsChronological = genTimingsChronological;
+    } else {
+      data.timings = [...turnTimings];
+      data.timingsChronological = turnTimingsChronological;
+    }
+    data.requests = [...materializedRequests.values()];
+    const resolvedContextReq =
+      contextRequestId !== null
+        ? (materializedRequests.get(contextRequestId) ?? (contextRequest ? { ...contextRequest } : null))
+        : null;
+    data.context = {
+      request: resolvedContextReq,
+      model: contextModel,
+      window: null,
+      postTokens: contextPostTokens,
+    };
+    if (appendErrorEvents && materializedErrorEvents.size > 0) {
+      data.timeline = [...timeline, ...materializedErrorEvents.values()];
+      data.timelineChronological = false;
+    } else {
+      data.timeline = [...timeline];
+      data.timelineChronological = timelineChronological;
+    }
+    if ((treatSidechainAsMain || !subagent) && frozenContextWeights && Object.keys(frozenContextWeights).length > 0) {
+      data.contextCategories = { weights: { ...frozenContextWeights }, exact: false };
+    }
+    return data;
+  };
+
+  const estimateBytes = (): number =>
+    1024 +
+    requestsBytes +
+    materializedRequestsBytes +
+    genTimingsBytes +
+    turnTimingsBytes +
+    timelineBytes +
+    compactionsBytes +
+    materializedErrorEvents.size * 160 +
+    byMessage.size * 128 +
+    tools.size * 96 +
+    apiRequests.size * 96 +
+    apiRequestSnapshots.size * 256 +
+    promptSnapshots.size * 256 +
+    assistantMsgWeights.size * 384 +
+    assistantSeenCount * 224 +
+    boundaryIds.size * 96;
+
+  return { feed, finalize, estimateBytes };
 }
 
-const CODEX_COUNTERS = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"];
-const usageSignature = (usage: RecordValue) => JSON.stringify(CODEX_COUNTERS.map((key) => count(usage[key])));
+const CODEX_COUNTERS = [
+  "input_tokens",
+  "cached_input_tokens",
+  "cache_write_input_tokens",
+  "output_tokens",
+  "reasoning_output_tokens",
+  "total_tokens",
+] as const;
+type CodexCounterKey = (typeof CODEX_COUNTERS)[number];
+type CodexUsageCounters = Record<CodexCounterKey, number | null>;
 
-function cumulativeDelta(previous: RecordValue, next: RecordValue): RecordValue | null {
-  const delta: RecordValue = {};
+function extractCodexUsageCounters(raw: unknown): CodexUsageCounters {
+  const u = object(raw);
+  return {
+    input_tokens: count(u.input_tokens),
+    cached_input_tokens: count(u.cached_input_tokens ?? u.cache_read_input_tokens ?? u.cache_read_tokens),
+    cache_write_input_tokens: count(u.cache_write_input_tokens ?? u.cache_creation_input_tokens ?? u.cache_write_tokens),
+    output_tokens: count(u.output_tokens),
+    reasoning_output_tokens: count(u.reasoning_output_tokens ?? u.thinking_tokens),
+    total_tokens: count(u.total_tokens),
+  };
+}
+
+function hasAnyCodexCounter(usage: CodexUsageCounters): boolean {
+  return (
+    usage.input_tokens !== null ||
+    usage.cached_input_tokens !== null ||
+    usage.cache_write_input_tokens !== null ||
+    usage.output_tokens !== null ||
+    usage.reasoning_output_tokens !== null ||
+    usage.total_tokens !== null
+  );
+}
+
+const usageSignature = (usage: CodexUsageCounters) => JSON.stringify(CODEX_COUNTERS.map((key) => usage[key]));
+
+function cumulativeDelta(previous: CodexUsageCounters, next: CodexUsageCounters): CodexUsageCounters | null {
+  const delta: CodexUsageCounters = {
+    input_tokens: null,
+    cached_input_tokens: null,
+    cache_write_input_tokens: null,
+    output_tokens: null,
+    reasoning_output_tokens: null,
+    total_tokens: null,
+  };
   for (const key of CODEX_COUNTERS) {
-    const before = count(previous[key]);
-    const after = count(next[key]);
+    const before = previous[key];
+    const after = next[key];
     if (before === null || after === null) continue;
     if (after < before) return null;
     delta[key] = after - before;
   }
-  return count(delta.total_tokens) ? delta : null;
+  return delta.total_tokens ? delta : null;
 }
 
 /** Finds the queued responses covered by a single cumulative snapshot. */
-function coveredPrimary(pending: readonly CodexCandidate[], delta: RecordValue): CodexCandidate[] {
-  const target = count(delta.total_tokens);
+function coveredPrimary(pending: readonly CodexCandidate[], delta: CodexUsageCounters): CodexCandidate[] {
+  const target = delta.total_tokens;
   if (!target) return [];
   const sums = CODEX_COUNTERS.map((): number | null => 0);
   for (const [index, entry] of pending.entries()) {
     for (const [i, key] of CODEX_COUNTERS.entries()) {
-      const value = count(entry.usage[key]);
+      const value = entry.usage[key];
       const sum = sums[i];
       sums[i] = sum === null || value === null ? null : sum + value;
     }
     const total = sums.at(-1);
     if (total == null || total > target) break;
     if (total === target && CODEX_COUNTERS.every((key, i) => {
-      const value = count(delta[key]);
+      const value = delta[key];
       return sums[i] === null || value === null || sums[i] === value;
     })) return pending.slice(0, index + 1);
   }
@@ -620,12 +922,13 @@ function quota(raw: unknown): QuotaWindow | null {
 }
 
 interface CodexCandidate {
+  orderIndex: number;
   thread: string;
   turn: string;
   rootTurn: string;
   id: string;
   at: string | null;
-  usage: RecordValue;
+  usage: CodexUsageCounters;
   model: string | null;
   window: number | null;
   epoch: number;
@@ -636,33 +939,115 @@ interface CodexCandidate {
   contextWeights: Partial<Record<ContextCategoryKey, number>> | null;
 }
 
-async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor: string): Promise<ParsedTelemetry> {
-  const data = empty();
+function estimateCodexCandidateBytes(c: CodexCandidate): number {
+  return (
+    260 +
+    strBytes(c.thread) +
+    strBytes(c.turn) +
+    strBytes(c.rootTurn) +
+    strBytes(c.id) +
+    strBytes(c.at) +
+    strBytes(c.model) +
+    (c.contextWeights ? 128 : 0)
+  );
+}
+
+function createCodexAccumulator(
+  sessionId: string,
+  configuredVendor: string,
+  onFullRebuild?: () => void,
+): TelemetryAccumulator {
+  const safeSessionId = clampedId(sessionId);
   const models = new Map<string, string>();
-  const primary = new Map<string, CodexCandidate>();
+  const primaryIds = new Set<string>();
+  const orderedCandidates: CodexCandidate[] = [];
+  const candidatesByTurnId = new Map<string, number[]>();
   const pendingPrimary = new Map<string, CodexCandidate[]>();
-  const fallbacks: CodexCandidate[] = [];
   const quotas = new Map<string, QuotaGroupSnapshot>();
   const turnEvents = new Map<string, { turn: string; rootTurn: string; event: StatusEvent; isMainThread: boolean }>();
+  const turnEventKeysByTurnId = new Map<string, string[]>();
   const turnStartMsByTurn = new Map<string, number>();
   const compactions = new Set<string>();
   const compactionsByExplicitKey = new Map<string, { event: CompactionEvent; retainedLen: number }>();
+  const baseCompactions: CompactionEvent[] = [];
+  const baseTimeline: StatusEvent[] = [];
+  let toolTimeMs: number | null = null;
+  let baseContext: ParsedTelemetry["context"] = { request: null, model: null, window: null, postTokens: null };
   let latestCompactionRetainedLen = 0;
   let seenUsageSinceCompaction = false;
-  let vendor = configuredVendor;
+  let vendor = clampedStr(configuredVendor);
   let model: string | null = null;
   let turn = "";
   let window: number | null = null;
   let windowEpoch = 0;
   let sequence = 0;
-  let baseline: RecordValue | null = null;
-  let lastCount: RecordValue | null = null;
+  let baseline: CodexUsageCounters | null = null;
+  let lastCount: CodexUsageCounters | null = null;
   let latestResponse: CodexCandidate | null = null;
   let latestLegacySignature: string | null = null;
   let currentModelPending = false;
   let baselineAfterCompaction = false;
   let compactedCopySignature: string | null = null;
   let previousCompaction: { line: number; type: string; explicitKey: string } | null = null;
+
+  // Incremental finalization state so appending 1 line updates aggregates/context/timings in O(1).
+  const materializedRequests: Request[] = [];
+  const candidateToReqIndex: number[] = [];
+  const outputByTurn = new Map<string, { tokens: number; complete: boolean; models: Set<string | null> }>();
+  const turnFirstReqIndex = new Map<string, { reqIndex: number; stepStartMs: number | null }>();
+  const genTimings: Timing[] = [];
+  const reqIndexToGenTimingIndex = new Map<number, number>();
+  const rootTurnsWithGenTtft = new Set<string>();
+  const turnToRoot = new Map<string, string>();
+  const turnTimelineEvents: StatusEvent[] = [];
+  const turnTimelineIdxByKey = new Map<string, number>();
+  const mainRootTurns = new Set<string>();
+  const timedTurns = new Set<string>();
+  const turnTimings: Timing[] = [];
+  const turnTimingIdxByKey = new Map<string, number>();
+  const fallbackTtftByRoot = new Map<string, Timing>();
+  const turnFallbackKeyByEventKey = new Map<string, string>();
+  const dirtyCandidateIndices = new Set<number>();
+  const dirtyTurnEventKeys = new Set<string>();
+  let latestContextEntry: {
+    candidateIndex: number;
+    reqIndex: number;
+    row: Request;
+    model: string | null;
+    itemWindow: number | null;
+    epoch: number;
+    contextWeights: Partial<Record<ContextCategoryKey, number>> | null;
+  } | null = null;
+  let needsFullRebuild = false;
+
+  // O(1) chronological order flags & exact retained string-byte accounting.
+  let baseTimelineChronological = true;
+  let lastBaseTimelineTs = "";
+  let turnTimelineChronological = true;
+  let lastTurnTimelineTs = "";
+  let genTimingsChronological = true;
+  let lastGenTimingTs = "";
+  let turnTimingsChronological = true;
+  let lastTurnTimingTs = "";
+  let candidatesBytes = 0;
+  let materializedReqBytes = 0;
+  let baseTimelineBytes = 0;
+  let turnTimelineBytes = 0;
+  let genTimingsBytes = 0;
+  let turnTimingsBytes = 0;
+  let compactionsBytes = 0;
+  let quotasBytes = 0;
+
+  const pushBaseTimeline = (ev: StatusEvent): void => {
+    const ts = ev.timestamp ?? "";
+    if (baseTimelineChronological && lastBaseTimelineTs.localeCompare(ts) > 0) {
+      baseTimelineChronological = false;
+    } else if (baseTimelineChronological) {
+      lastBaseTimelineTs = ts;
+    }
+    baseTimeline.push(ev);
+    baseTimelineBytes += estimateTimelineEventBytes(ev);
+  };
 
   // Per-step wall-clock timing tracker for Codex main-thread requests (only populated when timestamps strictly advance).
   let stepStartMs: number | null = null;
@@ -673,6 +1058,26 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
   let pendingStepReplyWeights: Partial<Record<ContextCategoryKey, number>> = {};
   let frozenContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
   let awaitingPostCompactionPrompt = false;
+
+  const markCandidateWindowUpdated = (item: CodexCandidate, nextWindow: number | null) => {
+    const resolved = nextWindow ?? item.window;
+    if (resolved === item.window) return;
+    item.window = resolved;
+    if (timedTurns.has(item.rootTurn)) needsFullRebuild = true;
+    else dirtyCandidateIndices.add(item.orderIndex);
+  };
+
+  const registerCandidate = (candidate: CodexCandidate) => {
+    orderedCandidates.push(candidate);
+    candidatesBytes += estimateCodexCandidateBytes(candidate);
+    if (candidate.turn) {
+      const list = candidatesByTurnId.get(candidate.turn);
+      if (list) list.push(candidate.orderIndex);
+      else candidatesByTurnId.set(candidate.turn, [candidate.orderIndex]);
+    }
+    if (timedTurns.has(candidate.rootTurn)) needsFullRebuild = true;
+    else dirtyCandidateIndices.add(candidate.orderIndex);
+  };
 
   const foldPendingReply = () => {
     for (const [k, v] of Object.entries(pendingStepReplyWeights) as Array<[ContextCategoryKey, number]>) {
@@ -701,24 +1106,70 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
     return { durationMs, ttftMs, originMs };
   };
 
-  await read((o, line) => {
+  const feed = (o: RecordValue, line: number): void => {
     const payload = object(o.payload);
     const at = timestamp(o.timestamp ?? payload.timestamp ?? payload.completed_at ?? payload.started_at);
     const atMs = at ? Date.parse(at) : null;
     const type = o.type === "event_msg" ? payload.type : o.type;
-    const turnId = str(payload.turn_id) || turn;
-    const rootTurn = str(payload.root_turn_id) || turnId;
+    const turnId = clampedId(payload.turn_id) || turn;
+    const rootTurn = clampedId(payload.root_turn_id) || turnId;
     const turnEpoch = JSON.stringify([turnId, windowEpoch]);
-    const eventThread = str(payload.thread_id) || str(payload.session_id);
-    const isMainThread = !eventThread || eventThread === sessionId;
+    const eventThread = clampedId(payload.thread_id) || clampedId(payload.session_id);
+    const isMainThread = !eventThread || eventThread === safeSessionId;
     if (type === "session_meta") {
-      vendor = str(payload.model_provider) || vendor;
-      model = str(payload.model) || model;
+      const nextVendor = clampedStr(payload.model_provider) || vendor;
+      if (nextVendor !== vendor && orderedCandidates.length > 0) needsFullRebuild = true;
+      vendor = nextVendor;
+      model = clampedStr(payload.model) || model;
       window = positive(payload.model_context_window ?? payload.context_window) ?? window;
       addWeight(staticWeights, "system_prompt", textLen(payload.base_instructions));
     } else if (type === "turn_context") {
-      const nextModel = str(payload.model) || null;
-      if (turnId && nextModel) models.set(turnId, nextModel);
+      const nextModel = clampedStr(payload.model) || null;
+      if (turnId && nextModel && models.get(turnId) !== nextModel) {
+        models.set(turnId, nextModel);
+        // O(1) per-turn update for normal `task_started -> turn_context` flow without triggering full-history rebuilds.
+        const evKeys = turnEventKeysByTurnId.get(turnId);
+        if (evKeys) {
+          for (const evKey of evKeys) {
+            if (dirtyTurnEventKeys.has(evKey)) continue;
+            const tlIdx = turnTimelineIdxByKey.get(evKey);
+            if (tlIdx !== undefined) {
+              const prevEv = turnTimelineEvents[tlIdx];
+              const nextEv: StatusEvent = { ...prevEv, model: nextModel };
+              turnTimelineBytes += estimateTimelineEventBytes(nextEv) - estimateTimelineEventBytes(prevEv);
+              turnTimelineEvents[tlIdx] = nextEv;
+            }
+            const evRecord = turnEvents.get(evKey);
+            const output = evRecord?.rootTurn ? outputByTurn.get(evRecord.rootTurn) : undefined;
+            const timingModel = output?.models.size === 1 ? [...output.models][0] : nextModel;
+            const ttIdx = turnTimingIdxByKey.get(evKey);
+            if (ttIdx !== undefined) {
+              const prevT = turnTimings[ttIdx];
+              const nextT: Timing = { ...prevT, model: timingModel };
+              turnTimingsBytes += estimateTimingBytes(nextT) - estimateTimingBytes(prevT);
+              turnTimings[ttIdx] = nextT;
+            }
+            const fbKey = turnFallbackKeyByEventKey.get(evKey);
+            if (fbKey !== undefined) {
+              const prevFb = fallbackTtftByRoot.get(fbKey);
+              if (prevFb) fallbackTtftByRoot.set(fbKey, { ...prevFb, model: timingModel });
+            }
+          }
+        }
+        const cIndices = candidatesByTurnId.get(turnId);
+        if (cIndices) {
+          for (const cIdx of cIndices) {
+            const cand = orderedCandidates[cIdx];
+            if (!cand || cand.model !== null) continue;
+            if (cIdx >= candidateToReqIndex.length) continue;
+            if (timedTurns.has(cand.rootTurn) || cand.rootTurn !== cand.turn) {
+              needsFullRebuild = true;
+              break;
+            }
+            dirtyCandidateIndices.add(cIdx);
+          }
+        }
+      }
       if (isMainThread) {
         if (turnId !== turn) {
           latestLegacySignature = null;
@@ -730,7 +1181,8 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         if (nextModel && model && nextModel !== model) {
           if (!currentModelPending) window = null;
           windowEpoch += 1;
-          data.context = { request: null, model: nextModel, window, postTokens: null };
+          latestContextEntry = null;
+          baseContext = { request: null, model: nextModel, window, postTokens: null };
         }
         turn = turnId;
         model = nextModel ?? model;
@@ -808,9 +1260,9 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
             ? completedMs - startedMs
             : parseCodexDurationMs(item.duration_ms ?? payload.duration_ms ?? item.duration ?? payload.duration);
         if (cmdMs !== null) {
-          const nextToolMs = (data.toolTimeMs ?? 0) + cmdMs;
+          const nextToolMs = (toolTimeMs ?? 0) + cmdMs;
           if (Number.isFinite(nextToolMs) && nextToolMs <= Number.MAX_SAFE_INTEGER) {
-            data.toolTimeMs = nextToolMs;
+            toolTimeMs = nextToolMs;
           }
         }
       } else if (isMainThread && (itemType === "Reasoning" || itemType === "AgentMessage")) {
@@ -822,22 +1274,24 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         }
       }
     } else if (type === "token_usage_record") {
-      const response = str(payload.response_id);
+      const response = clampedId(payload.response_id);
       if (!response) return;
-      const thread = str(payload.thread_id) || str(payload.session_id) || sessionId;
-      const id = JSON.stringify([thread, response]);
-      if (primary.has(id)) return;
-      const isSub = thread !== sessionId;
+      const thread = clampedId(payload.thread_id) || clampedId(payload.session_id) || safeSessionId;
+      const id = clampedId(JSON.stringify([thread, response]));
+      if (primaryIds.has(id)) return;
+      const isSub = thread !== safeSessionId;
       // Only main-thread responses share the session's step timing tracker, pending snapshot queue, and fallback response.
       const timing = isSub ? { durationMs: null, ttftMs: null, originMs: null } : consumeStepTiming(atMs);
       const candidateWeights = !isSub ? snapshotCodexPromptWeights() : null;
+      const usageCounters = extractCodexUsageCounters(payload.usage);
       const candidate: CodexCandidate = {
+        orderIndex: orderedCandidates.length,
         thread,
         turn: turnId,
         rootTurn,
         id,
         at,
-        usage: object(payload.usage),
+        usage: usageCounters,
         model: models.get(turnId) ?? model,
         window: isSub ? null : window,
         epoch: windowEpoch,
@@ -847,7 +1301,8 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         stepStartMs: timing.originMs,
         contextWeights: candidateWeights,
       };
-      primary.set(id, candidate);
+      primaryIds.add(id);
+      registerCandidate(candidate);
       if (!isSub) {
         seenUsageSinceCompaction = true;
         awaitingPostCompactionPrompt = false;
@@ -860,19 +1315,25 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       }
     } else if (type === "token_count") {
       const observed = object(payload.rate_limits);
-      const label = str(observed.limit_name) || str(observed.limit_id) || "codex";
+      const label = clampedStr(observed.limit_name) || clampedStr(observed.limit_id) || "codex";
       const limits = [quota(observed.primary), quota(observed.secondary)].filter((value): value is QuotaWindow => value !== null);
       const fiveHour = limits.find((value) => value.windowMinutes === 300) ?? null;
       const weekly = limits.find((value) => value.windowMinutes === 10080) ?? null;
-      if (fiveHour || weekly) quotas.set(label, { label, fiveHour, weekly, observedAt: at, current: true });
+      if (fiveHour || weekly) {
+        const nextQuota: QuotaGroupSnapshot = { label, fiveHour, weekly, observedAt: at, current: true };
+        const prevQuota = quotas.get(label);
+        if (prevQuota) quotasBytes = Math.max(0, quotasBytes - estimateQuotaBytes(prevQuota));
+        quotas.set(label, nextQuota);
+        quotasBytes += estimateQuotaBytes(nextQuota);
+      }
       if (!isMainThread) return;
 
       const info = object(payload.info);
       const nextWindow = positive(info.model_context_window);
       window = nextWindow ?? window;
-      const totals = object(info.total_token_usage);
-      const last = object(info.last_token_usage);
-      const hasTotals = count(totals.total_tokens) !== null;
+      const totals = extractCodexUsageCounters(info.total_token_usage);
+      const last = extractCodexUsageCounters(info.last_token_usage);
+      const hasTotals = totals.total_tokens !== null;
       const previous = baseline;
       if (hasTotals) baseline = totals;
       const unchangedTotals = hasTotals && previous !== null && usageSignature(previous) === usageSignature(totals);
@@ -881,12 +1342,12 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         return;
       }
       const delta = hasTotals && previous ? cumulativeDelta(previous, totals) : null;
-      const lastTotal = count(last.total_tokens);
+      const lastTotal = last.total_tokens;
       const lastSignature = usageSignature(last);
       const pending = pendingPrimary.get(turnEpoch) ?? [];
       const adjacent = pending.at(-1);
       if (lastTotal === null && !hasTotals && adjacent?.line === line - 1) {
-        adjacent.window = nextWindow ?? adjacent.window;
+        markCandidateWindowUpdated(adjacent, nextWindow);
         // Keep the response queued for a later snapshot that actually carries usage.
         return;
       }
@@ -895,7 +1356,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       const exact = lastTotal !== null ? pending.find((item) => usageSignature(item.usage) === lastSignature) : undefined;
       if (matched.length || exact) {
         const consumed = new Set(matched.length ? matched : exact ? [exact] : []);
-        for (const item of consumed) item.window = nextWindow ?? item.window;
+        for (const item of consumed) markCandidateWindowUpdated(item, nextWindow);
         const remaining = pending.filter((item) => !consumed.has(item));
         if (remaining.length) pendingPrimary.set(turnEpoch, remaining);
         else pendingPrimary.delete(turnEpoch);
@@ -919,7 +1380,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         if (remainder) partial = coveredPrimary(pending, remainder);
       }
       if (partial.length) {
-        for (const item of partial) item.window = nextWindow ?? item.window;
+        for (const item of partial) markCandidateWindowUpdated(item, nextWindow);
         const remaining = pending.slice(partial.length);
         if (remaining.length) pendingPrimary.set(turnEpoch, remaining);
         else pendingPrimary.delete(turnEpoch);
@@ -940,20 +1401,33 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         awaitingPostCompactionPrompt = false;
         foldPendingReply();
       }
-      const id = JSON.stringify([sessionId, "legacy", turnId, windowEpoch, at, sequence, hasTotals ? usageSignature(totals) : signature]);
-      fallbacks.push({ thread: sessionId, turn: turnId, rootTurn, id, at, usage,
-        model: models.get(turnId) ?? model, window, epoch: windowEpoch, line,
-        durationMs: timing.durationMs, ttftMs: timing.ttftMs, stepStartMs: timing.originMs,
-        contextWeights: candidateWeights });
+      const id = clampedId(JSON.stringify([safeSessionId, "legacy", turnId, windowEpoch, at, sequence, hasTotals ? usageSignature(totals) : signature]));
+      registerCandidate({
+        orderIndex: orderedCandidates.length,
+        thread: safeSessionId,
+        turn: turnId,
+        rootTurn,
+        id,
+        at,
+        usage,
+        model: models.get(turnId) ?? model,
+        window,
+        epoch: windowEpoch,
+        line,
+        durationMs: timing.durationMs,
+        ttftMs: timing.ttftMs,
+        stepStartMs: timing.originMs,
+        contextWeights: candidateWeights,
+      });
     } else if (type === "compacted" || type === "context_compacted") {
       if (!isMainThread) return;
-      const explicitKey = str(payload.window_id) || str(payload.compaction_response_id);
+      const explicitKey = clampedId(payload.window_id) || clampedId(payload.compaction_response_id);
       const key = explicitKey || at || String(line);
       const retained = object(payload.retained_context);
       const retainedLen = textLen(retained.summary ?? retained.messages ?? retained.items ?? retained.content);
-      const copied = object(object(payload.latest_token_usage_record).usage);
+      const copied = extractCodexUsageCounters(object(payload.latest_token_usage_record).usage);
       const explicitPre = count(payload.pre_tokens ?? copied.input_tokens);
-      const inferredPre = explicitPre ?? count(latestResponse?.usage.input_tokens ?? lastCount?.input_tokens);
+      const inferredPre = explicitPre ?? latestResponse?.usage.input_tokens ?? lastCount?.input_tokens ?? null;
       const post = count(payload.post_tokens ?? retained.token_count ?? retained.total_tokens);
       const idsConflict = Boolean(explicitKey && previousCompaction?.explicitKey && explicitKey !== previousCompaction.explicitKey);
       const sameBoundary =
@@ -965,25 +1439,25 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       if (!sameBoundary && !matchedExplicit && compactions.has(key)) return;
       compactions.add(key);
       if (sameBoundary || matchedExplicit) {
-        const target = matchedExplicit?.event ?? data.compactions.at(-1);
+        const target = matchedExplicit?.event ?? baseCompactions.at(-1);
         if (target) {
           // Only merge counts explicitly carried by the paired record; never overwrite with a later request's usage.
           target.preTokens = explicitPre ?? target.preTokens;
           target.postTokens = post ?? target.postTokens;
         }
-        const isLatestCompaction = !target || target === data.compactions.at(-1);
+        const isLatestCompaction = !target || target === baseCompactions.at(-1);
         if (!isLatestCompaction) {
           // Delayed merge into an older historical compaction must leave active deduplication and context state intact.
           return;
         }
-        data.context.postTokens = post ?? data.context.postTokens;
+        baseContext.postTokens = post ?? baseContext.postTokens;
         const priorRetained = matchedExplicit ? matchedExplicit.retainedLen : latestCompactionRetainedLen;
         if (retainedLen > priorRetained) {
           addWeight(msgWeights, "system_messages", retainedLen - priorRetained);
           if (matchedExplicit) matchedExplicit.retainedLen = retainedLen;
           latestCompactionRetainedLen = retainedLen;
           awaitingPostCompactionPrompt = false;
-          if (!data.context.request) frozenContextWeights = snapshotCodexPromptWeights();
+          if (!baseContext.request) frozenContextWeights = snapshotCodexPromptWeights();
         }
         // Register alias after merging retainedLen so a replay of the paired record sees the updated retained length.
         if (sameBoundary && explicitKey && target && !compactionsByExplicitKey.has(explicitKey)) {
@@ -993,15 +1467,18 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
           // Allow the still-active compaction boundary to register its copied-usage signature before any post-compaction usage arrives.
           if (!seenUsageSinceCompaction && type === "compacted") {
             baselineAfterCompaction = true;
-            compactedCopySignature = Object.keys(copied).length ? usageSignature(copied) : null;
+            compactedCopySignature = hasAnyCodexCounter(copied) ? usageSignature(copied) : null;
           }
           return;
         }
       } else {
-        compact(data, at, model, inferredPre, post);
-        const createdCompaction = data.compactions.at(-1);
-        if (explicitKey && createdCompaction) {
-          compactionsByExplicitKey.set(explicitKey, { event: createdCompaction, retainedLen });
+        const compEv: CompactionEvent = { timestamp: at, model, preTokens: inferredPre, postTokens: post };
+        baseCompactions.push(compEv);
+        compactionsBytes += estimateCompactionBytes(compEv);
+        pushBaseTimeline(event("compacted", at, model));
+        baseContext = { request: null, model, window: null, postTokens: post };
+        if (explicitKey) {
+          compactionsByExplicitKey.set(explicitKey, { event: compEv, retainedLen });
         }
         latestCompactionRetainedLen = retainedLen;
         seenUsageSinceCompaction = false;
@@ -1010,6 +1487,7 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         compactedCopySignature = null;
         window = null;
         windowEpoch += 1;
+        latestContextEntry = null;
         msgWeights = {};
         pendingStepReplyWeights = {};
         if (retainedLen > 0) {
@@ -1024,13 +1502,31 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       previousCompaction = { line, type, explicitKey: explicitKey || (sameBoundary ? previousCompaction?.explicitKey ?? "" : "") };
       if (type === "compacted") {
         baselineAfterCompaction = true;
-        compactedCopySignature = Object.keys(copied).length ? usageSignature(copied) : null;
+        compactedCopySignature = hasAnyCodexCounter(copied) ? usageSignature(copied) : null;
       }
       latestLegacySignature = null;
     } else if (type === "task_started" || type === "task_complete" || type === "turn_aborted") {
       const kind = type === "task_started" ? "started" : type === "task_complete" ? "turn_complete" : "turn_aborted";
       const item = event(kind, at, null, null, number(payload.duration_ms), number(payload.time_to_first_token_ms));
-      turnEvents.set(JSON.stringify([kind, isMainThread ? "main" : eventThread, turnId || line]), {
+      const eventKey = clampedId(JSON.stringify([kind, isMainThread ? "main" : eventThread, turnId || line]));
+      if (isMainThread && turnId && rootTurn) {
+        const prevRoot = turnToRoot.get(turnId);
+        if (prevRoot !== rootTurn && turnId !== rootTurn && candidateToReqIndex.length > 0) {
+          needsFullRebuild = true;
+        }
+        turnToRoot.set(turnId, rootTurn);
+      }
+      if (turnEvents.has(eventKey)) {
+        needsFullRebuild = true;
+      } else {
+        dirtyTurnEventKeys.add(eventKey);
+        if (turnId) {
+          const list = turnEventKeysByTurnId.get(turnId);
+          if (list) list.push(eventKey);
+          else turnEventKeysByTurnId.set(turnId, [eventKey]);
+        }
+      }
+      turnEvents.set(eventKey, {
         turn: turnId,
         rootTurn,
         event: item,
@@ -1048,26 +1544,84 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
         if (nextWindow !== null) {
           if (window !== null && window !== nextWindow) {
             windowEpoch += 1;
-            data.context = { request: null, model, window: nextWindow, postTokens: null };
+            latestContextEntry = null;
+            baseContext = { request: null, model, window: nextWindow, postTokens: null };
           }
           window = nextWindow;
           currentModelPending = true;
         }
       }
     } else if (type === "error") {
-      data.timeline.push(event("error", at, model, null, null, null, count(payload.status_code)));
+      pushBaseTimeline(event("error", at, model, null, null, null, count(payload.status_code)));
     }
-  });
-  const candidates = [...primary.values(), ...fallbacks].sort((a, b) => a.line - b.line);
-  const outputByTurn = new Map<string, { tokens: number; complete: boolean; models: Set<string | null> }>();
-  const turnFirstRow = new Map<string, { row: Request; stepStartMs: number | null }>();
-  const rowTurnInfo = new Map<Request, { turn: string; rootTurn: string }>();
-  let selectedContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
-  for (const item of candidates) {
+  };
+
+  const materializeCandidate = (idx: number) => {
+    const item = orderedCandidates[idx];
+    if (!item) return;
+    const isSub = item.thread !== safeSessionId;
+    if (idx < candidateToReqIndex.length) {
+      // Existing candidate had its `window` or turn-level `model` updated: update copy-on-write in O(1).
+      const reqIdx = candidateToReqIndex[idx];
+      if (reqIdx >= 0) {
+        const prevRow = materializedRequests[reqIdx];
+        const responseModel = item.model ?? models.get(item.turn) ?? null;
+        let updatedRow: Request;
+        if (responseModel !== prevRow.model) {
+          updatedRow = request("codex", item.id, item.at, responseModel, prevRow.tokens, {
+            vendor,
+            isSubagent: isSub,
+            role: prevRow.role,
+            roleKind: prevRow.roleKind,
+            contextWindow: item.window,
+            durationMs: item.durationMs,
+            ttftMs: item.ttftMs,
+          });
+          const gtIdx = reqIndexToGenTimingIndex.get(reqIdx);
+          if (gtIdx !== undefined) {
+            const prevGt = genTimings[gtIdx];
+            const nextGt: Timing = { ...prevGt, model: updatedRow.model };
+            genTimingsBytes += estimateTimingBytes(nextGt) - estimateTimingBytes(prevGt);
+            genTimings[gtIdx] = nextGt;
+          }
+          if (!isSub && item.turn === item.rootTurn) {
+            const output = outputByTurn.get(item.rootTurn);
+            const cIndices = candidatesByTurnId.get(item.turn);
+            if (output && cIndices) {
+              output.models.clear();
+              for (const ci of cIndices) {
+                const ri = ci < candidateToReqIndex.length ? candidateToReqIndex[ci] : -1;
+                if (ri < 0) continue;
+                const cand = orderedCandidates[ci];
+                if (cand && cand.thread === safeSessionId) {
+                  output.models.add(ri === reqIdx ? updatedRow.model : materializedRequests[ri].model);
+                }
+              }
+            }
+          }
+        } else {
+          updatedRow = { ...prevRow, contextWindow: item.window };
+        }
+        materializedReqBytes += estimateRequestBytes(updatedRow) - estimateRequestBytes(prevRow);
+        materializedRequests[reqIdx] = updatedRow;
+        if (latestContextEntry && latestContextEntry.candidateIndex === idx) {
+          latestContextEntry = {
+            ...latestContextEntry,
+            row: updatedRow,
+            model: updatedRow.model,
+            itemWindow: item.window,
+          };
+        }
+      }
+      return;
+    }
+
     const tokens = tokensFor("codex", item.usage);
-    if (tokens.total === null && tokens.output === null) continue;
+    if (tokens.total === null && tokens.output === null) {
+      candidateToReqIndex.push(-1);
+      return;
+    }
     const responseModel = item.model ?? models.get(item.turn) ?? null;
-    const isSub = item.thread !== sessionId;
     const row = request("codex", item.id, item.at, responseModel, tokens, {
       vendor,
       isSubagent: isSub,
@@ -1077,147 +1631,682 @@ async function parseCodex(read: ReadRecords, sessionId: string, configuredVendor
       durationMs: item.durationMs,
       ttftMs: item.ttftMs,
     });
-    data.requests.push(row);
+    const reqIdx = materializedRequests.length;
+    materializedRequests.push(row);
+    materializedReqBytes += estimateRequestBytes(row);
+    candidateToReqIndex.push(reqIdx);
+
     if (!isSub) {
-      rowTurnInfo.set(row, { turn: item.turn, rootTurn: item.rootTurn });
-      if (item.turn && !turnFirstRow.has(item.turn)) {
-        turnFirstRow.set(item.turn, { row, stepStartMs: item.stepStartMs });
+      if (item.turn && !turnFirstReqIndex.has(item.turn)) {
+        turnFirstReqIndex.set(item.turn, { reqIndex: reqIdx, stepStartMs: item.stepStartMs });
       }
-    }
-    if (!isSub) {
       const turnKey = item.rootTurn;
       const output = outputByTurn.get(turnKey) ?? { tokens: 0, complete: true, models: new Set<string | null>() };
       output.tokens += tokens.output ?? 0;
       output.complete &&= tokens.output !== null;
-      output.models.add(responseModel);
+      output.models.add(row.model);
       outputByTurn.set(turnKey, output);
-    }
-    if (!row.isSubagent && item.epoch === windowEpoch && totalInput(tokens) !== null) {
-      data.context = { request: row, model: responseModel, window: item.window ?? window, postTokens: null };
-      selectedContextWeights = item.contextWeights;
-    }
-  }
-  if (!data.context.request) data.context = { ...data.context, model: model ?? data.context.model, window };
-  const turns = new Set<string>();
-  const timedTurns = new Set<string>();
-  const turnTimings: Timing[] = [];
-  for (const [eventKey, item] of turnEvents.entries()) {
-    item.event.model = models.get(item.turn) ?? null;
-    // Keep session timeline and lastOutcome scoped to main-thread lifecycle events so child completions cannot override an aborted parent.
-    if (!item.isMainThread) continue;
-    data.timeline.push(item.event);
-    if (item.rootTurn) turns.add(item.rootTurn);
-    if (item.event.kind !== "turn_complete" || timedTurns.has(item.rootTurn)) continue;
-    timedTurns.add(item.rootTurn);
-    // Align native task_complete TTFT to the first request's timing origin before attaching it.
-    const firstEntry = item.turn ? turnFirstRow.get(item.turn) : undefined;
-    if (firstEntry && firstEntry.row.durationMs !== null && item.event.ttftMs !== null) {
-      const turnStartMs = item.turn ? turnStartMsByTurn.get(item.turn) ?? null : null;
-      const shiftedTtft =
-        turnStartMs !== null && firstEntry.stepStartMs !== null
-          ? item.event.ttftMs - (firstEntry.stepStartMs - turnStartMs)
-          : item.event.ttftMs;
-      if (shiftedTtft >= 0 && shiftedTtft <= firstEntry.row.durationMs) {
-        firstEntry.row.ttftMs = shiftedTtft;
+
+      if (row.durationMs !== null) {
+        const gtIdx = genTimings.length;
+        const genTiming: Timing = {
+          id: `codex-gen:${row.id}`,
+          timestamp: row.timestamp,
+          model: row.model,
+          output: row.tokens.output,
+          durationMs: row.durationMs,
+          ttftMs: row.ttftMs,
+          granularity: "generation",
+        };
+        const gtTs = genTiming.timestamp ?? "";
+        if (genTimingsChronological && lastGenTimingTs.localeCompare(gtTs) > 0) {
+          genTimingsChronological = false;
+        } else if (genTimingsChronological) {
+          lastGenTimingTs = gtTs;
+        }
+        genTimings.push(genTiming);
+        genTimingsBytes += estimateTimingBytes(genTiming);
+        reqIndexToGenTimingIndex.set(reqIdx, gtIdx);
+        if (row.ttftMs !== null) {
+          const resolvedRoot = (item.turn ? turnToRoot.get(item.turn) : undefined) || item.rootTurn || item.turn;
+          if (resolvedRoot) {
+            rootTurnsWithGenTtft.add(resolvedRoot);
+            fallbackTtftByRoot.delete(resolvedRoot);
+          }
+          if (item.turn) {
+            rootTurnsWithGenTtft.add(item.turn);
+            fallbackTtftByRoot.delete(item.turn);
+          }
+        }
+      }
+
+      if (item.epoch === windowEpoch && totalInput(tokens) !== null) {
+        latestContextEntry = {
+          candidateIndex: idx,
+          reqIndex: reqIdx,
+          row,
+          model: row.model,
+          itemWindow: item.window,
+          epoch: item.epoch,
+          contextWeights: item.contextWeights,
+        };
       }
     }
-    const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
-    const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
-    turnTimings.push({
-      id: `codex-turn:${eventKey}`,
-      timestamp: item.event.timestamp,
-      model: timingModel,
-      output: output?.complete ? output.tokens : null,
-      durationMs: item.event.durationMs,
-      ttftMs: item.event.ttftMs,
-      granularity: "turn",
-    });
-  }
-  const turnToRoot = new Map<string, string>();
-  for (const item of turnEvents.values()) {
-    if (item.isMainThread && item.turn && item.rootTurn) {
-      turnToRoot.set(item.turn, item.rootTurn);
+  };
+
+  const materializeTurnEvent = (eventKey: string) => {
+    const item = turnEvents.get(eventKey);
+    if (!item || !item.isMainThread) return;
+    const evModel = models.get(item.turn) ?? null;
+    const ev: StatusEvent = { ...item.event, model: evModel };
+    const evTs = ev.timestamp ?? "";
+    if (turnTimelineChronological && lastTurnTimelineTs.localeCompare(evTs) > 0) {
+      turnTimelineChronological = false;
+    } else if (turnTimelineChronological) {
+      lastTurnTimelineTs = evTs;
     }
-  }
-  const rootTurnsWithGenTtft = new Set<string>();
-  const genTimings: Timing[] = [];
-  for (const row of data.requests) {
-    if (!row.isSubagent && row.durationMs !== null) {
-      genTimings.push({
-        id: `codex-gen:${row.id}`,
-        timestamp: row.timestamp,
-        model: row.model,
-        output: row.tokens.output,
-        durationMs: row.durationMs,
-        ttftMs: row.ttftMs,
-        granularity: "generation",
-      });
-      if (row.ttftMs !== null) {
-        const info = rowTurnInfo.get(row);
-        if (info) {
-          const resolvedRoot = (info.turn ? turnToRoot.get(info.turn) : undefined) || info.rootTurn || info.turn;
-          if (resolvedRoot) rootTurnsWithGenTtft.add(resolvedRoot);
-          if (info.turn) rootTurnsWithGenTtft.add(info.turn);
+    const tlIdx = turnTimelineEvents.length;
+    turnTimelineEvents.push(ev);
+    turnTimelineBytes += estimateTimelineEventBytes(ev);
+    turnTimelineIdxByKey.set(eventKey, tlIdx);
+    if (item.rootTurn) mainRootTurns.add(item.rootTurn);
+    if (ev.kind !== "turn_complete" || timedTurns.has(item.rootTurn)) return;
+    timedTurns.add(item.rootTurn);
+
+    // Align native task_complete TTFT to the first request's timing origin before attaching it.
+    const firstEntry = item.turn ? turnFirstReqIndex.get(item.turn) : undefined;
+    if (firstEntry) {
+      const firstRow = materializedRequests[firstEntry.reqIndex];
+      if (firstRow && firstRow.durationMs !== null && ev.ttftMs !== null) {
+        const turnStartMs = item.turn ? turnStartMsByTurn.get(item.turn) ?? null : null;
+        const shiftedTtft =
+          turnStartMs !== null && firstEntry.stepStartMs !== null
+            ? ev.ttftMs - (firstEntry.stepStartMs - turnStartMs)
+            : ev.ttftMs;
+        if (shiftedTtft >= 0 && shiftedTtft <= firstRow.durationMs) {
+          const updatedRow: Request = { ...firstRow, ttftMs: shiftedTtft };
+          materializedRequests[firstEntry.reqIndex] = updatedRow;
+          if (latestContextEntry && latestContextEntry.reqIndex === firstEntry.reqIndex) {
+            latestContextEntry = { ...latestContextEntry, row: updatedRow };
+          }
+          const gtIdx = reqIndexToGenTimingIndex.get(firstEntry.reqIndex);
+          if (gtIdx !== undefined) {
+            genTimings[gtIdx] = { ...genTimings[gtIdx], ttftMs: shiftedTtft };
+          }
+          const resolvedRoot = (item.turn ? turnToRoot.get(item.turn) : undefined) || item.rootTurn || item.turn;
+          if (resolvedRoot) {
+            rootTurnsWithGenTtft.add(resolvedRoot);
+            fallbackTtftByRoot.delete(resolvedRoot);
+          }
+          if (item.turn) {
+            rootTurnsWithGenTtft.add(item.turn);
+            fallbackTtftByRoot.delete(item.turn);
+          }
         }
       }
     }
-  }
-  if (genTimings.length > 0) {
-    // Fall back to native task_complete TTFT once per resolved root turn when that root turn has no generation-level TTFT.
-    const seenFallbackRoots = new Set<string>();
-    for (const [eventKey, item] of turnEvents.entries()) {
-      if (!item.isMainThread || item.event.kind !== "turn_complete" || item.event.ttftMs === null) continue;
+
+    const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
+    const timingModel = output?.models.size === 1 ? [...output.models][0] : ev.model;
+    const turnTiming: Timing = {
+      id: `codex-turn:${eventKey}`,
+      timestamp: ev.timestamp,
+      model: timingModel,
+      output: output?.complete ? output.tokens : null,
+      durationMs: ev.durationMs,
+      ttftMs: ev.ttftMs,
+      granularity: "turn",
+    };
+    const ttTs = turnTiming.timestamp ?? "";
+    if (turnTimingsChronological && lastTurnTimingTs.localeCompare(ttTs) > 0) {
+      turnTimingsChronological = false;
+    } else if (turnTimingsChronological) {
+      lastTurnTimingTs = ttTs;
+    }
+    const ttIdx = turnTimings.length;
+    turnTimings.push(turnTiming);
+    turnTimingsBytes += estimateTimingBytes(turnTiming);
+    turnTimingIdxByKey.set(eventKey, ttIdx);
+
+    if (ev.ttftMs !== null) {
       const rk = (item.turn ? turnToRoot.get(item.turn) : undefined) || item.rootTurn || item.turn;
-      if (rk && (rootTurnsWithGenTtft.has(rk) || seenFallbackRoots.has(rk))) continue;
-      if (item.turn && rootTurnsWithGenTtft.has(item.turn)) continue;
-      if (rk) seenFallbackRoots.add(rk);
-      const output = item.rootTurn ? outputByTurn.get(item.rootTurn) : undefined;
-      const timingModel = output?.models.size === 1 ? [...output.models][0] : item.event.model;
-      genTimings.push({
-        id: `codex-turn-ttft:${eventKey}`,
-        timestamp: item.event.timestamp,
-        model: timingModel,
-        output: null,
-        durationMs: null,
-        ttftMs: item.event.ttftMs,
-        granularity: "turn",
+      const alreadyCovered =
+        (rk && (rootTurnsWithGenTtft.has(rk) || fallbackTtftByRoot.has(rk))) ||
+        (item.turn && rootTurnsWithGenTtft.has(item.turn));
+      if (!alreadyCovered) {
+        const fbKey = rk || eventKey;
+        fallbackTtftByRoot.set(fbKey, {
+          id: `codex-turn-ttft:${eventKey}`,
+          timestamp: ev.timestamp,
+          model: timingModel,
+          output: null,
+          durationMs: null,
+          ttftMs: ev.ttftMs,
+          granularity: "turn",
+        });
+        turnFallbackKeyByEventKey.set(eventKey, fbKey);
+      }
+    }
+  };
+
+  const finalize = (): ParsedTelemetry => {
+    if (needsFullRebuild) {
+      onFullRebuild?.();
+      materializedRequests.length = 0;
+      materializedReqBytes = 0;
+      candidateToReqIndex.length = 0;
+      outputByTurn.clear();
+      turnFirstReqIndex.clear();
+      genTimings.length = 0;
+      genTimingsBytes = 0;
+      genTimingsChronological = true;
+      lastGenTimingTs = "";
+      reqIndexToGenTimingIndex.clear();
+      rootTurnsWithGenTtft.clear();
+      turnTimelineEvents.length = 0;
+      turnTimelineBytes = 0;
+      turnTimelineChronological = true;
+      lastTurnTimelineTs = "";
+      turnTimelineIdxByKey.clear();
+      mainRootTurns.clear();
+      timedTurns.clear();
+      turnTimings.length = 0;
+      turnTimingsBytes = 0;
+      turnTimingsChronological = true;
+      lastTurnTimingTs = "";
+      turnTimingIdxByKey.clear();
+      fallbackTtftByRoot.clear();
+      turnFallbackKeyByEventKey.clear();
+      latestContextEntry = null;
+      dirtyCandidateIndices.clear();
+      dirtyTurnEventKeys.clear();
+      for (let idx = 0; idx < orderedCandidates.length; idx += 1) {
+        materializeCandidate(idx);
+      }
+      for (const eventKey of turnEvents.keys()) {
+        materializeTurnEvent(eventKey);
+      }
+      needsFullRebuild = false;
+    } else {
+      if (dirtyCandidateIndices.size > 0) {
+        const sortedDirty = dirtyCandidateIndices.size === 1
+          ? [...dirtyCandidateIndices]
+          : [...dirtyCandidateIndices].sort((a, b) => a - b);
+        dirtyCandidateIndices.clear();
+        for (const idx of sortedDirty) materializeCandidate(idx);
+      }
+      if (dirtyTurnEventKeys.size > 0) {
+        const keys = [...dirtyTurnEventKeys];
+        dirtyTurnEventKeys.clear();
+        for (const key of keys) materializeTurnEvent(key);
+      }
+    }
+
+    const data = empty();
+    data.toolTimeMs = toolTimeMs;
+    data.compactions = baseCompactions.map((item) => ({ ...item }));
+    data.requests = materializedRequests.slice();
+    if (baseTimeline.length === 0) {
+      data.timeline = turnTimelineEvents.slice();
+      data.timelineChronological = turnTimelineChronological;
+    } else if (turnTimelineEvents.length === 0) {
+      data.timeline = baseTimeline.slice();
+      data.timelineChronological = baseTimelineChronological;
+    } else {
+      data.timeline = [...baseTimeline, ...turnTimelineEvents];
+      data.timelineChronological =
+        baseTimelineChronological &&
+        turnTimelineChronological &&
+        (baseTimeline[baseTimeline.length - 1].timestamp ?? "").localeCompare(turnTimelineEvents[0].timestamp ?? "") <= 0;
+    }
+
+    let selectedContextWeights: Partial<Record<ContextCategoryKey, number>> | null = null;
+    if (latestContextEntry && latestContextEntry.epoch === windowEpoch) {
+      data.context = {
+        request: latestContextEntry.row,
+        model: latestContextEntry.model,
+        window: latestContextEntry.itemWindow ?? window,
+        postTokens: null,
+      };
+      selectedContextWeights = latestContextEntry.contextWeights;
+    } else {
+      data.context = { ...baseContext, model: model ?? baseContext.model, window };
+    }
+
+    if (genTimings.length > 0) {
+      if (fallbackTtftByRoot.size > 0) {
+        data.timings = [...genTimings, ...fallbackTtftByRoot.values()];
+        data.timingsChronological = false;
+      } else {
+        data.timings = genTimings.slice();
+        data.timingsChronological = genTimingsChronological;
+      }
+    } else {
+      data.timings = turnTimings.slice();
+      data.timingsChronological = turnTimingsChronological;
+    }
+    data.turns = mainRootTurns.size || null;
+    data.quotas = [...quotas.values()].map((item) => ({ ...item }));
+    const latestQuota = data.quotas.slice().sort((a, b) => (a.observedAt ?? "").localeCompare(b.observedAt ?? "")).at(-1);
+    for (const value of data.quotas) value.current = value === latestQuota;
+
+    const publishedWeights = data.context.request ? selectedContextWeights : (!awaitingPostCompactionPrompt ? frozenContextWeights : null);
+    if (publishedWeights && Object.keys(publishedWeights).length > 0) {
+      data.contextCategories = { weights: { ...publishedWeights }, exact: false };
+    }
+    return data;
+  };
+
+  const estimateBytes = (): number =>
+    1024 +
+    candidatesBytes +
+    materializedReqBytes +
+    baseTimelineBytes +
+    turnTimelineBytes +
+    genTimingsBytes +
+    turnTimingsBytes +
+    compactionsBytes +
+    quotasBytes +
+    models.size * 128 +
+    turnEvents.size * 224 +
+    turnStartMsByTurn.size * 96 +
+    compactions.size * 96 +
+    compactionsByExplicitKey.size * 128 +
+    fallbackTtftByRoot.size * 160;
+
+  return { feed, finalize, estimateBytes };
+}
+
+/** Exact streaming SHA-256 prefix verification threshold; above 8 MiB switches to O(1) 6x4 KiB checkpoints (24 KiB I/O). */
+const EXACT_PREFIX_VERIFY_MAX_BYTES = 8 * 1024 * 1024;
+const MULTI_CHECKPOINT_WINDOW_BYTES = 4096;
+const READ_CHUNK_BYTES = 64 * 1024;
+/** Hard single-line JSONL buffer cap (4 MiB): lines above this stream zero-copy for hashing/newlines without buffering. */
+const MAX_TELEMETRY_LINE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_INCREMENTAL_FILES = 64;
+const DEFAULT_MAX_INCREMENTAL_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_SINGLE_INCREMENTAL_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_CACHED_FILES = 64;
+const DEFAULT_MAX_CACHED_FILE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_SINGLE_CACHED_FILE_BYTES = 8 * 1024 * 1024;
+
+interface FileCheckpoints {
+  ino: number;
+  dev: number;
+  committedOffset: number;
+  runningHash: Hash;
+  prefixDigestHex: string;
+  /** Populated ONLY when `committedOffset > exactPrefixVerifyMaxBytes` (6 x 4 KiB = 24 KiB O(1) I/O). */
+  multiPoints: ReadonlyArray<{ offset: number; length: number; digestHex: string }> | null;
+}
+
+interface IncrementalTelemetryEntry {
+  variantKey: string;
+  checkpoints: FileCheckpoints;
+  committedLine: number;
+  awaitingNewline: boolean;
+  accumulator: TelemetryAccumulator;
+  estimatedBytes: number;
+}
+
+interface CachedFileTelemetry {
+  signature: string;
+  data: ParsedTelemetry;
+  estimatedBytes: number;
+}
+
+export interface TelemetryReaderOptions {
+  maxIncrementalFiles?: number;
+  maxIncrementalBytes?: number;
+  maxSingleIncrementalBytes?: number;
+  maxCachedFiles?: number;
+  maxCachedFileBytes?: number;
+  maxSingleCachedFileBytes?: number;
+  exactPrefixVerifyMaxBytes?: number;
+  maxLineBytes?: number;
+}
+
+export interface TelemetryParseStats {
+  fullParses: number;
+  incrementalAppends: number;
+  cacheHits: number;
+  accumulatorRebuilds: number;
+  incrementalEntries: number;
+  incrementalBytes: number;
+  cachedFileEntries: number;
+  cachedFileBytes: number;
+}
+
+function estimateParsedTelemetryBytes(data: ParsedTelemetry): number {
+  let bytes = 1024 + strBytes(data.context.model);
+  for (const row of data.requests) bytes += estimateRequestBytes(row);
+  for (const ev of data.timeline) bytes += estimateTimelineEventBytes(ev);
+  for (const c of data.compactions) bytes += estimateCompactionBytes(c);
+  for (const q of data.quotas) bytes += estimateQuotaBytes(q);
+  for (const t of data.timings) bytes += estimateTimingBytes(t);
+  return bytes;
+}
+
+function checkpointBytes(cp: FileCheckpoints): number {
+  return 256 + (cp.multiPoints ? cp.multiPoints.length * 96 : 0);
+}
+
+async function readExactRange(handle: FileHandle, offset: number, length: number): Promise<Buffer> {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const { bytesRead } = await handle.read(buf, totalRead, length - totalRead, offset + totalRead);
+    if (bytesRead <= 0) break;
+    totalRead += bytesRead;
+  }
+  return totalRead === length ? buf : buf.subarray(0, totalRead);
+}
+
+/**
+ * Computes up to 6 evenly spaced 4 KiB checkpoint offsets across `[0, prefixLen)`:
+ * head 4 KiB + 4 interior 4 KiB windows + tail 4 KiB (<= 24 KiB total I/O).
+ */
+function computeCheckpointOffsets(prefixLen: number, windowBytes = MULTI_CHECKPOINT_WINDOW_BYTES): number[] {
+  if (prefixLen <= 0) return [];
+  if (prefixLen <= windowBytes) return [0];
+  const tailOffset = prefixLen - windowBytes;
+  const raw = [
+    0,
+    Math.floor((tailOffset * 1) / 5),
+    Math.floor((tailOffset * 2) / 5),
+    Math.floor((tailOffset * 3) / 5),
+    Math.floor((tailOffset * 4) / 5),
+    tailOffset,
+  ];
+  const unique: number[] = [];
+  for (const offset of raw) {
+    if (unique.length === 0 || unique[unique.length - 1] !== offset) unique.push(offset);
+  }
+  return unique;
+}
+
+/** Exact streaming SHA-256 verification of `[0, prefixLen)` over a single reusable 64 KiB buffer. */
+async function verifyExactPrefixHash(
+  handle: FileHandle,
+  fileSize: number,
+  prefixLen: number,
+  expectedDigestHex: string,
+): Promise<boolean> {
+  if (fileSize < prefixLen) return false;
+  const hash = createHash("sha256");
+  const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  let pos = 0;
+  while (pos < prefixLen) {
+    const toRead = Math.min(chunkBuf.length, prefixLen - pos);
+    const { bytesRead } = await handle.read(chunkBuf, 0, toRead, pos);
+    if (bytesRead <= 0) return false;
+    hash.update(chunkBuf.subarray(0, bytesRead));
+    pos += bytesRead;
+  }
+  return hash.digest("hex") === expectedDigestHex;
+}
+
+async function captureCheckpoints(
+  handle: FileHandle,
+  st: Stats,
+  committedOffset: number,
+  committedHash: Hash,
+  exactPrefixVerifyMaxBytes: number,
+): Promise<FileCheckpoints> {
+  const prefixDigestHex = committedHash.copy().digest("hex");
+  let multiPoints: Array<{ offset: number; length: number; digestHex: string }> | null = null;
+  if (committedOffset > exactPrefixVerifyMaxBytes) {
+    multiPoints = [];
+    for (const offset of computeCheckpointOffsets(committedOffset)) {
+      const length = Math.min(MULTI_CHECKPOINT_WINDOW_BYTES, committedOffset - offset);
+      if (length <= 0) continue;
+      const sample = await readExactRange(handle, offset, length);
+      multiPoints.push({
+        offset,
+        length: sample.length,
+        digestHex: createHash("sha256").update(sample).digest("hex"),
       });
     }
   }
-  data.timings = genTimings.length > 0 ? genTimings : turnTimings;
-  data.turns = turns.size || null;
-  data.quotas = [...quotas.values()];
-  const latestQuota = data.quotas.slice().sort((a, b) => (a.observedAt ?? "").localeCompare(b.observedAt ?? "")).at(-1);
-  for (const value of data.quotas) value.current = value === latestQuota;
-
-  const publishedWeights = data.context.request ? selectedContextWeights : (!awaitingPostCompactionPrompt ? frozenContextWeights : null);
-  if (publishedWeights && Object.keys(publishedWeights).length > 0) {
-    data.contextCategories = { weights: publishedWeights, exact: false };
-  }
-  return data;
+  return {
+    ino: st.ino,
+    dev: st.dev,
+    committedOffset,
+    runningHash: committedHash,
+    prefixDigestHex,
+    multiPoints,
+  };
 }
 
-function readRecords(file: FileInfo): ReadRecords {
+async function verifyCheckpoints(
+  handle: FileHandle,
+  st: Stats,
+  cp: FileCheckpoints,
+  exactPrefixVerifyMaxBytes: number,
+): Promise<boolean> {
+  if (st.ino !== cp.ino || st.dev !== cp.dev) return false;
+  if (cp.committedOffset <= 0 || st.size <= cp.committedOffset) return false;
+  if (cp.committedOffset <= exactPrefixVerifyMaxBytes || !cp.multiPoints) {
+    return verifyExactPrefixHash(handle, st.size, cp.committedOffset, cp.prefixDigestHex);
+  }
+  // Adaptive O(1) 24 KiB verification for prefixes above the 8 MiB exact-SHA threshold.
+  for (const pt of cp.multiPoints) {
+    if (pt.offset + pt.length > st.size) return false;
+    const sample = await readExactRange(handle, pt.offset, pt.length);
+    if (sample.length !== pt.length) return false;
+    if (createHash("sha256").update(sample).digest("hex") !== pt.digestHex) return false;
+  }
+  return true;
+}
+
+interface StreamRangeResult {
+  ok: boolean;
+  committedOffset: number;
+  committedLine: number;
+  awaitingNewline: boolean;
+  committedHash: Hash;
+}
+
+function isAsciiLineWhitespace(buf: Buffer): boolean {
+  for (let i = 0; i < buf.length; i += 1) {
+    const b = buf[i];
+    if (b !== 0x20 && b !== 0x09 && b !== 0x0d) return false;
+  }
+  return true;
+}
+
+async function streamJsonlRange(
+  handle: FileHandle,
+  startOffset: number,
+  endOffset: number,
+  startLine: number,
+  awaitingNewline: boolean,
+  runningHash: Hash,
+  onRecord: (value: RecordValue, line: number) => void,
+  maxLineBytes = MAX_TELEMETRY_LINE_BYTES,
+): Promise<StreamRangeResult> {
+  let pos = startOffset;
+  let line = startLine;
+  let committedOffset = startOffset;
+  let waitingNl = awaitingNewline;
+  let leftoverChunks: Buffer[] = [];
+  let leftoverBytes = 0;
+  let leftoverStartOffset = startOffset;
+  let oversized = false;
+  let sawWaitingTail = false;
+  let waitingTailEndOffset = startOffset;
+  let committedHash = runningHash;
+  let lineHash = committedHash.copy();
+  const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+
+  while (pos < endOffset) {
+    const toRead = Math.min(READ_CHUNK_BYTES, endOffset - pos);
+    const { bytesRead } = await handle.read(chunkBuf, 0, toRead, pos);
+    if (bytesRead <= 0) break;
+    const slice = chunkBuf.subarray(0, bytesRead);
+    const sliceStart = pos;
+    pos += bytesRead;
+
+    let cursor = 0;
+    while (cursor < slice.length) {
+      const nl = slice.indexOf(0x0a, cursor);
+      if (nl < 0) break;
+      const segment = slice.subarray(cursor, nl);
+      if (segment.length > 0) lineHash.update(segment);
+      lineHash.update("\n");
+      const nextOffset = sliceStart + nl + 1;
+      cursor = nl + 1;
+
+      if (waitingNl) {
+        if (!isAsciiLineWhitespace(segment)) {
+          return { ok: false, committedOffset: 0, committedLine: 0, awaitingNewline: false, committedHash };
+        }
+        waitingNl = false;
+        sawWaitingTail = false;
+        committedOffset = nextOffset;
+        committedHash = lineHash;
+        lineHash = committedHash.copy();
+        continue;
+      }
+
+      const lineTooLarge = oversized || leftoverBytes + segment.length > maxLineBytes;
+      let lineBuf: Buffer | null = null;
+      if (!lineTooLarge) {
+        lineBuf = leftoverChunks.length > 0
+          ? Buffer.concat([...leftoverChunks, segment], leftoverBytes + segment.length)
+          : segment;
+      }
+      leftoverChunks = [];
+      leftoverBytes = 0;
+      oversized = false;
+
+      line += 1;
+      committedOffset = nextOffset;
+      committedHash = lineHash;
+      lineHash = committedHash.copy();
+      if (lineBuf && lineBuf.length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(lineBuf.toString("utf8"));
+          onRecord(object(parsed), line);
+        } catch {
+          // Ignore malformed JSONL lines, matching readRecords behavior.
+        }
+      }
+    }
+
+    if (cursor < slice.length) {
+      const tail = slice.subarray(cursor);
+      lineHash.update(tail);
+      if (waitingNl) {
+        if (!isAsciiLineWhitespace(tail)) {
+          return { ok: false, committedOffset: 0, committedLine: 0, awaitingNewline: false, committedHash };
+        }
+        sawWaitingTail = true;
+        waitingTailEndOffset = pos;
+      } else if (!oversized) {
+        if (leftoverBytes + tail.length > maxLineBytes) {
+          // Drop buffered chunks immediately so >4 MiB lines stream in strictly O(1) transient memory.
+          oversized = true;
+          leftoverChunks = [];
+          leftoverBytes = 0;
+        } else {
+          if (leftoverChunks.length === 0) leftoverStartOffset = sliceStart + cursor;
+          leftoverChunks.push(Buffer.from(tail));
+          leftoverBytes += tail.length;
+        }
+      }
+    } else {
+      leftoverStartOffset = pos;
+    }
+  }
+
+  if (waitingNl && sawWaitingTail) {
+    committedOffset = waitingTailEndOffset;
+    committedHash = lineHash;
+  } else if (!waitingNl && !oversized && leftoverChunks.length > 0) {
+    const leftover = leftoverChunks.length === 1 ? leftoverChunks[0] : Buffer.concat(leftoverChunks, leftoverBytes);
+    try {
+      const parsed: unknown = JSON.parse(leftover.toString("utf8"));
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        line += 1;
+        onRecord(parsed as RecordValue, line);
+        committedOffset = leftoverStartOffset + leftover.length;
+        committedHash = lineHash;
+        waitingNl = true;
+      }
+    } catch {
+      // Leave committedOffset & committedHash at the end of the last complete line so the partial tail is re-read once finished.
+    }
+  }
+
+  return { ok: true, committedOffset, committedLine: line, awaitingNewline: waitingNl, committedHash };
+}
+
+function readRecords(file: FileInfo, maxLineBytes = MAX_TELEMETRY_LINE_BYTES): ReadRecords {
   return async (record) => {
     if (!file.size) return;
     const handle = await open(file.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    const stream = handle.createReadStream({ encoding: "utf8", end: file.size - 1 });
-    const lines = createInterface({ input: stream, crlfDelay: Infinity });
     try {
+      let pos = 0;
       let line = 0;
-      for await (const raw of lines) {
-        line += 1;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          continue;
+      let leftoverChunks: Buffer[] = [];
+      let leftoverBytes = 0;
+      let oversized = false;
+      const chunkBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      while (pos < file.size) {
+        const toRead = Math.min(READ_CHUNK_BYTES, file.size - pos);
+        const { bytesRead } = await handle.read(chunkBuf, 0, toRead, pos);
+        if (bytesRead <= 0) break;
+        const slice = chunkBuf.subarray(0, bytesRead);
+        pos += bytesRead;
+        let cursor = 0;
+        while (cursor < slice.length) {
+          const nl = slice.indexOf(0x0a, cursor);
+          if (nl < 0) break;
+          const segment = slice.subarray(cursor, nl);
+          cursor = nl + 1;
+          const lineTooLarge = oversized || leftoverBytes + segment.length > maxLineBytes;
+          let lineBuf: Buffer | null = null;
+          if (!lineTooLarge) {
+            lineBuf = leftoverChunks.length > 0
+              ? Buffer.concat([...leftoverChunks, segment], leftoverBytes + segment.length)
+              : segment;
+          }
+          leftoverChunks = [];
+          leftoverBytes = 0;
+          oversized = false;
+          line += 1;
+          if (lineBuf && lineBuf.length > 0) {
+            try {
+              record(object(JSON.parse(lineBuf.toString("utf8"))), line);
+            } catch {
+              // Ignore malformed JSONL lines.
+            }
+          }
         }
-        record(object(parsed), line);
+        if (cursor < slice.length && !oversized) {
+          const tail = slice.subarray(cursor);
+          if (leftoverBytes + tail.length > maxLineBytes) {
+            oversized = true;
+            leftoverChunks = [];
+            leftoverBytes = 0;
+          } else {
+            leftoverChunks.push(Buffer.from(tail));
+            leftoverBytes += tail.length;
+          }
+        }
+      }
+      if (!oversized && leftoverChunks.length > 0) {
+        const lineBuf = leftoverChunks.length === 1 ? leftoverChunks[0] : Buffer.concat(leftoverChunks, leftoverBytes);
+        line += 1;
+        try {
+          record(object(JSON.parse(lineBuf.toString("utf8"))), line);
+        } catch {
+          // Ignore malformed trailing JSONL line.
+        }
       }
     } finally {
-      lines.close();
-      stream.destroy();
       await handle.close();
     }
   };
@@ -1226,7 +2315,9 @@ function readRecords(file: FileInfo): ReadRecords {
 async function fileInfo(path: string): Promise<FileInfo | null> {
   try {
     const info = await lstat(path);
-    return !info.isSymbolicLink() && info.isFile() ? { path, size: info.size, mtimeMs: info.mtimeMs } : null;
+    return !info.isSymbolicLink() && info.isFile()
+      ? { path, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+      : null;
   } catch {
     return null;
   }
@@ -1269,7 +2360,145 @@ interface TelemetryRead {
 }
 
 export class TelemetryReader {
-  private readonly files = new Map<string, { signature: string; data: ParsedTelemetry }>();
+  private readonly files = new Map<string, CachedFileTelemetry>();
+  private readonly incremental = new Map<string, IncrementalTelemetryEntry>();
+  private readonly inFlight = new Map<string, Promise<{ data: ParsedTelemetry; mtimeMs: number }>>();
+  private readonly pathLocks = new Map<string, Promise<unknown>>();
+  private readonly maxIncrementalFiles: number;
+  private readonly maxIncrementalBytes: number;
+  private readonly maxSingleIncrementalBytes: number;
+  private readonly maxCachedFiles: number;
+  private readonly maxCachedFileBytes: number;
+  private readonly maxSingleCachedFileBytes: number;
+  private readonly exactPrefixVerifyMaxBytes: number;
+  private readonly maxLineBytes: number;
+  private incrementalBytes = 0;
+  private cachedFileBytes = 0;
+  private fullParses = 0;
+  private incrementalAppends = 0;
+  private cacheHits = 0;
+  private accumulatorRebuilds = 0;
+
+  constructor(options: TelemetryReaderOptions = {}) {
+    this.maxIncrementalFiles = Math.max(1, options.maxIncrementalFiles ?? DEFAULT_MAX_INCREMENTAL_FILES);
+    this.maxIncrementalBytes = Math.max(1024, options.maxIncrementalBytes ?? DEFAULT_MAX_INCREMENTAL_BYTES);
+    this.maxSingleIncrementalBytes = Math.max(
+      1024,
+      Math.min(this.maxIncrementalBytes, options.maxSingleIncrementalBytes ?? DEFAULT_MAX_SINGLE_INCREMENTAL_BYTES),
+    );
+    this.maxCachedFiles = Math.max(1, options.maxCachedFiles ?? DEFAULT_MAX_CACHED_FILES);
+    this.maxCachedFileBytes = Math.max(1024, options.maxCachedFileBytes ?? DEFAULT_MAX_CACHED_FILE_BYTES);
+    this.maxSingleCachedFileBytes = Math.max(
+      1024,
+      Math.min(this.maxCachedFileBytes, options.maxSingleCachedFileBytes ?? DEFAULT_MAX_SINGLE_CACHED_FILE_BYTES),
+    );
+    this.exactPrefixVerifyMaxBytes = Math.max(
+      0,
+      options.exactPrefixVerifyMaxBytes ?? EXACT_PREFIX_VERIFY_MAX_BYTES,
+    );
+    this.maxLineBytes = Math.max(1024, options.maxLineBytes ?? MAX_TELEMETRY_LINE_BYTES);
+  }
+
+  getParseStats(): TelemetryParseStats {
+    return {
+      fullParses: this.fullParses,
+      incrementalAppends: this.incrementalAppends,
+      cacheHits: this.cacheHits,
+      accumulatorRebuilds: this.accumulatorRebuilds,
+      incrementalEntries: this.incremental.size,
+      incrementalBytes: this.incrementalBytes,
+      cachedFileEntries: this.files.size,
+      cachedFileBytes: this.cachedFileBytes,
+    };
+  }
+
+  private deleteFileCache(path: string): void {
+    const prev = this.files.get(path);
+    if (!prev) return;
+    this.files.delete(path);
+    this.cachedFileBytes = Math.max(0, this.cachedFileBytes - prev.estimatedBytes);
+  }
+
+  private touchFileCache(path: string): void {
+    const existing = this.files.get(path);
+    if (!existing) return;
+    this.files.delete(path);
+    this.files.set(path, existing);
+  }
+
+  private setFileCache(path: string, signature: string, data: ParsedTelemetry, precomputedBytes?: number): void {
+    const estimatedBytes = precomputedBytes ?? estimateParsedTelemetryBytes(data);
+    this.deleteFileCache(path);
+    if (estimatedBytes > this.maxSingleCachedFileBytes || estimatedBytes > this.maxCachedFileBytes) {
+      return;
+    }
+    while (
+      this.files.size >= this.maxCachedFiles ||
+      (this.files.size > 0 && this.cachedFileBytes + estimatedBytes > this.maxCachedFileBytes)
+    ) {
+      const oldest = this.files.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteFileCache(oldest);
+    }
+    if (this.cachedFileBytes + estimatedBytes <= this.maxCachedFileBytes) {
+      this.files.set(path, { signature, data, estimatedBytes });
+      this.cachedFileBytes += estimatedBytes;
+    }
+  }
+
+  private deleteIncremental(path: string): void {
+    const prev = this.incremental.get(path);
+    if (!prev) return;
+    this.incremental.delete(path);
+    this.incrementalBytes = Math.max(0, this.incrementalBytes - prev.estimatedBytes);
+  }
+
+  private touchIncremental(path: string): void {
+    const existing = this.incremental.get(path);
+    if (!existing) return;
+    this.incremental.delete(path);
+    this.incremental.set(path, existing);
+  }
+
+  private setIncremental(path: string, entry: IncrementalTelemetryEntry): void {
+    this.deleteIncremental(path);
+    if (entry.estimatedBytes > this.maxSingleIncrementalBytes || entry.estimatedBytes > this.maxIncrementalBytes) {
+      return;
+    }
+    while (
+      this.incremental.size >= this.maxIncrementalFiles ||
+      (this.incremental.size > 0 && this.incrementalBytes + entry.estimatedBytes > this.maxIncrementalBytes)
+    ) {
+      const oldest = this.incremental.keys().next().value;
+      if (oldest === undefined) break;
+      this.deleteIncremental(oldest);
+    }
+    if (this.incrementalBytes + entry.estimatedBytes <= this.maxIncrementalBytes) {
+      this.incremental.set(path, entry);
+      this.incrementalBytes += entry.estimatedBytes;
+    }
+  }
+
+  private async withPathLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.pathLocks.get(path) ?? Promise.resolve();
+    let release: () => void = () => {
+      // Replaced synchronously by Promise executor.
+    };
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock;
+    });
+    const tail = prev.then(() => current);
+    this.pathLocks.set(path, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.pathLocks.get(path) === tail) {
+        this.pathLocks.delete(path);
+      }
+    }
+  }
 
   async scan(sessions: readonly CatalogSession[]): Promise<Map<string, ParsedTelemetry>> {
     const seen = new Set<string>();
@@ -1280,7 +2509,15 @@ export class TelemetryReader {
       const { data } = await this.readCatalogSession(session, paths, seen);
       if (data) results.set(session.key, data);
     });
-    for (const path of this.files.keys()) if (!seen.has(path)) this.files.delete(path);
+    for (const path of this.files.keys()) {
+      if (!seen.has(path)) {
+        this.deleteFileCache(path);
+        this.deleteIncremental(path);
+      }
+    }
+    for (const path of this.incremental.keys()) {
+      if (!seen.has(path)) this.deleteIncremental(path);
+    }
     return results;
   }
 
@@ -1295,40 +2532,199 @@ export class TelemetryReader {
     let antigravityTranscriptPath: string | null = null;
     if (session.isShell && seen) return { data: null, newestMs, antigravityTranscriptPath };
     const currentFile = (file: FileInfo) => seen ? Promise.resolve(file) : fileInfo(file.path);
+
     const read = async (
       file: FileInfo | null, variant: unknown[], parse: (records: ReadRecords) => Promise<ParsedTelemetry>,
     ): Promise<ParsedTelemetry | null> => {
       if (!file) return null;
-      seen?.add(file.path);
-      const cached = this.files.get(file.path);
+      const canonicalPath = resolve(file.path);
+      seen?.add(canonicalPath);
+      const cached = this.files.get(canonicalPath);
       try {
         await assertContained(session.root.real, file.path, session.provider, paths);
         newestMs = Math.max(newestMs, file.mtimeMs);
         if (session.provider === "antigravity") antigravityTranscriptPath = file.path;
-        const signature = JSON.stringify([file.size, file.mtimeMs, session.sessionId, variant]);
-        if (cached?.signature === signature) return cached.data;
-        const data = await parse(readRecords(file));
-        if (this.files.get(file.path) === cached) this.files.set(file.path, { signature, data });
-        return data;
+        const signature = JSON.stringify([file.size, file.mtimeMs, file.ctimeMs ?? null, session.sessionId, variant]);
+        if (cached?.signature === signature) {
+          this.cacheHits += 1;
+          this.touchFileCache(canonicalPath);
+          return cached.data;
+        }
+        const flightKey = `${canonicalPath}\0${signature}`;
+        let pending = this.inFlight.get(flightKey);
+        if (!pending) {
+          pending = parse(readRecords(file, this.maxLineBytes)).then((data) => ({ data, mtimeMs: file.mtimeMs }));
+          this.inFlight.set(flightKey, pending);
+        }
+        let result: { data: ParsedTelemetry; mtimeMs: number };
+        try {
+          result = await pending;
+        } finally {
+          if (this.inFlight.get(flightKey) === pending) this.inFlight.delete(flightKey);
+        }
+        if (this.files.get(canonicalPath) === cached) this.setFileCache(canonicalPath, signature, result.data);
+        return result.data;
       } catch {
-        if (this.files.get(file.path) === cached) this.files.delete(file.path);
+        if (this.files.get(canonicalPath) === cached) this.deleteFileCache(canonicalPath);
         return null;
       }
     };
+
+    const readIncremental = async (
+      file: FileInfo | null, variant: unknown[], createAccumulator: () => TelemetryAccumulator,
+    ): Promise<ParsedTelemetry | null> => {
+      if (!file) return null;
+      const canonicalPath = resolve(file.path);
+      seen?.add(canonicalPath);
+      const cached = this.files.get(canonicalPath);
+      try {
+        await assertContained(session.root.real, file.path, session.provider, paths);
+        newestMs = Math.max(newestMs, file.mtimeMs);
+        const signature = JSON.stringify([file.size, file.mtimeMs, file.ctimeMs ?? null, session.sessionId, variant]);
+        if (cached?.signature === signature) {
+          this.cacheHits += 1;
+          this.touchFileCache(canonicalPath);
+          this.touchIncremental(canonicalPath);
+          return cached.data;
+        }
+        const variantKey = JSON.stringify([session.sessionId, variant]);
+        const flightKey = `${canonicalPath}\0${signature}`;
+        let pending = this.inFlight.get(flightKey);
+        if (!pending) {
+          pending = this.withPathLock(canonicalPath, async () => {
+            const lockedCached = this.files.get(canonicalPath);
+            if (lockedCached?.signature === signature) {
+              this.cacheHits += 1;
+              this.touchFileCache(canonicalPath);
+              this.touchIncremental(canonicalPath);
+              return { data: lockedCached.data, mtimeMs: file.mtimeMs };
+            }
+            const handle = await open(canonicalPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+            try {
+              const st = await handle.stat();
+              if (!st.isFile()) throw new Error("Not a regular file");
+              const actualSignature = JSON.stringify([st.size, st.mtimeMs, st.ctimeMs, session.sessionId, variant]);
+              const afterStatCached = this.files.get(canonicalPath);
+              if (afterStatCached?.signature === actualSignature) {
+                this.cacheHits += 1;
+                this.touchFileCache(canonicalPath);
+                this.touchIncremental(canonicalPath);
+                return { data: afterStatCached.data, mtimeMs: st.mtimeMs };
+              }
+              const inc = this.incremental.get(canonicalPath);
+              let entry: IncrementalTelemetryEntry | null = null;
+              if (
+                inc &&
+                inc.variantKey === variantKey &&
+                (await verifyCheckpoints(handle, st, inc.checkpoints, this.exactPrefixVerifyMaxBytes))
+              ) {
+                // Detach before mutating so an I/O error or rollback never leaves mutated state in cache.
+                this.deleteIncremental(canonicalPath);
+                const appended = await streamJsonlRange(
+                  handle,
+                  inc.checkpoints.committedOffset,
+                  st.size,
+                  inc.committedLine,
+                  inc.awaitingNewline,
+                  inc.checkpoints.runningHash.copy(),
+                  inc.accumulator.feed,
+                  this.maxLineBytes,
+                );
+                if (appended.ok) {
+                  const checkpoints = await captureCheckpoints(
+                    handle,
+                    st,
+                    appended.committedOffset,
+                    appended.committedHash,
+                    this.exactPrefixVerifyMaxBytes,
+                  );
+                  entry = {
+                    variantKey,
+                    checkpoints,
+                    committedLine: appended.committedLine,
+                    awaitingNewline: appended.awaitingNewline,
+                    accumulator: inc.accumulator,
+                    estimatedBytes: 0,
+                  };
+                  this.incrementalAppends += 1;
+                }
+              }
+              if (!entry) {
+                this.deleteIncremental(canonicalPath);
+                const acc = createAccumulator();
+                const parsed = await streamJsonlRange(
+                  handle,
+                  0,
+                  st.size,
+                  0,
+                  false,
+                  createHash("sha256"),
+                  acc.feed,
+                  this.maxLineBytes,
+                );
+                const checkpoints = await captureCheckpoints(
+                  handle,
+                  st,
+                  parsed.committedOffset,
+                  parsed.committedHash,
+                  this.exactPrefixVerifyMaxBytes,
+                );
+                entry = {
+                  variantKey,
+                  checkpoints,
+                  committedLine: parsed.committedLine,
+                  awaitingNewline: parsed.awaitingNewline,
+                  accumulator: acc,
+                  estimatedBytes: 0,
+                };
+                this.fullParses += 1;
+              }
+              // Finalize BEFORE measuring retained bytes so materializedRequests/timings/timeline are fully accounted for!
+              const data = entry.accumulator.finalize();
+              const finalizedBytes = estimateParsedTelemetryBytes(data);
+              entry.estimatedBytes =
+                entry.accumulator.estimateBytes() + checkpointBytes(entry.checkpoints) + finalizedBytes;
+              if (entry.checkpoints.committedOffset > 0) {
+                this.setIncremental(canonicalPath, entry);
+              } else {
+                this.deleteIncremental(canonicalPath);
+              }
+              this.setFileCache(canonicalPath, actualSignature, data, finalizedBytes);
+              return { data, mtimeMs: st.mtimeMs };
+            } finally {
+              await handle.close();
+            }
+          });
+          this.inFlight.set(flightKey, pending);
+        }
+        let result: { data: ParsedTelemetry; mtimeMs: number };
+        try {
+          result = await pending;
+        } finally {
+          if (this.inFlight.get(flightKey) === pending) this.inFlight.delete(flightKey);
+        }
+        newestMs = Math.max(newestMs, result.mtimeMs);
+        return result.data;
+      } catch {
+        if (this.files.get(canonicalPath) === cached) {
+          this.deleteFileCache(canonicalPath);
+          this.deleteIncremental(canonicalPath);
+        }
+        return null;
+      }
+    };
+
     const id = session.sessionId;
     let data: ParsedTelemetry | null;
     if (session.provider === "claude") {
       if (session.embedded || session.parsed.relation === "subagent") {
-        data = await read(await currentFile(session.transcript), ["embedded-subagent"], async (records) => {
-          const parsed = await parseClaude(records, id, true, session.transcript.path, true);
-          parsed.timeline = [
-            ...parsed.timeline,
-            ...parsed.requests.filter((row) => row.isError).map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode)),
-          ];
-          return parsed;
-        });
+        data = await readIncremental(await currentFile(session.transcript), ["embedded-subagent"], () =>
+          createClaudeAccumulator(id, true, session.transcript.path, true, true),
+        );
       } else {
-        const main = await read(await currentFile(session.transcript), ["main"], (records) => parseClaude(records, id, false, "main"));
+        const main = await readIncremental(await currentFile(session.transcript), ["main"], () =>
+          createClaudeAccumulator(id, false, "main"),
+        );
         const legacyFiles = (await Promise.all(session.legacyAgents.map(currentFile))).filter((file): file is FileInfo => Boolean(file));
         const subDirFiles =
           seen && session.claudeSubagentFiles !== undefined
@@ -1344,18 +2740,28 @@ export class TelemetryReader {
         const requests = new Map(main?.requests.map((row) => [row.id, row]));
         data = main ? { ...main } : empty();
         for (const file of files) {
-          const child = await read(file, ["subagent"], (records) => parseClaude(records, id, true, file.path));
+          const child = await readIncremental(file, ["subagent"], () => createClaudeAccumulator(id, true, file.path));
           if (!child) continue;
           for (const row of child.requests) requests.set(row.id, preferRequest(requests.get(row.id), row));
           if (child.toolTimeMs !== null) data.toolTimeMs = (data.toolTimeMs ?? 0) + child.toolTimeMs;
         }
         data.requests = [...requests.values()];
-        data.timeline = [...data.timeline, ...data.requests.filter((row) => row.isError)
-          .map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode))];
+        const errorRows = data.requests.filter((row) => row.isError);
+        if (errorRows.length > 0) {
+          data.timeline = [
+            ...data.timeline,
+            ...errorRows.map((row) => event("error", row.timestamp, row.model, null, null, null, row.statusCode)),
+          ];
+          data.timelineChronological = false;
+        }
       }
     } else if (session.provider === "codex") {
       const vendor = session.codexVendor ?? "";
-      data = await read(await currentFile(session.transcript), ["codex", vendor], (records) => parseCodex(records, id, vendor));
+      data = await readIncremental(await currentFile(session.transcript), ["codex", vendor], () =>
+        createCodexAccumulator(id, vendor, () => {
+          this.accumulatorRebuilds += 1;
+        }),
+      );
     } else {
       let transcript: FileInfo | null = null;
       if (session.antigravityTranscriptPath) {
@@ -1388,10 +2794,22 @@ export class TelemetryReader {
       });
       if (!data && db) {
         // Database-only Antigravity session (no transcript.jsonl): load latest native context snapshot independently.
-        seen?.add(db.path);
-        const cachedDb = this.files.get(db.path);
-        const dbSig = JSON.stringify([db.size, db.mtimeMs, wal?.size ?? 0, wal?.mtimeMs ?? 0, id, "antigravity-db-only"]);
+        const dbCanonicalPath = resolve(db.path);
+        seen?.add(dbCanonicalPath);
+        const cachedDb = this.files.get(dbCanonicalPath);
+        const dbSig = JSON.stringify([
+          db.size,
+          db.mtimeMs,
+          db.ctimeMs ?? null,
+          wal?.size ?? 0,
+          wal?.mtimeMs ?? 0,
+          wal?.ctimeMs ?? null,
+          id,
+          "antigravity-db-only",
+        ]);
         if (cachedDb?.signature === dbSig) {
+          this.cacheHits += 1;
+          this.touchFileCache(dbCanonicalPath);
           data = cachedDb.data;
         } else {
           try {
@@ -1422,7 +2840,7 @@ export class TelemetryReader {
                 dbOnly.contextCategories = { weights: breakdown.tokensByCategory, exact: breakdown.exact, nativeTokens: true };
               }
               data = dbOnly;
-              if (this.files.get(db.path) === cachedDb) this.files.set(db.path, { signature: dbSig, data: dbOnly });
+              if (this.files.get(dbCanonicalPath) === cachedDb) this.setFileCache(dbCanonicalPath, dbSig, dbOnly);
             }
           } catch {
             // Unreadable generation DB falls back to summary metadata if available.
@@ -1435,6 +2853,7 @@ export class TelemetryReader {
           ...(data ?? empty()),
           steps: Math.max(data?.steps ?? 0, meta.steps),
           timeline: [...(data?.timeline ?? []), event("status_snapshot", meta.updatedAt, null, meta.state)],
+          timelineChronological: false,
         };
       }
     }
@@ -1563,8 +2982,8 @@ export function buildTelemetry(data: ParsedTelemetry, provider: ProviderId, stat
   const categories = buildContextCategories(data.contextCategories, main.usedTokens, main.windowTokens);
   // Only report an auto-compact threshold when native telemetry or config provides it; never fabricate a percentage.
   const autoCompactTokens: number | null = null;
-  const timeline = [...data.timeline].sort(timeOrder);
-  const timings = [...data.timings].sort(timeOrder);
+  const timeline = data.timelineChronological ? data.timeline : [...data.timeline].sort(timeOrder);
+  const timings = data.timingsChronological ? data.timings : [...data.timings].sort(timeOrder);
   const usage = summarizeUsage(data.requests);
   const speedSeries: SpeedPoint[] = [];
   const ttfts: number[] = [];
@@ -1661,14 +3080,14 @@ async function parseAntigravity(
       addWeight(fallbackWeights, "agent_responses", textLen(o.content) + textLen(o.thinking));
       if (Array.isArray(o.tool_calls) && o.tool_calls.length > 0) addWeight(fallbackWeights, "tool_calls", textLen(o.tool_calls));
     }
-    const rawModel = str(o.model) || null;
+    const rawModel = clampedStr(o.model) || null;
     const isError = o.status === "ERROR";
     if (!isError && o.status !== "DONE") return;
     const statusCode = count(o.status_code);
     const tokens = tokensFor("antigravity", o);
-    const id = antigravityExactModelRequestKey(o, line, sessionId);
+    const id = clampedId(antigravityExactModelRequestKey(o, line, sessionId));
     if (rows.has(id)) return;
-    const role = str(o.role) || str(o.agent_role) || rawModel || "planner";
+    const role = clampedStr(o.role) || clampedStr(o.agent_role) || rawModel || "planner";
     rows.set(id, { request: request("antigravity", id, at, rawModel, tokens, { role, rawModel, isError, statusCode }), step });
   });
   const stepCounts = new Map<number, number>();

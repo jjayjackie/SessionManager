@@ -19,6 +19,7 @@ import {
   type SortKey,
   type StateFilter,
 } from "../shared/schema";
+import { usePaseoAgents, usePaseoAgentsFetchState } from "./agent-telemetry-data";
 import { useMatchingSessionKeys, useRefresh, useSessionList, useTabFetchState } from "./data";
 import { DeleteDialog } from "./delete-dialog";
 import { DetailPane } from "./detail-pane";
@@ -26,6 +27,7 @@ import { ExtensionsView } from "./extensions-view";
 import { errorText, formatTime } from "./format";
 import { SESSION_MANAGER_ICON } from "./icons/brands";
 import { messages } from "./messages";
+import { PaseoAgentsView } from "./paseo-agents-view";
 import { collectPageActionableKeys, SessionList } from "./session-list";
 import { TrashView } from "./trash-view";
 import { UsageView } from "./usage-view";
@@ -44,7 +46,7 @@ import {
   type SelectOption,
 } from "./ui";
 
-type MainTab = "sessions" | "usage" | "extensions" | "trash";
+type MainTab = "sessions" | "paseoAgents" | "usage" | "extensions" | "trash";
 
 interface Filters {
   provider: ProviderFilter;
@@ -133,7 +135,8 @@ function baseName(path: string): string {
 }
 
 function parseTabParam(raw?: string): MainTab | null {
-  if (raw === "sessions" || raw === "usage" || raw === "extensions" || raw === "trash") return raw;
+  if (raw === "sessions" || raw === "paseoAgents" || raw === "usage" || raw === "extensions" || raw === "trash") return raw;
+  if (raw === "agents") return "paseoAgents";
   return null;
 }
 
@@ -153,8 +156,9 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const saved = useMemo(() => loadRememberedHost(host.id), [host.id]);
   const paramTab = parseTabParam(params?.tab);
   const paramKind = parseKindParam(params?.kind);
+  const paramSessionKey = params?.sessionKey;
 
-  const [tab, setTab] = useState<MainTab>(paramTab ?? saved?.tab ?? "sessions");
+  const [tab, setTab] = useState<MainTab>(paramSessionKey ? "sessions" : paramTab ?? saved?.tab ?? "sessions");
   const [search, setSearch] = useState("");
   const [searchResetToken, setSearchResetToken] = useState(0);
   const [filters, setFilters] = useState<Filters>(saved?.filters ?? DEFAULT_FILTERS);
@@ -168,7 +172,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     truncated: boolean;
   } | null>(null);
   const selectionGenRef = useRef(0);
-  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [activeKey, setActiveKey] = useState<string | null>(paramSessionKey ?? null);
   const [usageSessionKey, setUsageSessionKey] = useState<string | null>(null);
   const [usageSessionTitle, setUsageSessionTitle] = useState<string | null>(null);
   const [usageSessionProvider, setUsageSessionProvider] = useState<ProviderId | null>(null);
@@ -176,6 +180,11 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const [width, setWidth] = useState(0);
 
   useEffect(() => {
+    if (paramSessionKey) {
+      setActiveKey(paramSessionKey);
+      setTab("sessions");
+      return;
+    }
     if (paramTab) {
       if (paramTab === "usage") {
         setUsageSessionKey(null);
@@ -184,7 +193,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
       }
       setTab(paramTab);
     }
-  }, [paramTab]);
+  }, [paramSessionKey, paramTab]);
 
   useEffect(() => {
     saveRememberedHost(host.id, { tab, filters, projectKey });
@@ -218,6 +227,9 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const matchingKeys = useMatchingSessionKeys(host.id);
   const refresh = useRefresh(host.id, input);
   const tabFetch = useTabFetchState(host.id);
+  const paseoAgents = usePaseoAgents(host.id, tab === "paseoAgents");
+  const agentsFetch = usePaseoAgentsFetchState(host.id);
+  const archivedAgentsCount = paseoAgents.data?.counts.archived ?? 0;
   const hosts = useHosts();
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status;
   const data = list.data;
@@ -225,17 +237,20 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   const refreshBusy =
     tab === "sessions"
       ? refresh.isPending
-      : tab === "usage"
-        ? tabFetch.usageFetching
-        : tab === "extensions"
-          ? tabFetch.extFetching
-          : tabFetch.trashFetching;
+      : tab === "paseoAgents"
+        ? agentsFetch.agentsFetching
+        : tab === "usage"
+          ? tabFetch.usageFetching
+          : tab === "extensions"
+            ? tabFetch.extFetching
+            : tabFetch.trashFetching;
   const onRefreshActiveTab = useCallback(() => {
     if (tab === "sessions") refresh.mutate();
+    else if (tab === "paseoAgents") agentsFetch.refreshAgents();
     else if (tab === "usage") tabFetch.refreshUsage();
     else if (tab === "extensions") tabFetch.refreshExtensions();
     else tabFetch.refreshTrash();
-  }, [refresh, tab, tabFetch]);
+  }, [agentsFetch, refresh, tab, tabFetch]);
 
   const mode = layout.compact || (width > 0 && width < MEDIUM) ? "compact" : width >= WIDE ? "wide" : "medium";
   const wide = mode === "wide";
@@ -526,6 +541,8 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
           tab={tab}
           onTab={handleSelectTab}
           sessionsLabel={t("toolbar.sessions")}
+          agentsLabel={t("toolbar.agents")}
+          archivedAgentsCount={archivedAgentsCount}
           usageLabel={t("toolbar.usage")}
           extensionsLabel={t("toolbar.extensions")}
           trashLabel={t("toolbar.trash", { count: stats?.trashEntries ?? 0 })}
@@ -692,7 +709,15 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
   return (
     <View style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
       {header}
-      {tab === "usage" ? (
+      {tab === "paseoAgents" ? (
+        <PaseoAgentsView
+          theme={theme}
+          hostId={host.id}
+          compact={mode === "compact"}
+          openAgent={openAgent}
+          onOpenSession={openSessionFromUsage}
+        />
+      ) : tab === "usage" ? (
         <UsageView
           theme={theme}
           hostId={host.id}
@@ -798,6 +823,8 @@ function Tabs({
   tab,
   onTab,
   sessionsLabel,
+  agentsLabel,
+  archivedAgentsCount,
   usageLabel,
   extensionsLabel,
   trashLabel,
@@ -806,16 +833,19 @@ function Tabs({
   tab: MainTab;
   onTab(tab: MainTab): void;
   sessionsLabel: string;
+  agentsLabel: string;
+  archivedAgentsCount: number;
   usageLabel: string;
   extensionsLabel: string;
   trashLabel: string;
 }) {
   const c = theme.colors;
-  const item = (value: MainTab, label: string, icon: string) => (
+  const item = (value: MainTab, label: string, icon: string, badgeCount?: number) => (
     <Pressable
       key={value}
       accessibilityRole="tab"
       accessibilityState={{ selected: tab === value }}
+      accessibilityLabel={badgeCount && badgeCount > 0 ? `${label} (${badgeCount})` : label}
       onPress={() => onTab(value)}
       style={{
         flexDirection: "row",
@@ -831,11 +861,36 @@ function Tabs({
     >
       <Icon name={icon} size={13} color={tab === value ? c.foreground : c.foregroundMuted} />
       <Text style={{ color: tab === value ? c.foreground : c.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{label}</Text>
+      {badgeCount && badgeCount > 0 ? (
+        <View
+          style={{
+            paddingHorizontal: 5,
+            paddingVertical: 0.5,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: c.border,
+            backgroundColor: c.surface0,
+          }}
+        >
+          <Text
+            style={{
+              color: c.foregroundMuted,
+              fontSize: 10,
+              fontWeight: "700",
+              fontFamily: "monospace",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {badgeCount}
+          </Text>
+        </View>
+      ) : null}
     </Pressable>
   );
   return (
     <View accessibilityRole="tablist" style={{ flexDirection: "row", padding: 2, borderRadius: 5, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface1, gap: 2 }}>
       {item("sessions", sessionsLabel, "MessagesSquare")}
+      {item("paseoAgents", agentsLabel, "Bot", archivedAgentsCount)}
       {item("usage", usageLabel, "BarChart3")}
       {item("extensions", extensionsLabel, "Blocks")}
       {item("trash", trashLabel, "Trash2")}

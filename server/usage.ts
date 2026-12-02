@@ -1,3 +1,4 @@
+import { computeCacheHitRate } from "../shared/format";
 import { PROVIDERS, type ProviderCounts } from "../shared/schema";
 import { UsageRequestLogSchema } from "../shared/usage-schema";
 import type {
@@ -244,6 +245,7 @@ function sortValue(row: UsageRequestLog, key: UsageQuery["sort"]): string | numb
     case "cost": return row.costUsd;
     case "speed": return row.speedTokPerSec;
     case "ttft": return row.ttftMs;
+    case "cacheHit": return row.cacheHitRate ?? computeCacheHitRate(row.tokens);
     case "time": return row.timestamp;
   }
 }
@@ -307,7 +309,10 @@ export function aggregateUsage(
   });
   const page = Math.min(query.page, Math.max(0, Math.ceil(rows.length / query.pageSize) - 1));
   const requests = rows.slice(page * query.pageSize, (page + 1) * query.pageSize)
-    .map((row) => UsageRequestLogSchema.parse(row));
+    .map((row) => UsageRequestLogSchema.parse({
+      ...row,
+      cacheHitRate: row.cacheHitRate ?? computeCacheHitRate(row.tokens),
+    }));
   const available = providerScope.map(({ row }) => row);
   const byApp = breakdown(rows, summary.tokens.total, (row) => row.provider, (row) => row.provider);
   return {

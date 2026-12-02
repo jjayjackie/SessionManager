@@ -1,6 +1,17 @@
 import type { ProviderId } from "./schema";
+import type { TokenBreakdown } from "./usage-schema";
 
 /** Plain helpers shared by the app and the daemon. No runtime-specific imports. */
+
+/**
+ * Per-request or aggregate cache hit rate on a 0–100 scale.
+ * Matches `summarizeUsage` in `server/usage.ts` across Claude Code, Codex, and Antigravity.
+ */
+export function computeCacheHitRate(tokens: TokenBreakdown): number | null {
+  if (!tokens.cacheSplitKnown || tokens.input === null || tokens.cacheRead === null) return null;
+  const totalInput = tokens.input + tokens.cacheRead + (tokens.cacheWrite ?? 0);
+  return totalInput > 0 ? (tokens.cacheRead / totalInput) * 100 : null;
+}
 
 /** POSIX single-quote a shell word. */
 export function shellQuote(value: string): string {

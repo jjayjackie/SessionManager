@@ -5,13 +5,14 @@ import { memo, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { formatBytes, resumeCommand } from "../shared/format";
 import type { DetailOutput, FileKind, ProviderId } from "../shared/schema";
+import { ConversationView } from "./conversation-view";
 import { useSessionDetail } from "./data";
 import { errorText, formatDateTime, reasonFromError } from "./format";
 import { messages } from "./messages";
 import { buildSessionBadges } from "./session-list";
 import { SessionStatusPillBar, SessionTelemetryCards } from "./session-telemetry";
 import { DetailParentBanner, DetailSubSessionsCard, RoleChip, relationBadgeKey } from "./session-tree";
-import { Badge, Banner, Button, Divider, Field, MetricCard, ProviderLogo, ProviderTag, SectionHeader, providerBrandColor } from "./ui";
+import { Badge, Banner, Button, Divider, Field, MetricCard, ProviderTag, SectionHeader, providerBrandColor } from "./ui";
 
 interface Props {
   theme: PluginTheme;
@@ -72,6 +73,8 @@ export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, 
   return (
     <DetailBody
       theme={theme}
+      hostId={hostId}
+      active={active}
       detail={query.data}
       onDelete={onDelete}
       onDeleteMany={onDeleteMany}
@@ -84,6 +87,8 @@ export const DetailPane = memo(function DetailPane({ theme, hostId, sessionKey, 
 
 function DetailBody({
   theme,
+  hostId,
+  active,
   detail,
   onDelete,
   onDeleteMany,
@@ -92,6 +97,8 @@ function DetailBody({
   openAgent,
 }: {
   theme: PluginTheme;
+  hostId: string;
+  active: boolean;
   detail: DetailOutput;
   onDelete(key: string): void;
   onDeleteMany?: (keys: string[]) => void;
@@ -131,9 +138,10 @@ function DetailBody({
     }
   }
 
+  const totalMessages = s.userMessages + s.assistantMessages;
   const tabs: Array<{ key: DetailTab; label: string; icon: string; count?: number }> = [
     { key: "context", label: t("detail.tabContext"), icon: "Gauge" },
-    { key: "preview", label: t("detail.tabPreview"), icon: "MessageSquareText", count: detail.preview.length },
+    { key: "preview", label: t("detail.tabPreview"), icon: "MessageSquareText", count: totalMessages > 0 ? totalMessages : detail.preview.length },
     { key: "meta", label: t("detail.tabMeta"), icon: "FolderGit2", count: detail.files.length },
   ];
 
@@ -280,49 +288,22 @@ function DetailBody({
         />
       ) : null}
 
-      {/* Sub-tab 2: Conversation Preview (consistent with existing Sessions dialogue look) */}
+      {/* Sub-tab 2: Rich Conversation Viewer (CCSwitch & Magpie style, zero omission) */}
       {subTab === "preview" ? (
         <View style={{ gap: 10, minWidth: 0 }}>
           {resumeBox}
           {resumeBox ? <Divider theme={theme} /> : null}
-          <View style={{ gap: 8, minWidth: 0 }}>
-            <SectionHeader theme={theme} title={t("detail.preview")} right={detail.preview.length ? String(detail.preview.length) : undefined} />
-            {detail.preview.length ? (
-              detail.preview.map((message, index) => (
-                <View
-                  key={`${index}-${message.timestamp ?? ""}`}
-                  style={{
-                    gap: 4,
-                    paddingHorizontal: 10,
-                    paddingVertical: 8,
-                    borderRadius: 5,
-                    backgroundColor: message.role === "user" ? c.surface2 : c.surface1,
-                    borderWidth: 1,
-                    borderColor: c.border,
-                    borderLeftWidth: 2.5,
-                    borderLeftColor: message.role === "user" ? c.accent : providerBrandColor(s.provider),
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                      {message.role === "assistant" ? <ProviderLogo provider={s.provider} size={11} /> : null}
-                      <Text style={{ color: message.role === "user" ? c.accent : c.foregroundMuted, fontSize: 10, fontWeight: "700", letterSpacing: 0.5, textTransform: "uppercase" }}>
-                        {message.role === "user" ? t("detail.you") : providerName}
-                      </Text>
-                    </View>
-                    {message.timestamp ? (
-                      <Text style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>{formatDateTime(message.timestamp, locale)}</Text>
-                    ) : null}
-                  </View>
-                  <Text selectable style={{ color: c.foreground, fontSize: 12, lineHeight: 17 }}>
-                    {message.text}
-                  </Text>
-                </View>
-              ))
-            ) : (
-              <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{t("detail.noPreview")}</Text>
-            )}
-          </View>
+          <ConversationView
+            key={s.key}
+            theme={theme}
+            hostId={hostId}
+            sessionKey={s.key}
+            sessionTitle={s.title}
+            provider={s.provider}
+            sessionState={s.state}
+            fallbackPreview={detail.preview}
+            active={active}
+          />
         </View>
       ) : null}
 

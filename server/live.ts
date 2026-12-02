@@ -1,7 +1,8 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import type { ProviderId } from "../shared/schema";
-import { mapConcurrent } from "./safety";
+import { mapConcurrent, SAFE_SEGMENT } from "./safety";
 import { querySqliteReadOnly } from "./sqlite";
 
 /**
@@ -136,14 +137,275 @@ export interface PaseoAgent {
   archived: boolean;
   status: string;
   createdAt: string;
+  sessionId?: string;
+  cwd?: string;
+}
+
+export interface PaseoAgentRecord {
+  agentId: string;
+  provider: string;
+  sessionId: string;
+  cwd: string;
+  title: string;
+  archived: boolean;
+  status: string;
+  createdAt: string;
+}
+
+export interface ProviderProfileEntry {
+  extends?: string | null;
+  envKeys?: readonly string[];
+}
+
+const MAX_AGENT_JSON_BYTES = 512 * 1024;
+
+/**
+ * Unwraps Antigravity plugin persistence envelopes (`plugin:{"version":1,"data":{"sessionId":"..."}}`)
+ * to obtain the native conversation/session ID. Returns trimmed string or `""` when absent.
+ */
+export function unwrapNativeSessionId(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("plugin:")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed.slice("plugin:".length));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        const data = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data)
+          ? (rec.data as Record<string, unknown>)
+          : null;
+        const unwrapped =
+          (typeof data?.sessionId === "string" && data.sessionId.trim()) ||
+          (typeof rec.sessionId === "string" && rec.sessionId.trim()) ||
+          "";
+        if (unwrapped) return unwrapped;
+      }
+    } catch {
+      // Keep raw string when the suffix is not valid JSON.
+    }
+  }
+  return trimmed;
+}
+
+function matchDirectProvider(name: string): ProviderId | null {
+  switch (name.trim().toLowerCase()) {
+    case "claude":
+    case "claude-code":
+    case "claudecode":
+      return "claude";
+    case "codex":
+    case "openai-codex":
+      return "codex";
+    case "antigravity":
+    case "agy":
+    case "gemini":
+      return "antigravity";
+    default:
+      return null;
+  }
+}
+
+function providerFromEnvKeys(keys: readonly string[] | undefined): ProviderId | null {
+  if (!keys?.length) return null;
+  for (const key of keys) {
+    if (key === "CLAUDE_CONFIG_DIR") return "claude";
+    if (key === "CODEX_HOME") return "codex";
+    if (key === "ANTIGRAVITY_DATA_DIR" || key === "ANTIGRAVITY_CLI_DIR") return "antigravity";
+  }
+  return null;
+}
+
+function providerFromSubstring(name: string): ProviderId | null {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes("antigravity") || /(?:^|[-_./])agy(?:$|[-_./])/.test(lower)) return "antigravity";
+  if (lower.includes("claude")) return "claude";
+  if (lower.includes("codex")) return "codex";
+  return null;
+}
+
+/**
+ * Extracts only `extends` and directory env key names from Paseo daemon config (`config.providers`
+ * or `config.agents.providers`). Secret env values are never retained.
+ */
+export function extractProviderProfiles(rawConfig: unknown): Record<string, ProviderProfileEntry> {
+  const result: Record<string, ProviderProfileEntry> = {};
+  const root = object(rawConfig);
+  const sources = [object(root.providers), object(object(root.agents).providers)];
+  for (const map of sources) {
+    for (const [name, entry] of Object.entries(map)) {
+      const rec = object(entry);
+      const ext = typeof rec.extends === "string" && rec.extends.trim() ? rec.extends.trim() : null;
+      const envObj = object(rec.env);
+      const envKeys = Object.keys(envObj).filter(
+        (key) =>
+          key === "CLAUDE_CONFIG_DIR" ||
+          key === "CODEX_HOME" ||
+          key === "ANTIGRAVITY_DATA_DIR" ||
+          key === "ANTIGRAVITY_CLI_DIR",
+      );
+      if (ext || envKeys.length > 0 || !result[name]) {
+        result[name] = {
+          extends: ext ?? result[name]?.extends ?? null,
+          envKeys: envKeys.length > 0 ? envKeys : result[name]?.envKeys,
+        };
+      }
+    }
+  }
+  return result;
+}
+
+/** Reads provider profile `extends` and directory env keys from `<paseoHome>/config.json`. */
+export async function readPaseoProviderProfiles(paseoHomePath: string): Promise<Record<string, ProviderProfileEntry>> {
+  const raw = await readJsonNoFollow(join(paseoHomePath, "config.json"), MAX_AGENT_JSON_BYTES);
+  return extractProviderProfiles(raw);
+}
+
+/**
+ * Resolves a Paseo provider or custom profile name (e.g. `codex-config-guard`,
+ * `claude-config-guard`, `antigravity-config-guard`) to `"claude" | "codex" | "antigravity"`.
+ * Order: direct match -> `extends` chain & env-key hints -> substring hints -> null.
+ */
+export function resolveCanonicalProvider(
+  rawProvider: string | null | undefined,
+  profiles?: Readonly<Record<string, ProviderProfileEntry>> | null,
+): ProviderId | null {
+  const initial = typeof rawProvider === "string" ? rawProvider.trim() : "";
+  if (!initial) return null;
+  const direct = matchDirectProvider(initial);
+  if (direct) return direct;
+
+  const visitedNames: string[] = [];
+  if (profiles) {
+    const seen = new Set<string>();
+    let current: string | null = initial;
+    for (let hops = 0; current && hops < 8; hops += 1) {
+      const key = current.toLowerCase();
+      if (seen.has(key)) break;
+      seen.add(key);
+      visitedNames.push(current);
+      const exactHit = matchDirectProvider(current);
+      if (exactHit) return exactHit;
+      const profile: ProviderProfileEntry | undefined = profiles[current] ?? profiles[key];
+      const byEnv = providerFromEnvKeys(profile?.envKeys);
+      if (byEnv) return byEnv;
+      current = typeof profile?.extends === "string" && profile.extends.trim() ? profile.extends.trim() : null;
+    }
+  } else {
+    visitedNames.push(initial);
+  }
+
+  for (const name of visitedNames) {
+    const hinted = providerFromSubstring(name);
+    if (hinted) return hinted;
+  }
+  return null;
+}
+
+async function readJsonNoFollow(path: string, maxBytes = MAX_AGENT_JSON_BYTES): Promise<unknown> {
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxBytes) return null;
+    const raw = await handle.readFile({ encoding: "utf8" });
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+interface CachedAgentFile {
+  mtimeMs: number;
+  size: number;
+  parsed: PaseoAgentRecord | null;
 }
 
 const MAX_AGENT_FILE_CACHE = 4096;
-const paseoAgentFileCache = new Map<string, { mtimeMs: number; size: number; parsed: { nativeId: string; agent: PaseoAgent } | null }>();
+const paseoAgentFileCache = new Map<string, CachedAgentFile>();
+
+function parseAgentRecord(raw: unknown): PaseoAgentRecord | null {
+  const a = object(raw);
+  const p = object(a.persistence);
+  const r = object(a.runtimeInfo);
+  const agentId = typeof a.id === "string" ? a.id.trim() : "";
+  if (!agentId) return null;
+  const sessionId =
+    unwrapNativeSessionId(p.sessionId) ||
+    unwrapNativeSessionId(p.nativeHandle) ||
+    unwrapNativeSessionId(r.sessionId);
+  const provider =
+    (typeof a.provider === "string" && a.provider.trim()) ||
+    (typeof p.provider === "string" && p.provider.trim()) ||
+    (typeof r.provider === "string" && r.provider.trim()) ||
+    "";
+  return {
+    agentId,
+    provider,
+    sessionId,
+    cwd: typeof a.cwd === "string" ? a.cwd : "",
+    title: typeof a.title === "string" ? a.title.slice(0, 200) : "",
+    archived: Boolean(a.archivedAt),
+    status: typeof a.lastStatus === "string" ? a.lastStatus : "unknown",
+    createdAt: typeof a.createdAt === "string" ? a.createdAt : "",
+  };
+}
+
+async function readCachedAgentFile(fullPath: string): Promise<PaseoAgentRecord | null> {
+  let mtimeMs = 0;
+  let size = 0;
+  try {
+    const info = await lstat(fullPath);
+    if (info.isSymbolicLink() || !info.isFile()) return null;
+    mtimeMs = info.mtimeMs;
+    size = info.size;
+  } catch {
+    paseoAgentFileCache.delete(fullPath);
+    return null;
+  }
+  const cached = paseoAgentFileCache.get(fullPath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.parsed;
+  }
+  const parsed = parseAgentRecord(await readJsonNoFollow(fullPath, MAX_AGENT_JSON_BYTES));
+  if (paseoAgentFileCache.size >= MAX_AGENT_FILE_CACHE) {
+    const oldest = paseoAgentFileCache.keys().next().value;
+    if (oldest !== undefined) paseoAgentFileCache.delete(oldest);
+  }
+  paseoAgentFileCache.set(fullPath, { mtimeMs, size, parsed });
+  return parsed;
+}
 
 /**
- * Paseo agent records keyed by provider session ID. Only an allowlist of fields is read; the
- * `persistence.metadata` object may contain credentials and is never retained.
+ * Direct O(dirs) lookup for a single Paseo agent record by `agentId` without parsing unrelated
+ * agent JSON files. Only allowlisted fields are retained; `persistence.metadata` is never read.
+ */
+export async function paseoAgentById(paseoHomePath: string, agentId: string): Promise<PaseoAgentRecord | null> {
+  const id = agentId.trim();
+  if (!id || !SAFE_SEGMENT.test(id)) return null;
+  const base = join(paseoHomePath, "agents");
+  let directories: string[];
+  try {
+    directories = await readdir(base);
+  } catch {
+    return null;
+  }
+  const fileName = `${id}.json`;
+  for (const directory of directories) {
+    if (!SAFE_SEGMENT.test(directory)) continue;
+    const candidate = join(base, directory, fileName);
+    const record = await readCachedAgentFile(candidate);
+    if (record && record.agentId === id) return record;
+  }
+  return null;
+}
+
+/**
+ * Paseo agent records keyed by unwrapped provider session ID. Only an allowlist of fields is read;
+ * the `persistence.metadata` object may contain credentials and is never retained.
  */
 export async function paseoAgents(paseoHomePath: string): Promise<Map<string, PaseoAgent>> {
   const result = new Map<string, PaseoAgent>();
@@ -175,55 +437,24 @@ export async function paseoAgents(paseoHomePath: string): Promise<Map<string, Pa
     }
   }
 
-  const parsedEntries = await mapConcurrent(filePaths, 24, async (fullPath): Promise<{ nativeId: string; agent: PaseoAgent } | null> => {
-    let mtimeMs = 0;
-    let size = 0;
-    try {
-      const info = await lstat(fullPath);
-      if (!info.isFile()) return null;
-      mtimeMs = info.mtimeMs;
-      size = info.size;
-    } catch {
-      paseoAgentFileCache.delete(fullPath);
-      return null;
-    }
-    const cached = paseoAgentFileCache.get(fullPath);
-    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
-      return cached.parsed;
-    }
-    const a = object(await readJson(fullPath));
-    const p = object(a.persistence);
-    const nativeId = typeof p.sessionId === "string" && p.sessionId ? p.sessionId : typeof p.nativeHandle === "string" ? p.nativeHandle : "";
-    const agentId = typeof a.id === "string" ? a.id : "";
-    const parsed: { nativeId: string; agent: PaseoAgent } | null =
-      nativeId && agentId
-        ? {
-            nativeId,
-            agent: {
-              agentId,
-              provider: typeof a.provider === "string" ? a.provider : typeof p.provider === "string" ? p.provider : "",
-              title: typeof a.title === "string" ? a.title.slice(0, 200) : "",
-              archived: Boolean(a.archivedAt),
-              status: typeof a.lastStatus === "string" ? a.lastStatus : "unknown",
-              createdAt: typeof a.createdAt === "string" ? a.createdAt : "",
-            },
-          }
-        : null;
-    if (paseoAgentFileCache.size >= MAX_AGENT_FILE_CACHE) {
-      const oldest = paseoAgentFileCache.keys().next().value;
-      if (oldest !== undefined) paseoAgentFileCache.delete(oldest);
-    }
-    paseoAgentFileCache.set(fullPath, { mtimeMs, size, parsed });
-    return parsed;
-  });
+  const parsedEntries = await mapConcurrent(filePaths, 24, readCachedAgentFile);
 
-  for (const entry of parsedEntries) {
-    if (!entry) continue;
-    const { nativeId, agent } = entry;
-    const previous = result.get(nativeId);
+  for (const record of parsedEntries) {
+    if (!record || !record.sessionId) continue;
+    const agent: PaseoAgent = {
+      agentId: record.agentId,
+      provider: record.provider,
+      title: record.title,
+      archived: record.archived,
+      status: record.status,
+      createdAt: record.createdAt,
+      sessionId: record.sessionId,
+      cwd: record.cwd,
+    };
+    const previous = result.get(record.sessionId);
     // Several records can resume one provider session; prefer the live, then the newest one.
     if (!previous || (previous.archived && !agent.archived) || (previous.archived === agent.archived && agent.createdAt > previous.createdAt)) {
-      result.set(nativeId, agent);
+      result.set(record.sessionId, agent);
     }
   }
   return result;

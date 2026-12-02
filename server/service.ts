@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readdir } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import type {
+  ConversationContentOutput,
+  ConversationContentQuery,
+  ConversationOutput,
+  ConversationQuery,
+  ConversationStepsOutput,
+  ConversationStepsQuery,
+} from "../shared/conversation-schema";
+import { clip, computeCacheHitRate } from "../shared/format";
 import {
   PROVIDERS,
   type DetailOutput,
@@ -20,19 +29,52 @@ import {
   type SessionSummary,
   type TrashListOutput,
 } from "../shared/schema";
-import type { UsageOutput, UsageQuery } from "../shared/usage-schema";
-import { clip } from "../shared/format";
+import type { SwarmStatusOutput, SwarmStatusQuery } from "../shared/swarm-schema";
+import type {
+  AgentTelemetryOutput,
+  AgentTelemetryQuery,
+  UsageOutput,
+  UsageQuery,
+} from "../shared/usage-schema";
 import { readAntigravityPreview } from "./antigravity-parser";
 import { createPlanContext, planSession } from "./artifacts";
 import { readCodexPreview } from "./codex-parser";
-import { codexLockMtime, liveSessionIds, paseoAgentRunning, paseoAgents, processAlive, type AliveCheck, type PaseoAgent } from "./live";
-import { readPreview } from "./parser";
+import { ConversationReader } from "./conversation";
+import {
+  codexLockMtime,
+  extractProviderProfiles,
+  liveSessionIds,
+  paseoAgentById,
+  paseoAgentRunning,
+  paseoAgents,
+  processAlive,
+  readPaseoProviderProfiles,
+  resolveCanonicalProvider,
+  unwrapNativeSessionId,
+  type AliveCheck,
+  type PaseoAgent,
+  type PaseoAgentRecord,
+  type ProviderProfileEntry,
+} from "./live";
+import { emptyTranscript, readPreview } from "./parser";
+import type { PaseoAgentsApiLike } from "./paseo-agents";
 import { discoverRoots, paseoHome, type AgentRoot } from "./roots";
-import { Scanner, sessionIdLookupKey, type CatalogSession, type ScanResult } from "./scanner";
+import { assertContained, mapConcurrent, SAFE_SEGMENT, toRelative, UnsafePathError } from "./safety";
+import {
+  normalizeCwd,
+  PROJECT_DIR,
+  Scanner,
+  sessionIdLookupKey,
+  sessionKey,
+  type CatalogSession,
+  type FileInfo,
+  type ScanResult,
+} from "./scanner";
 import { BatchIndexSession } from "./sessions-index";
+import { querySqliteReadOnly } from "./sqlite";
+import { emptySwarmStatus, hasSwarmForSession, SwarmReader, type SwarmCatalogHint } from "./swarm";
 import { buildTelemetry, summarizeTelemetry, TelemetryReader, type ParsedTelemetry } from "./telemetry";
 import { OperationError, PartialRestoreError, PartialTrashError, Trash } from "./trash";
-import { assertContained, mapConcurrent, UnsafePathError } from "./safety";
 import { aggregateUsage, type CatalogUsageRequest } from "./usage";
 
 function computeMatchRevision(inProject: readonly { actionableKeys: readonly string[] }[]): string {
@@ -52,8 +94,18 @@ function computeMatchRevision(inProject: readonly { actionableKeys: readonly str
 
 export const RECENT_MS = 90_000;
 const STALE_MS = 15_000;
+const DETAIL_MISS_REFRESH_DEBOUNCE_MS = 1_500;
 const TRASH_CACHE_MS = 15_000;
 const FIRST_WAIT_MS = 4_000;
+const ROOTS_CACHE_MS = 60_000;
+const PROFILES_CACHE_MS = 60_000;
+const DIRECT_MISS_TTL_MS = 20_000;
+const DIR_LIST_CACHE_MS = 15_000;
+const CLAUDE_LIVE_TTL_MS = 8_000;
+const MAX_DIRECT_TARGET_CACHE = 128;
+const MAX_DIRECT_MISS_CACHE = 256;
+const MAX_DIR_LIST_CACHE = 64;
+const MAX_CLAUDE_LIVE_CACHE = 32;
 
 export interface ManagerOptions {
   /** Agent data directories; defaults to discovery from the daemon environment and Paseo config. */
@@ -158,6 +210,8 @@ function newestMtimeOf(session: CatalogSession): number {
 export class SessionManager {
   private readonly scanner = new Scanner();
   private readonly telemetryReader = new TelemetryReader();
+  private readonly conversationReader = new ConversationReader();
+  private readonly swarmReader = new SwarmReader();
   private readonly trash: Trash;
   private readonly home: string;
   private readonly now: () => number;
@@ -167,6 +221,18 @@ export class SessionManager {
   private catalog: Catalog | null = null;
   private scanPromise: Promise<void> | null = null;
   private trashCache: { count: number; bytes: number; at: number } | null = null;
+  private rootsCache: { roots: AgentRoot[]; at: number } | null = null;
+  private profilesCache: { profiles: Record<string, ProviderProfileEntry>; at: number } | null = null;
+  private readonly directTargetCache = new Map<
+    string,
+    { file: FileInfo; root: AgentRoot; codexVendor?: string; codexArchived?: boolean; agyDb?: FileInfo | null }
+  >();
+  private readonly directMissCache = new Map<string, number>();
+  private readonly dirListCache = new Map<string, { entries: string[]; at: number }>();
+  private readonly claudeLiveCache = new Map<string, { ids: Set<string>; at: number }>();
+  private readonly inFlightClaudeLive = new Map<string, Promise<Set<string>>>();
+  private readonly inFlightTelemetry = new Map<string, Promise<AgentTelemetryOutput>>();
+  private lastMissRefreshAt = Number.NEGATIVE_INFINITY;
   private epoch = 0;
   private progress = { done: 0, total: 0 };
   private lock: Promise<unknown> = Promise.resolve();
@@ -292,6 +358,7 @@ export class SessionManager {
       ? []
       : (parsedTelemetry?.requests ?? []).map((row) => ({
           ...row,
+          cacheHitRate: computeCacheHitRate(row.tokens),
           id: `${session.provider}:${row.id}`,
           provider: session.provider,
           sessionKey: session.key,
@@ -1048,10 +1115,32 @@ export class SessionManager {
     };
   }
 
-  async detail(key: string): Promise<DetailOutput> {
-    const catalog = this.catalog ?? (await this.fresh());
-    const session = catalog.sessions.get(key);
+  /**
+   * Resolves a session by key from the cached catalog, triggering a single bounded on-demand catalog
+   * refresh on cache miss (debounced to 1.5s) so brand-new live sessions discovered via `agentTelemetry`
+   * immediately resolve in the detail pane and conversation viewer.
+   */
+  private async resolveCatalogSession(key: string): Promise<{ catalog: Catalog; session: CatalogSession }> {
+    const hadCatalog = this.catalog !== null;
+    let catalog = this.catalog ?? (await this.fresh());
+    let session = catalog.sessions.get(key);
+    if (!session && hadCatalog) {
+      const currentNow = this.now();
+      if (this.scanPromise) {
+        catalog = await this.fresh();
+        session = catalog.sessions.get(key);
+      } else if (currentNow - this.lastMissRefreshAt >= DETAIL_MISS_REFRESH_DEBOUNCE_MS) {
+        this.lastMissRefreshAt = currentNow;
+        catalog = await this.fresh();
+        session = catalog.sessions.get(key);
+      }
+    }
     if (!session) throw new OperationError("not_found");
+    return { catalog, session };
+  }
+
+  async detail(key: string): Promise<DetailOutput> {
+    const { catalog, session } = await this.resolveCatalogSession(key);
     const [plan, nativeSessions, agents, lockMtime, freshTelemetry] = await Promise.all([
       planSession(session, catalog),
       liveSessionIds(session.root.real, session.provider, this.alive),
@@ -1379,6 +1468,9 @@ export class SessionManager {
       }
       this.epoch += 1;
       this.trashCache = null;
+      this.directTargetCache.clear();
+      this.directMissCache.clear();
+      this.dirListCache.clear();
       return { results };
     });
   }
@@ -1448,6 +1540,9 @@ export class SessionManager {
       }
       this.epoch += 1;
       this.trashCache = null;
+      this.directTargetCache.clear();
+      this.directMissCache.clear();
+      this.dirListCache.clear();
       await this.ensureScan();
       return { results };
     });
@@ -1467,5 +1562,681 @@ export class SessionManager {
       this.trashCache = null;
       return { results };
     });
+  }
+
+  /** Fast O(1) lookup against the current in-memory catalog (never triggers a scan). */
+  lookupCatalogSession(
+    provider: ProviderId | null,
+    sessionId: string | null,
+    cwd = "",
+  ): { sessionKey: string; provider: ProviderId } | null {
+    const match = this.findCatalogMatch(provider, sessionId, cwd);
+    return match ? { sessionKey: match.key, provider: match.provider } : null;
+  }
+
+  async conversation(query: ConversationQuery): Promise<ConversationOutput> {
+    const { session } = await this.resolveCatalogSession(query.key);
+    return this.conversationReader.read(session, query);
+  }
+
+  async conversationContent(query: ConversationContentQuery): Promise<ConversationContentOutput> {
+    const { session } = await this.resolveCatalogSession(query.key);
+    return this.conversationReader.readContent(session, query);
+  }
+
+  async conversationSteps(query: ConversationStepsQuery): Promise<ConversationStepsOutput> {
+    const { session } = await this.resolveCatalogSession(query.key);
+    return this.conversationReader.readSteps(session, query);
+  }
+
+  private async cachedRoots(): Promise<AgentRoot[]> {
+    const currentNow = this.now();
+    if (this.rootsCache && currentNow - this.rootsCache.at < ROOTS_CACHE_MS) {
+      return this.rootsCache.roots;
+    }
+    const roots = await this.rootsSource();
+    this.rootsCache = { roots, at: currentNow };
+    return roots;
+  }
+
+  private async cachedProviderProfiles(paseo?: PaseoAgentsApiLike): Promise<Record<string, ProviderProfileEntry>> {
+    const currentNow = this.now();
+    if (this.profilesCache && currentNow - this.profilesCache.at < PROFILES_CACHE_MS) {
+      return this.profilesCache.profiles;
+    }
+    let profiles: Record<string, ProviderProfileEntry> = {};
+    if (paseo?.config) {
+      try {
+        const { config } = await paseo.config.get();
+        profiles = extractProviderProfiles(config);
+      } catch {
+        // Fall through to local config.json read.
+      }
+    }
+    if (Object.keys(profiles).length === 0) {
+      profiles = await readPaseoProviderProfiles(this.home);
+    }
+    this.profilesCache = { profiles, at: currentNow };
+    return profiles;
+  }
+
+  private findCatalogMatch(provider: ProviderId | null, sessionId: string | null, cwd = ""): CatalogSession | null {
+    if (!this.catalog || !sessionId) return null;
+    const candidates: ProviderId[] = provider ? [provider] : [...PROVIDERS];
+    const targetCwd = normalizeCwd(cwd);
+    let best: CatalogSession | null = null;
+    let bestScore = -1;
+    for (const candidateProvider of candidates) {
+      const keys = this.catalog.bySessionId.get(sessionIdLookupKey(candidateProvider, sessionId));
+      if (!keys?.length) continue;
+      for (const key of keys) {
+        const session = this.catalog.sessions.get(key);
+        if (!session || session.embedded) continue;
+        let score = 0;
+        if (!session.codexArchived) score += 4;
+        if (targetCwd && normalizeCwd(session.parsed.cwd) === targetCwd) score += 2;
+        if (!session.isShell) score += 1;
+        if (score > bestScore) {
+          best = session;
+          bestScore = score;
+        }
+      }
+    }
+    return best;
+  }
+
+  private buildCatalogSwarmHint(sessionId: string): SwarmCatalogHint | null {
+    if (!this.catalog) return null;
+    const match = this.findCatalogMatch("antigravity", sessionId);
+    const catalog = this.catalog;
+    return {
+      parentSessionId: match?.parsed.parentSessionId || null,
+      swarmId: match?.parsed.swarmId || null,
+      agentRole: match?.parsed.agentRole || null,
+      sessionKeyForId: (convId: string) => {
+        const keys = catalog.bySessionId.get(sessionIdLookupKey("antigravity", convId));
+        return keys?.[0] ?? null;
+      },
+    };
+  }
+
+  private async resolveAgentTarget(
+    input: { agentId?: string; provider?: string; sessionId?: string; cwd?: string },
+    paseo?: PaseoAgentsApiLike,
+    includeLiveStatus = false,
+  ): Promise<{
+    provider: ProviderId | null;
+    sessionId: string | null;
+    cwd: string;
+    agentRecord: PaseoAgentRecord | null;
+    agentLive: boolean;
+  }> {
+    let rawProvider = input.provider?.trim() ?? "";
+    let rawSessionId = input.sessionId?.trim() ?? "";
+    let cwd = input.cwd?.trim() ?? "";
+    let agentRecord: PaseoAgentRecord | null = null;
+    let agentLive = false;
+
+    const needsMetadata = !rawSessionId || !rawProvider || !cwd;
+    if (input.agentId && (includeLiveStatus || needsMetadata)) {
+      // When live status is requested and Paseo daemon handle is available, prefer the live in-memory snapshot first.
+      if (includeLiveStatus && paseo) {
+        try {
+          const refreshed = await paseo.agents.ref(input.agentId).refresh();
+          const snap = refreshed?.agent;
+          if (snap) {
+            const snapSession =
+              unwrapNativeSessionId(snap.persistence?.sessionId) ||
+              unwrapNativeSessionId(snap.persistence?.nativeHandle) ||
+              unwrapNativeSessionId(snap.runtimeInfo?.sessionId);
+            agentRecord = {
+              agentId: snap.id,
+              provider: snap.provider,
+              sessionId: snapSession,
+              cwd: snap.cwd,
+              title: snap.title ?? "",
+              archived: Boolean(snap.archivedAt),
+              status: snap.status,
+              createdAt: snap.createdAt,
+            };
+            const bgRunning = snap.backgroundWork?.runningCount ?? snap.backgroundWork?.count ?? 0;
+            agentLive =
+              !snap.archivedAt &&
+              (snap.status === "running" || snap.status === "initializing" || snap.activeTurn != null || bgRunning > 0);
+          }
+        } catch {
+          // Fall back to disk record below.
+        }
+      }
+
+      if (!agentRecord) {
+        agentRecord = await paseoAgentById(this.home, input.agentId);
+        if ((!agentRecord || !agentRecord.sessionId) && !includeLiveStatus && paseo) {
+          try {
+            const refreshed = await paseo.agents.ref(input.agentId).refresh();
+            const snap = refreshed?.agent;
+            if (snap) {
+              const snapSession =
+                unwrapNativeSessionId(snap.persistence?.sessionId) ||
+                unwrapNativeSessionId(snap.persistence?.nativeHandle) ||
+                unwrapNativeSessionId(snap.runtimeInfo?.sessionId);
+              agentRecord = {
+                agentId: snap.id,
+                provider: snap.provider,
+                sessionId: snapSession,
+                cwd: snap.cwd,
+                title: snap.title ?? "",
+                archived: Boolean(snap.archivedAt),
+                status: snap.status,
+                createdAt: snap.createdAt,
+              };
+            }
+          } catch {
+            // Proceed with whatever disk record or input already provided.
+          }
+        }
+        if (agentRecord) {
+          agentLive = Boolean(
+            !agentRecord.archived && (agentRecord.status === "running" || agentRecord.status === "initializing"),
+          );
+        }
+      }
+
+      if (agentRecord) {
+        if (!rawProvider && agentRecord.provider) rawProvider = agentRecord.provider;
+        if (!rawSessionId && agentRecord.sessionId) rawSessionId = agentRecord.sessionId;
+        if (!cwd && agentRecord.cwd) cwd = agentRecord.cwd;
+      }
+    }
+
+    const unwrapped = unwrapNativeSessionId(rawSessionId);
+    const sessionId = unwrapped && SAFE_SEGMENT.test(unwrapped) ? unwrapped : null;
+    const profiles = await this.cachedProviderProfiles(paseo);
+    const provider = resolveCanonicalProvider(rawProvider, profiles);
+    return { provider, sessionId, cwd, agentRecord, agentLive };
+  }
+
+  private setDirectTargetCache(
+    key: string,
+    entry: { file: FileInfo; root: AgentRoot; codexVendor?: string; codexArchived?: boolean; agyDb?: FileInfo | null },
+  ): void {
+    if (this.directTargetCache.size >= MAX_DIRECT_TARGET_CACHE) {
+      const oldest = this.directTargetCache.keys().next().value;
+      if (oldest !== undefined) this.directTargetCache.delete(oldest);
+    }
+    this.directTargetCache.set(key, entry);
+  }
+
+  private hasFreshDirectMiss(key: string): boolean {
+    const at = this.directMissCache.get(key);
+    if (at === undefined) return false;
+    if (this.now() - at < DIRECT_MISS_TTL_MS) return true;
+    this.directMissCache.delete(key);
+    return false;
+  }
+
+  private markDirectMiss(key: string): void {
+    if (this.directMissCache.size >= MAX_DIRECT_MISS_CACHE) {
+      const oldest = this.directMissCache.keys().next().value;
+      if (oldest !== undefined) this.directMissCache.delete(oldest);
+    }
+    this.directMissCache.set(key, this.now());
+  }
+
+  private async cachedReaddir(dir: string): Promise<string[]> {
+    const currentNow = this.now();
+    const cached = this.dirListCache.get(dir);
+    if (cached && currentNow - cached.at < DIR_LIST_CACHE_MS) {
+      return cached.entries;
+    }
+    let entries: string[];
+    try {
+      entries = await readdir(dir);
+    } catch {
+      entries = [];
+    }
+    if (this.dirListCache.size >= MAX_DIR_LIST_CACHE) {
+      const oldest = this.dirListCache.keys().next().value;
+      if (oldest !== undefined) this.dirListCache.delete(oldest);
+    }
+    this.dirListCache.set(dir, { entries, at: currentNow });
+    return entries;
+  }
+
+  private async statFileInfo(path: string): Promise<FileInfo | null> {
+    try {
+      const info = await lstat(path);
+      if (info.isSymbolicLink() || !info.isFile()) return null;
+      return { path, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+    } catch {
+      return null;
+    }
+  }
+
+  private makeStubSession(
+    provider: ProviderId,
+    root: AgentRoot,
+    sessionId: string,
+    transcript: FileInfo,
+    cwd: string,
+    extra: Partial<CatalogSession> = {},
+  ): CatalogSession {
+    const projectDir =
+      extra.projectDir ??
+      (provider === "claude"
+        ? basename(dirname(transcript.path))
+        : provider === "antigravity"
+          ? "conversations"
+          : toRelative(root.real, dirname(transcript.path)));
+    const key = sessionKey(root.id, projectDir, sessionId, provider);
+    const parsed = emptyTranscript();
+    parsed.cwd = cwd;
+    return {
+      key,
+      provider,
+      root,
+      projectDir,
+      projectKey: normalizeCwd(cwd) || `${provider}/${root.id}/${projectDir}`,
+      projectLabel: cwd || projectDir,
+      projectPath: dirname(transcript.path),
+      sessionId,
+      transcript,
+      antigravityTranscriptPath: null,
+      isShell: false,
+      embedded: false,
+      sessionDir: null,
+      sessionDirBytes: 0,
+      sessionDirNewestMs: 0,
+      extraBytes: 0,
+      extraNewestMs: 0,
+      subagentCount: 0,
+      legacyAgents: [],
+      parsed,
+      ...extra,
+    };
+  }
+
+  private async probeClaudeDirect(root: AgentRoot, sessionId: string, cwd: string): Promise<CatalogSession | null> {
+    const cacheKey = `claude:${root.id}:${sessionId}`;
+    const tryPath = async (filePath: string): Promise<CatalogSession | null> => {
+      const file = await this.statFileInfo(filePath);
+      if (!file) return null;
+      try {
+        await assertContained(root.real, file.path, "claude");
+      } catch {
+        return null;
+      }
+      this.setDirectTargetCache(cacheKey, { file, root });
+      return this.makeStubSession("claude", root, sessionId, file, cwd, {
+        sessionDir: join(dirname(file.path), sessionId),
+      });
+    };
+
+    const cached = this.directTargetCache.get(cacheKey);
+    if (cached) {
+      const hit = await tryPath(cached.file.path);
+      if (hit) return hit;
+      this.directTargetCache.delete(cacheKey);
+    }
+
+    const projectsDir = join(root.real, "projects");
+    if (cwd) {
+      const encoded = cwd.replace(/[^A-Za-z0-9]/g, "-");
+      if (PROJECT_DIR.test(encoded)) {
+        const hit = await tryPath(join(projectsDir, encoded, `${sessionId}.jsonl`));
+        if (hit) {
+          this.directMissCache.delete(cacheKey);
+          return hit;
+        }
+      }
+    }
+
+    if (this.hasFreshDirectMiss(cacheKey)) return null;
+    const dirs = await this.cachedReaddir(projectsDir);
+    for (const dir of dirs) {
+      if (!PROJECT_DIR.test(dir)) continue;
+      const hit = await tryPath(join(projectsDir, dir, `${sessionId}.jsonl`));
+      if (hit) {
+        this.directMissCache.delete(cacheKey);
+        return hit;
+      }
+    }
+    this.markDirectMiss(cacheKey);
+    return null;
+  }
+
+  private async probeCodexDirect(root: AgentRoot, sessionId: string, cwd: string): Promise<CatalogSession | null> {
+    const cacheKey = `codex:${root.id}:${sessionId}`;
+    const makeFromFile = async (
+      filePath: string,
+      codexVendor?: string,
+      codexArchived?: boolean,
+    ): Promise<CatalogSession | null> => {
+      const file = await this.statFileInfo(filePath);
+      if (!file) return null;
+      try {
+        await assertContained(root.real, file.path, "codex");
+      } catch {
+        return null;
+      }
+      this.directMissCache.delete(cacheKey);
+      this.setDirectTargetCache(cacheKey, { file, root, codexVendor, codexArchived });
+      return this.makeStubSession("codex", root, sessionId, file, cwd, { codexVendor, codexArchived });
+    };
+
+    const cached = this.directTargetCache.get(cacheKey);
+    if (cached) {
+      const hit = await makeFromFile(cached.file.path, cached.codexVendor, cached.codexArchived);
+      if (hit) return hit;
+      this.directTargetCache.delete(cacheKey);
+    }
+
+    // Fast path: 1 indexed PK query against the newest `state_*.sqlite`.
+    try {
+      const names = await this.cachedReaddir(root.real);
+      let bestVer = -1;
+      let bestDb: string | null = null;
+      for (const name of names) {
+        const m = /^state_(\d+)\.sqlite$/.exec(name);
+        if (m) {
+          const ver = Number(m[1]);
+          if (ver > bestVer) {
+            bestVer = ver;
+            bestDb = join(root.real, name);
+          }
+        }
+      }
+      if (bestDb) {
+        const rows = await querySqliteReadOnly(
+          bestDb,
+          "SELECT rollout_path, model_provider, cwd FROM threads WHERE id = ? LIMIT 1",
+          [sessionId],
+        );
+        const row = rows?.[0];
+        const rolloutPath = typeof row?.rollout_path === "string" ? row.rollout_path.trim() : "";
+        if (rolloutPath) {
+          const vendor = typeof row?.model_provider === "string" ? row.model_provider : undefined;
+          const rowCwd = typeof row?.cwd === "string" && row.cwd ? row.cwd : cwd;
+          const archived = toRelative(root.real, rolloutPath).startsWith("archived_sessions/");
+          const hit = await makeFromFile(rolloutPath, vendor, archived);
+          if (hit) {
+            if (rowCwd && !hit.parsed.cwd) hit.parsed.cwd = rowCwd;
+            return hit;
+          }
+        }
+      }
+    } catch {
+      // Fall through to recent rollout filename scan.
+    }
+
+    if (this.hasFreshDirectMiss(cacheKey)) return null;
+
+    // Fallback: check newest date directories in `sessions/YYYY/MM/DD/` and `archived_sessions/` (filenames only).
+    const suffix = `${sessionId}.jsonl`;
+    const scanDirForSuffix = async (dir: string, archived: boolean): Promise<CatalogSession | null> => {
+      const names = await this.cachedReaddir(dir);
+      for (const name of names) {
+        if (name.endsWith(suffix)) {
+          const hit = await makeFromFile(join(dir, name), undefined, archived);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+
+    const sessionsDir = join(root.real, "sessions");
+    const years = (await this.cachedReaddir(sessionsDir))
+      .filter((y) => /^\d{4}$/.test(y))
+      .sort()
+      .reverse();
+    let checkedDirs = 0;
+    for (const year of years) {
+      const months = (await this.cachedReaddir(join(sessionsDir, year)))
+        .filter((m) => /^\d{2}$/.test(m))
+        .sort()
+        .reverse();
+      for (const month of months) {
+        const days = (await this.cachedReaddir(join(sessionsDir, year, month)))
+          .filter((d) => /^\d{2}$/.test(d))
+          .sort()
+          .reverse();
+        for (const day of days) {
+          const hit = await scanDirForSuffix(join(sessionsDir, year, month, day), false);
+          if (hit) return hit;
+          checkedDirs += 1;
+          if (checkedDirs >= 60) break;
+        }
+        if (checkedDirs >= 60) break;
+      }
+      if (checkedDirs >= 60) break;
+    }
+    const archivedHit = await scanDirForSuffix(join(root.real, "archived_sessions"), true);
+    if (archivedHit) return archivedHit;
+    this.markDirectMiss(cacheKey);
+    return null;
+  }
+
+  private async probeAntigravityDirect(root: AgentRoot, sessionId: string, cwd: string): Promise<CatalogSession | null> {
+    const brainDir = join(root.real, "brain", sessionId);
+    const logsDir = join(brainDir, ".system_generated", "logs");
+    const compactPath = join(logsDir, "transcript.jsonl");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    const dbPath = join(root.real, "conversations", `${sessionId}.db`);
+
+    const [compactInfo, fullInfo, dbInfo] = await Promise.all([
+      this.statFileInfo(compactPath),
+      this.statFileInfo(fullPath),
+      this.statFileInfo(dbPath),
+    ]);
+
+    const txFile = compactInfo && compactInfo.size > 0 ? compactInfo : fullInfo ?? compactInfo;
+    if (!txFile && !dbInfo) return null;
+
+    if (txFile) {
+      try {
+        await assertContained(root.real, txFile.path, "antigravity");
+      } catch {
+        return null;
+      }
+    }
+    if (dbInfo) {
+      try {
+        await assertContained(root.real, dbInfo.path, "antigravity");
+      } catch {
+        return null;
+      }
+    }
+
+    let antigravityStatus: CatalogSession["antigravityStatus"];
+    const summaryDbPath = join(root.real, "conversation_summaries.db");
+    const rows = await querySqliteReadOnly(
+      summaryDbPath,
+      "SELECT step_count, status, not_fully_idle, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+      [sessionId],
+    );
+    const row = rows?.[0];
+    if (row) {
+      const steps = typeof row.step_count === "number" && Number.isInteger(row.step_count) && row.step_count >= 0 ? row.step_count : 0;
+      const statusStr = typeof row.status === "string" ? row.status.toUpperCase() : "";
+      const running = row.not_fully_idle === 1 || statusStr.includes("RUNNING") || statusStr.includes("WAITING");
+      const updatedAt = typeof row.last_modified_time === "string" ? row.last_modified_time : null;
+      antigravityStatus = { steps, state: running ? "running" : "idle", updatedAt };
+    }
+
+    const primaryFile = dbInfo ?? txFile!;
+    return this.makeStubSession("antigravity", root, sessionId, primaryFile, cwd, {
+      projectDir: "conversations",
+      sessionDir: brainDir,
+      antigravityTranscriptPath: txFile?.path ?? null,
+      antigravityPreviewPath: fullInfo && fullInfo.size > 0 ? fullInfo.path : null,
+      antigravityDatabase: dbInfo ?? undefined,
+      antigravityStatus,
+    });
+  }
+
+  private async probeDirectSession(
+    provider: ProviderId | null,
+    sessionId: string,
+    cwd: string,
+    roots: readonly AgentRoot[],
+  ): Promise<CatalogSession | null> {
+    const candidates: ProviderId[] = provider ? [provider] : [...PROVIDERS];
+    for (const candidateProvider of candidates) {
+      for (const root of roots) {
+        if (root.provider !== candidateProvider || !root.available) continue;
+        if (candidateProvider === "claude") {
+          const hit = await this.probeClaudeDirect(root, sessionId, cwd);
+          if (hit) return hit;
+        } else if (candidateProvider === "codex") {
+          const hit = await this.probeCodexDirect(root, sessionId, cwd);
+          if (hit) return hit;
+        } else {
+          const hit = await this.probeAntigravityDirect(root, sessionId, cwd);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Fast O(1) live telemetry lookup for Paseo Agent widgets and panels.
+   * NEVER triggers `ensureScan()` or `fresh()`. Deduplicates concurrent calls per target key.
+   */
+  agentTelemetry(input: AgentTelemetryQuery, paseo?: PaseoAgentsApiLike): Promise<AgentTelemetryOutput> {
+    const reqKey = JSON.stringify([
+      input.agentId ?? "",
+      input.provider ?? "",
+      input.sessionId ?? "",
+      normalizeCwd(input.cwd ?? ""),
+    ]);
+    const existing = this.inFlightTelemetry.get(reqKey);
+    if (existing) return existing;
+    const promise = this.runAgentTelemetry(input, paseo).finally(() => {
+      if (this.inFlightTelemetry.get(reqKey) === promise) {
+        this.inFlightTelemetry.delete(reqKey);
+      }
+    });
+    this.inFlightTelemetry.set(reqKey, promise);
+    return promise;
+  }
+
+  private cachedClaudeLiveSessions(rootReal: string): Promise<Set<string>> {
+    const currentNow = this.now();
+    const cached = this.claudeLiveCache.get(rootReal);
+    if (cached && currentNow - cached.at < CLAUDE_LIVE_TTL_MS) {
+      return Promise.resolve(cached.ids);
+    }
+    const existing = this.inFlightClaudeLive.get(rootReal);
+    if (existing) return existing;
+    const promise = liveSessionIds(rootReal, "claude", this.alive)
+      .then((ids) => {
+        if (this.claudeLiveCache.size >= MAX_CLAUDE_LIVE_CACHE && !this.claudeLiveCache.has(rootReal)) {
+          const oldest = this.claudeLiveCache.keys().next().value;
+          if (oldest !== undefined) this.claudeLiveCache.delete(oldest);
+        }
+        this.claudeLiveCache.set(rootReal, { ids, at: this.now() });
+        return ids;
+      })
+      .finally(() => {
+        if (this.inFlightClaudeLive.get(rootReal) === promise) {
+          this.inFlightClaudeLive.delete(rootReal);
+        }
+      });
+    this.inFlightClaudeLive.set(rootReal, promise);
+    return promise;
+  }
+
+  private async runAgentTelemetry(input: AgentTelemetryQuery, paseo?: PaseoAgentsApiLike): Promise<AgentTelemetryOutput> {
+    const { provider, sessionId, cwd, agentLive } = await this.resolveAgentTarget(input, paseo, true);
+
+    if (!sessionId) {
+      return {
+        found: false,
+        sessionKey: null,
+        provider,
+        sessionId: null,
+        state: agentLive ? "running" : "idle",
+        models: [],
+        telemetry: null,
+        summary: null,
+        hasSwarm: false,
+      };
+    }
+
+    const roots = await this.cachedRoots();
+    const target =
+      this.findCatalogMatch(provider, sessionId, cwd) ??
+      (await this.probeDirectSession(provider, sessionId, cwd, roots));
+
+    const effectiveProvider = target?.provider ?? provider;
+    const swarmHint = effectiveProvider === "antigravity" ? this.buildCatalogSwarmHint(sessionId) : null;
+
+    if (!target) {
+      const hasSwarm = effectiveProvider === "antigravity"
+        ? await hasSwarmForSession(roots, sessionId, swarmHint)
+        : false;
+      return {
+        found: false,
+        sessionKey: null,
+        provider: effectiveProvider,
+        sessionId,
+        state: agentLive ? "running" : "idle",
+        models: [],
+        telemetry: null,
+        summary: null,
+        hasSwarm,
+      };
+    }
+
+    const [freshTelemetry, nativeLive, lockMtime, hasSwarm] = await Promise.all([
+      this.telemetryReader.readSession(target),
+      target.provider === "claude"
+        ? this.cachedClaudeLiveSessions(target.root.real).then((set) => set.has(target.sessionId))
+        : target.provider === "antigravity"
+          ? this.statFileInfo(join(target.root.real, "conversations", `${target.sessionId}.db-wal`)).then(
+              (wal) => Boolean(wal) || target.antigravityStatus?.state === "running",
+            )
+          : Promise.resolve(false),
+      target.provider === "codex" ? codexLockMtime(target.root.real, target.sessionId) : Promise.resolve(0),
+      target.provider === "antigravity" ? hasSwarmForSession(roots, target.sessionId, swarmHint) : Promise.resolve(false),
+    ]);
+
+    const currentNow = this.now();
+    const newestMs = Math.max(newestMtimeOf(target), freshTelemetry.newestMs, lockMtime);
+    const state: SessionState =
+      agentLive || nativeLive ? "running" : currentNow - newestMs < this.recentMs ? "recent" : "idle";
+    const telemetry = freshTelemetry.data
+      ? buildTelemetry(freshTelemetry.data, target.provider, state, currentNow)
+      : null;
+    const summary = telemetry ? summarizeTelemetry(telemetry) : null;
+
+    const modelSet = new Set<string>(target.parsed.models);
+    if (telemetry?.context.latestModel) modelSet.add(telemetry.context.latestModel);
+    for (const row of freshTelemetry.data?.requests ?? []) {
+      if (row.model) modelSet.add(row.model);
+    }
+
+    return {
+      found: true,
+      sessionKey: target.key,
+      provider: target.provider,
+      sessionId: target.sessionId,
+      state,
+      models: [...modelSet],
+      telemetry,
+      summary,
+      hasSwarm,
+    };
+  }
+
+  /** Fast O(1) Antigravity `/swarm` live status lookup (never triggers full catalog scan). */
+  async agentSwarm(input: SwarmStatusQuery, paseo?: PaseoAgentsApiLike): Promise<SwarmStatusOutput> {
+    const { provider, sessionId } = await this.resolveAgentTarget(input, paseo);
+    if (!sessionId || (provider && provider !== "antigravity")) {
+      return emptySwarmStatus();
+    }
+    const roots = await this.cachedRoots();
+    return this.swarmReader.read(roots, sessionId, input.boardLimit, this.buildCatalogSwarmHint(sessionId));
   }
 }

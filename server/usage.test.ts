@@ -4,6 +4,7 @@ import { appendFile, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
+import { computeCacheHitRate } from "../shared/format";
 import { DetailOutputSchema } from "../shared/schema";
 import { UsageOutputSchema, UsageQueryInputSchema, type UsageInput } from "../shared/usage-schema";
 import { decodeGeneration, generationRef } from "./antigravity-protobuf";
@@ -1252,4 +1253,72 @@ it("aggregates per-provider bucket costByProvider across priced and unpriced pro
   assert.equal(bucket.costByProvider.codex, codexOnly.summary.costUsd);
   assert.equal(bucket.costByProvider.antigravity, 0);
   assert.ok(Math.abs(bucket.costByProvider.claude + bucket.costByProvider.codex - (bucket.costUsd ?? 0)) < 1e-12);
+});
+
+it("populates per-request cacheHitRate matching summarizeUsage and sorts request logs by cacheHit", async (t) => {
+  const host = await makeHost("usage-cache-hit-sort");
+  t.after(host.cleanup);
+  const claudeId = randomUUID();
+  const codexId = randomUUID();
+
+  await writeTranscript(host, "project", claudeId, [
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      cwd: "/work/app",
+      timestamp: created,
+      requestId: "hit-80",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 100, cache_read_input_tokens: 800, cache_creation_input_tokens: 100, output_tokens: 50 },
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: claudeId,
+      cwd: "/work/app",
+      timestamp: later,
+      requestId: "hit-unknown",
+      message: {
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 300, output_tokens: 40 },
+      },
+    },
+  ]);
+
+  await writeFileDeep(
+    join(host.codex, "sessions", `rollout-2026-01-18T19-31-00-${codexId}.jsonl`),
+    jsonl([
+      { type: "session_meta", timestamp: created, payload: { id: codexId, cwd: "/work/app" } },
+      { type: "turn_context", timestamp: created, payload: { turn_id: "t1", model: "gpt-5.3-codex" } },
+      {
+        type: "token_usage_record",
+        timestamp: "2026-01-18T19:31:00.000Z",
+        payload: {
+          thread_id: codexId,
+          turn_id: "t1",
+          response_id: "hit-50",
+          usage: { input_tokens: 1_000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1_100 },
+        },
+      },
+    ]),
+  );
+
+  const service = manager(host, { now });
+  const desc = UsageOutputSchema.parse(await service.queryUsage(query({ sort: "cacheHit", direction: "desc" })));
+  assert.equal(desc.requests.length, 3);
+  assert.equal(desc.requests[0].cacheHitRate, 80);
+  assert.equal(desc.requests[1].cacheHitRate, 50);
+  assert.equal(desc.requests[2].cacheHitRate, null);
+  for (const row of desc.requests) {
+    assert.equal(row.cacheHitRate, computeCacheHitRate(row.tokens));
+  }
+
+  const asc = UsageOutputSchema.parse(await service.queryUsage(query({ sort: "cacheHit", direction: "asc" })));
+  assert.equal(asc.requests[0].cacheHitRate, 50);
+  assert.equal(asc.requests[1].cacheHitRate, 80);
+  // Null cacheHitRate values stay at the end regardless of sort direction.
+  assert.equal(asc.requests[2].cacheHitRate, null);
 });

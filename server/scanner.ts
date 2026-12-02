@@ -47,6 +47,7 @@ export interface FileInfo {
   path: string;
   size: number;
   mtimeMs: number;
+  ctimeMs?: number;
 }
 
 export interface CatalogSession {
@@ -376,7 +377,7 @@ export class Scanner {
     const info = async (path: string, reportMissing = true): Promise<FileInfo | null> => {
       try {
         const s = await lstat(path);
-        return s.isFile() ? { path, size: s.size, mtimeMs: s.mtimeMs } : null;
+        return s.isFile() ? { path, size: s.size, mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs } : null;
       } catch (error) {
         if (reportMissing && errorCode(error) !== "ENOENT") warn("unreadable_file", path);
         return null;

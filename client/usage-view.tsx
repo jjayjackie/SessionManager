@@ -3,7 +3,7 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { formatSpeed, formatUsd } from "../shared/format";
+import { computeCacheHitRate, formatSpeed, formatUsd } from "../shared/format";
 import { PROVIDERS, type ProviderFilter, type ProviderId } from "../shared/schema";
 import type { UsageBreakdownRow, UsageInput, UsageQuery, UsageRequestLog } from "../shared/usage-schema";
 import {
@@ -66,38 +66,108 @@ const USAGE_PAGE_SIZE = 50;
 const USAGE_STORAGE_PREFIX = "sm.usage.v1:";
 const USAGE_CUSTOM_END_VERSION = 2;
 
-const REQ_COLS = {
-  timeMulti: 114,
-  timeSingle: 70,
-  app: 108,
+const REQ_TABLE_GAP = 10;
+const REQ_TABLE_PAD_X = 14;
+const REQ_COL_COUNT = 12;
+
+const REQ_COL_MIN = {
+  timeSingle: 74,
+  timeMulti: 118,
+  app: 112,
   vendor: 86,
-  modelMin: 156,
-  sessionMin: 156,
-  cost: 78,
-  newInput: 72,
-  output: 66,
-  cacheRead: 74,
-  speed: 86,
-  ttft: 68,
-  gap: 8,
-  padX: 12,
+  model: 152,
+  session: 156,
+  cost: 82,
+  newInput: 78,
+  output: 70,
+  cacheRead: 76,
+  cacheHit: 68,
+  speed: 94,
+  ttft: 76,
 } as const;
 
-function requestTableMinWidth(multiDay: boolean): number {
-  const timeW = multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle;
-  const colsSum =
-    timeW +
-    REQ_COLS.app +
-    REQ_COLS.vendor +
-    REQ_COLS.modelMin +
-    REQ_COLS.sessionMin +
-    REQ_COLS.cost +
-    REQ_COLS.newInput +
-    REQ_COLS.output +
-    REQ_COLS.cacheRead +
-    REQ_COLS.speed +
-    REQ_COLS.ttft;
-  return colsSum + 10 * REQ_COLS.gap + 2 * REQ_COLS.padX;
+interface RequestColWidths {
+  table: number;
+  time: number;
+  app: number;
+  vendor: number;
+  model: number;
+  session: number;
+  cost: number;
+  newInput: number;
+  output: number;
+  cacheRead: number;
+  cacheHit: number;
+  speed: number;
+  ttft: number;
+}
+
+/**
+ * Distributes viewport width across all 12 Request Logs columns with soft per-column growth caps
+ * so numeric metrics stay crisp and readable while Model and Session scale gracefully without
+ * creating large empty voids on wide displays or clipping on narrow viewports.
+ */
+function computeRequestColWidths(multiDay: boolean, viewportW: number): RequestColWidths {
+  const time = multiDay ? REQ_COL_MIN.timeMulti : REQ_COL_MIN.timeSingle;
+  const app = REQ_COL_MIN.app;
+  const chrome = (REQ_COL_COUNT - 1) * REQ_TABLE_GAP + 2 * REQ_TABLE_PAD_X;
+  const minTable =
+    time +
+    app +
+    REQ_COL_MIN.vendor +
+    REQ_COL_MIN.model +
+    REQ_COL_MIN.session +
+    REQ_COL_MIN.cost +
+    REQ_COL_MIN.newInput +
+    REQ_COL_MIN.output +
+    REQ_COL_MIN.cacheRead +
+    REQ_COL_MIN.cacheHit +
+    REQ_COL_MIN.speed +
+    REQ_COL_MIN.ttft +
+    chrome;
+
+  const table = viewportW > 0 ? Math.max(minTable, Math.floor(viewportW)) : minTable;
+  const extra = Math.max(0, table - minTable);
+
+  const grow = (weight: number, cap: number) => Math.min(cap, Math.floor(extra * weight));
+  const vendorGrow = grow(0.06, 34);
+  const modelGrow = grow(0.24, 108);
+  const costGrow = grow(0.06, 22);
+  const newInputGrow = grow(0.05, 20);
+  const outputGrow = grow(0.05, 20);
+  const cacheReadGrow = grow(0.05, 20);
+  const cacheHitGrow = grow(0.05, 18);
+  const speedGrow = grow(0.06, 22);
+  const ttftGrow = grow(0.06, 20);
+
+  const nonSessionGrow =
+    vendorGrow +
+    modelGrow +
+    costGrow +
+    newInputGrow +
+    outputGrow +
+    cacheReadGrow +
+    cacheHitGrow +
+    speedGrow +
+    ttftGrow;
+  // Session absorbs the remaining width so column sum + chrome always matches `table` to the pixel.
+  const sessionGrow = extra - nonSessionGrow;
+
+  return {
+    table,
+    time,
+    app,
+    vendor: REQ_COL_MIN.vendor + vendorGrow,
+    model: REQ_COL_MIN.model + modelGrow,
+    session: REQ_COL_MIN.session + sessionGrow,
+    cost: REQ_COL_MIN.cost + costGrow,
+    newInput: REQ_COL_MIN.newInput + newInputGrow,
+    output: REQ_COL_MIN.output + outputGrow,
+    cacheRead: REQ_COL_MIN.cacheRead + cacheReadGrow,
+    cacheHit: REQ_COL_MIN.cacheHit + cacheHitGrow,
+    speed: REQ_COL_MIN.speed + speedGrow,
+    ttft: REQ_COL_MIN.ttft + ttftGrow,
+  };
 }
 const VALID_RANGES = new Set<string>(["today", "24h", "7d", "14d", "30d", "month", "all", "custom"]);
 const VALID_PROVIDERS = new Set<string>(["all", ...PROVIDERS]);
@@ -730,6 +800,7 @@ export function UsageView({
       { value: "time", label: t("usage.sort.time") },
       { value: "tokens", label: t("usage.sort.tokens") },
       { value: "cost", label: t("usage.sort.cost") },
+      { value: "cacheHit", label: t("usage.sort.cacheHit") },
       { value: "speed", label: t("usage.sort.speed") },
       { value: "ttft", label: t("usage.sort.ttft") },
     ],
@@ -1056,11 +1127,23 @@ export function UsageView({
     if (next > 0) setReqTableViewportW((cur) => (cur === next ? cur : next));
   }, []);
 
-  const reqTableMinW = requestTableMinWidth(multiDayRequests);
-  const reqTableW = reqTableViewportW > 0 ? Math.max(reqTableMinW, reqTableViewportW) : reqTableMinW;
-  const reqTableExtraW = Math.max(0, reqTableW - reqTableMinW);
-  const reqModelColW = REQ_COLS.modelMin + Math.floor(reqTableExtraW * 0.44);
-  const reqSessionColW = REQ_COLS.sessionMin + (reqTableExtraW - Math.floor(reqTableExtraW * 0.44));
+  const handleColumnSort = useCallback(
+    (nextSort: SortKey) => {
+      if (sort === nextSort) {
+        setDirection((dir) => (dir === "desc" ? "asc" : "desc"));
+      } else {
+        setSort(nextSort);
+        setDirection("desc");
+      }
+      setPage(0);
+    },
+    [sort],
+  );
+
+  const reqCols = useMemo(
+    () => computeRequestColWidths(multiDayRequests, reqTableViewportW),
+    [multiDayRequests, reqTableViewportW],
+  );
 
   return (
     <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
@@ -1647,54 +1730,110 @@ export function UsageView({
               ) : (
                 <View style={{ minWidth: 0, overflow: "hidden" }} onLayout={handleReqTableLayout}>
                   <ScrollView horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
-                    <View style={{ width: reqTableW, maxWidth: reqTableW, overflow: "hidden" }}>
+                    <View style={{ width: reqCols.table, maxWidth: reqCols.table, overflow: "hidden" }}>
                       {/* Table Header */}
                       <View
                         style={{
-                          width: reqTableW,
+                          width: reqCols.table,
                           flexDirection: "row",
                           alignItems: "center",
-                          gap: REQ_COLS.gap,
-                          paddingHorizontal: REQ_COLS.padX,
-                          paddingVertical: 8,
+                          gap: REQ_TABLE_GAP,
+                          paddingHorizontal: REQ_TABLE_PAD_X,
+                          paddingVertical: 9,
                           borderBottomWidth: 1,
                           borderBottomColor: c.border,
                           backgroundColor: c.surface0,
                           overflow: "hidden",
                         }}
                       >
-                        <ColHeader theme={theme} label={t("usage.col.time")} width={multiDayRequests ? REQ_COLS.timeMulti : REQ_COLS.timeSingle} />
-                        <ColHeader theme={theme} label={t("usage.col.app")} width={REQ_COLS.app} />
-                        <ColHeader theme={theme} label={t("usage.col.vendor")} width={REQ_COLS.vendor} />
-                        <ColHeader theme={theme} label={t("usage.col.model")} width={reqModelColW} />
-                        <ColHeader theme={theme} label={t("usage.col.session")} width={reqSessionColW} />
-                        <ColHeader theme={theme} label={t("usage.col.cost")} width={REQ_COLS.cost} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.newInput")} width={REQ_COLS.newInput} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.output")} width={REQ_COLS.output} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.cacheRead")} width={REQ_COLS.cacheRead} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.speed")} width={REQ_COLS.speed} align="right" />
-                        <ColHeader theme={theme} label={t("usage.col.ttft")} width={REQ_COLS.ttft} align="right" />
+                        <ColHeader
+                          theme={theme}
+                          label={t("usage.col.time")}
+                          width={reqCols.time}
+                          sortKey="time"
+                          activeSort={sort}
+                          direction={direction}
+                          accentColor={accentColor}
+                          onSort={handleColumnSort}
+                        />
+                        <ColHeader theme={theme} label={t("usage.col.app")} width={reqCols.app} />
+                        <ColHeader theme={theme} label={t("usage.col.vendor")} width={reqCols.vendor} />
+                        <ColHeader theme={theme} label={t("usage.col.model")} width={reqCols.model} />
+                        <ColHeader theme={theme} label={t("usage.col.session")} width={reqCols.session} />
+                        <ColHeader
+                          theme={theme}
+                          label={t("usage.col.cost")}
+                          width={reqCols.cost}
+                          align="right"
+                          sortKey="cost"
+                          activeSort={sort}
+                          direction={direction}
+                          accentColor={accentColor}
+                          onSort={handleColumnSort}
+                        />
+                        <ColHeader theme={theme} label={t("usage.col.newInput")} width={reqCols.newInput} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.output")} width={reqCols.output} align="right" />
+                        <ColHeader theme={theme} label={t("usage.col.cacheRead")} width={reqCols.cacheRead} align="right" />
+                        <ColHeader
+                          theme={theme}
+                          label={t("usage.col.cacheHit")}
+                          width={reqCols.cacheHit}
+                          align="right"
+                          sortKey="cacheHit"
+                          activeSort={sort}
+                          direction={direction}
+                          accentColor={accentColor}
+                          onSort={handleColumnSort}
+                        />
+                        <ColHeader
+                          theme={theme}
+                          label={t("usage.col.speed")}
+                          width={reqCols.speed}
+                          align="right"
+                          sortKey="speed"
+                          activeSort={sort}
+                          direction={direction}
+                          accentColor={accentColor}
+                          onSort={handleColumnSort}
+                        />
+                        <ColHeader
+                          theme={theme}
+                          label={t("usage.col.ttft")}
+                          width={reqCols.ttft}
+                          align="right"
+                          sortKey="ttft"
+                          activeSort={sort}
+                          direction={direction}
+                          accentColor={accentColor}
+                          onSort={handleColumnSort}
+                        />
                       </View>
 
-                      {requests.map((req) => (
-                        <RequestLogRow
-                          key={req.id}
-                          theme={theme}
-                          req={req}
-                          locale={locale}
-                          multiDay={multiDayRequests}
-                          rowWidth={reqTableW}
-                          modelWidth={reqModelColW}
-                          sessionWidth={reqSessionColW}
-                          providerLabel={providerLabels[req.provider]}
-                          vendorLabel={formatVendorLabel(req.vendor, sessionLogLabel)}
-                          modelLabel={formatModelLabel(req.model ?? req.normalizedModel, unknownModelLabel)}
-                          sessionLabel={normalizeSingleLine(req.sessionTitle) || normalizeSingleLine(baseName(req.projectPath)) || t("list.untitled")}
-                          unpricedLabel={t("usage.unpriced")}
-                          subagentLabel={t("usage.subagentTag")}
-                          onOpenSession={onOpenSession}
-                        />
-                      ))}
+                      {requests.map((req, idx) => {
+                        const cleanTitle = normalizeSingleLine(req.sessionTitle);
+                        const cleanProject = normalizeSingleLine(req.projectPath ? baseName(req.projectPath) : "");
+                        const sessionLabel = cleanTitle || cleanProject || t("list.untitled");
+                        const sessionSublabel = cleanTitle && cleanProject && cleanProject !== cleanTitle ? cleanProject : null;
+                        return (
+                          <RequestLogRow
+                            key={req.id}
+                            theme={theme}
+                            req={req}
+                            locale={locale}
+                            multiDay={multiDayRequests}
+                            cols={reqCols}
+                            isLast={idx === requests.length - 1}
+                            providerLabel={providerLabels[req.provider]}
+                            vendorLabel={formatVendorLabel(req.vendor, sessionLogLabel)}
+                            modelLabel={formatModelLabel(req.model ?? req.normalizedModel, unknownModelLabel)}
+                            sessionLabel={sessionLabel}
+                            sessionSublabel={sessionSublabel}
+                            unpricedLabel={t("usage.unpriced")}
+                            subagentLabel={t("usage.subagentTag")}
+                            onOpenSession={onOpenSession}
+                          />
+                        );
+                      })}
                     </View>
                   </ScrollView>
 
@@ -1791,26 +1930,79 @@ function ColHeader({
   label,
   width,
   align = "left",
+  sortKey,
+  activeSort,
+  direction,
+  accentColor,
+  onSort,
 }: {
   theme: PluginTheme;
   label: string;
   width: number;
   align?: "left" | "right";
+  sortKey?: SortKey;
+  activeSort?: SortKey;
+  direction?: "asc" | "desc";
+  accentColor?: string;
+  onSort?: (key: SortKey) => void;
 }) {
-  return (
-    <View style={{ width, flexShrink: 0, overflow: "hidden" }}>
+  const c = theme.colors;
+  const active = Boolean(sortKey && activeSort === sortKey);
+  const textColor = active ? (accentColor ?? c.foreground) : c.foregroundMuted;
+  const sortIcon = active ? (
+    <Icon name={direction === "asc" ? "ChevronUp" : "ChevronDown"} size={11} color={textColor} />
+  ) : null;
+
+  const content = (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: align === "right" ? "flex-end" : "flex-start",
+        gap: 2,
+        minWidth: 0,
+      }}
+    >
+      {align === "right" ? sortIcon : null}
       <Text
         numberOfLines={1}
         ellipsizeMode="tail"
         style={{
           textAlign: align,
-          color: theme.colors.foregroundMuted,
+          color: textColor,
           fontSize: 11,
           fontWeight: "700",
+          flexShrink: 1,
+          minWidth: 0,
         }}
       >
         {label}
       </Text>
+      {align === "left" ? sortIcon : null}
+    </View>
+  );
+
+  if (sortKey && onSort) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: active }}
+        onPress={() => onSort(sortKey)}
+        style={({ pressed }) => ({
+          width,
+          flexShrink: 0,
+          overflow: "hidden",
+          opacity: pressed ? 0.72 : 1,
+        })}
+      >
+        {content}
+      </Pressable>
+    );
+  }
+
+  return (
+    <View style={{ width, flexShrink: 0, overflow: "hidden" }}>
+      {content}
     </View>
   );
 }
@@ -1820,13 +2012,13 @@ const RequestLogRow = memo(function RequestLogRow({
   req,
   locale,
   multiDay,
-  rowWidth,
-  modelWidth,
-  sessionWidth,
+  cols,
+  isLast,
   providerLabel,
   vendorLabel,
   modelLabel,
   sessionLabel,
+  sessionSublabel,
   unpricedLabel,
   subagentLabel,
   onOpenSession,
@@ -1835,19 +2027,23 @@ const RequestLogRow = memo(function RequestLogRow({
   req: UsageRequestLog;
   locale: string;
   multiDay: boolean;
-  rowWidth: number;
-  modelWidth: number;
-  sessionWidth: number;
+  cols: RequestColWidths;
+  isLast: boolean;
   providerLabel: string;
   vendorLabel: string;
   modelLabel: string;
   sessionLabel: string;
+  sessionSublabel: string | null;
   unpricedLabel: string;
   subagentLabel: string;
   onOpenSession(sessionKey: string): void;
 }) {
   const c = theme.colors;
   const timeText = formatRequestLogTime(req.timestamp, multiDay);
+  const hitRate = req.cacheHitRate ?? computeCacheHitRate(req.tokens);
+  const hitRateText = formatPercentValue(hitRate, 1);
+  const hitRateColor =
+    hitRate == null ? c.foregroundMuted : hitRate >= 70 ? c.statusSuccess : hitRate >= 30 ? c.foreground : c.foregroundMuted;
   const speedText = req.speedTokPerSec != null ? `≈${Math.round(req.speedTokPerSec)} tok/s` : "—";
   const ttftText = req.ttftMs != null ? `≈${formatDurationHuman(req.ttftMs, locale)}` : "—";
 
@@ -1856,19 +2052,19 @@ const RequestLogRow = memo(function RequestLogRow({
       accessibilityRole="button"
       onPress={() => onOpenSession(req.sessionKey)}
       style={({ pressed }) => ({
-        width: rowWidth,
+        width: cols.table,
         flexDirection: "row",
         alignItems: "center",
-        gap: REQ_COLS.gap,
-        paddingHorizontal: REQ_COLS.padX,
+        gap: REQ_TABLE_GAP,
+        paddingHorizontal: REQ_TABLE_PAD_X,
         paddingVertical: 9,
-        borderBottomWidth: 1,
+        borderBottomWidth: isLast ? 0 : 1,
         borderBottomColor: c.border,
         backgroundColor: pressed ? c.surface2 : "transparent",
         overflow: "hidden",
       })}
     >
-      <View style={{ width: multiDay ? REQ_COLS.timeMulti : REQ_COLS.timeSingle, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.time, flexShrink: 0, overflow: "hidden" }}>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
@@ -1883,20 +2079,20 @@ const RequestLogRow = memo(function RequestLogRow({
         </Text>
       </View>
 
-      <View style={{ width: REQ_COLS.app, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View style={{ width: cols.app, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 6 }}>
         <ProviderLogo provider={req.provider} size={13} />
         <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1, minWidth: 0 }}>
           {providerLabel}
         </Text>
       </View>
 
-      <View style={{ width: REQ_COLS.vendor, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.vendor, flexShrink: 0, overflow: "hidden" }}>
         <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 12 }}>
           {vendorLabel}
         </Text>
       </View>
 
-      <View style={{ width: modelWidth, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 5 }}>
+      <View style={{ width: cols.model, flexShrink: 0, overflow: "hidden", flexDirection: "row", alignItems: "center", gap: 5 }}>
         <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 12, fontFamily: "monospace", flexShrink: 1, minWidth: 0 }}>
           {modelLabel}
         </Text>
@@ -1906,13 +2102,18 @@ const RequestLogRow = memo(function RequestLogRow({
         ) : null}
       </View>
 
-      <View style={{ width: sessionWidth, flexShrink: 0, overflow: "hidden" }}>
-        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 11.5 }}>
+      <View style={{ width: cols.session, flexShrink: 0, overflow: "hidden", gap: 1 }}>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foreground, fontSize: 11.5, fontWeight: "500" }}>
           {sessionLabel}
         </Text>
+        {sessionSublabel ? (
+          <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: c.foregroundMuted, fontSize: 10.5, fontFamily: "monospace" }}>
+            {sessionSublabel}
+          </Text>
+        ) : null}
       </View>
 
-      <View style={{ width: REQ_COLS.cost, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.cost, flexShrink: 0, overflow: "hidden" }}>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
@@ -1928,33 +2129,45 @@ const RequestLogRow = memo(function RequestLogRow({
         </Text>
       </View>
 
-      <View style={{ width: REQ_COLS.newInput, flexShrink: 0, overflow: "hidden" }}>
-        <Text
-          numberOfLines={1}
-          ellipsizeMode="tail"
-          style={{ textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
-        >
-          {formatInteger(req.tokens.input, locale)}
-        </Text>
-      </View>
-
-      <View style={{ width: REQ_COLS.output, flexShrink: 0, overflow: "hidden" }}>
-        <Text
-          numberOfLines={1}
-          ellipsizeMode="tail"
-          style={{ textAlign: "right", color: c.foreground, fontSize: 11.5, fontFamily: "monospace", fontVariant: ["tabular-nums"] }}
-        >
-          {formatInteger(req.tokens.output, locale)}
-        </Text>
-      </View>
-
-      <View style={{ width: REQ_COLS.cacheRead, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.newInput, flexShrink: 0, overflow: "hidden" }}>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
           style={{
             textAlign: "right",
-            color: c.foreground,
+            color: req.tokens.input != null ? c.foreground : c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {formatInteger(req.tokens.input, locale)}
+        </Text>
+      </View>
+
+      <View style={{ width: cols.output, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: req.tokens.output != null ? c.foreground : c.foregroundMuted,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {formatInteger(req.tokens.output, locale)}
+        </Text>
+      </View>
+
+      <View style={{ width: cols.cacheRead, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: req.tokens.cacheRead != null && req.tokens.cacheRead > 0 ? c.foreground : c.foregroundMuted,
             fontSize: 11.5,
             fontFamily: "monospace",
             fontVariant: ["tabular-nums"],
@@ -1964,7 +2177,23 @@ const RequestLogRow = memo(function RequestLogRow({
         </Text>
       </View>
 
-      <View style={{ width: REQ_COLS.speed, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.cacheHit, flexShrink: 0, overflow: "hidden" }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            textAlign: "right",
+            color: hitRateColor,
+            fontSize: 11.5,
+            fontFamily: "monospace",
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {hitRateText}
+        </Text>
+      </View>
+
+      <View style={{ width: cols.speed, flexShrink: 0, overflow: "hidden" }}>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
@@ -1980,7 +2209,7 @@ const RequestLogRow = memo(function RequestLogRow({
         </Text>
       </View>
 
-      <View style={{ width: REQ_COLS.ttft, flexShrink: 0, overflow: "hidden" }}>
+      <View style={{ width: cols.ttft, flexShrink: 0, overflow: "hidden" }}>
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
