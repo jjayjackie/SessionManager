@@ -7,6 +7,23 @@ import { join, relative, sep } from "node:path";
 const root = new URL("..", import.meta.url).pathname;
 const findings = [];
 const nodeModules = new Set([...builtinModules, ...builtinModules.map((name) => `node:${name}`)]);
+const isNodeBuiltin = (specifier) => nodeModules.has(specifier) || specifier.startsWith("node:");
+// Paseo compiles plugins without node_modules and only exempts these host bare specifiers (compiler-build.js).
+const HOST_SPECIFIERS = {
+  client: new Set([
+    "@getpaseo/plugin",
+    "@getpaseo/plugin/client",
+    "@getpaseo/plugin/client/ui",
+    "react",
+    "react-native",
+    "@tanstack/react-query",
+    "zod",
+  ]),
+  shared: new Set(["@getpaseo/plugin", "zod"]),
+  server: new Set(["@getpaseo/plugin", "@getpaseo/plugin/server", "zod"]),
+};
+const isAllowedBareSpecifier = (area, specifier) =>
+  HOST_SPECIFIERS[area].has(specifier) || (area === "server" && isNodeBuiltin(specifier));
 
 async function walk(directory, files = []) {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -20,7 +37,12 @@ async function walk(directory, files = []) {
 
 const files = await walk(root);
 const rel = (path) => relative(root, path).split(sep).join("/");
-const importsOf = (source) => [...source.matchAll(/(?:import|export)\s[^"']*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g)].map((m) => m[1] ?? m[2]);
+const importsOf = (source) =>
+  [
+    ...source.matchAll(
+      /(?:^|;)\s*(?:import|export)(?=\s|[{*])[^"';(=]*?\bfrom\s*["']([^"']+)["']|(?:^|;)\s*import\s*["']([^"']+)["']|(?<![.\w$])(?:import|require)\(\s*["']([^"']+)["']\s*\)/gm,
+    ),
+  ].map((m) => m[1] ?? m[2] ?? m[3]);
 
 for (const path of files) {
   const name = rel(path);
@@ -28,14 +50,18 @@ for (const path of files) {
   const isSvg = name.endsWith(".svg");
   const source = isCode || isSvg || /\.(json|md|yml|yaml)$/.test(name) ? await readFile(path, "utf8") : "";
   const area = name.startsWith("client/") || name === "index.client.tsx" ? "client" : name.startsWith("server/") || name === "index.server.ts" ? "server" : name.startsWith("shared/") ? "shared" : "other";
+  const isTest = /\.test\.(ts|tsx)$/.test(name);
 
   if (isCode && area !== "other") {
     for (const specifier of importsOf(source)) {
-      if (area !== "server" && nodeModules.has(specifier)) findings.push(`${name}: Node module "${specifier}" in ${area} code`);
+      if (area !== "server" && isNodeBuiltin(specifier)) findings.push(`${name}: Node module "${specifier}" in ${area} code`);
       if (area !== "server" && /(^|\/)server(\/|$)/.test(specifier) && specifier.startsWith(".")) findings.push(`${name}: imports server code`);
       if (area !== "client" && /(^|\/)client(\/|$)/.test(specifier) && specifier.startsWith(".")) findings.push(`${name}: imports client code`);
       if (area === "server" && /^(react|react-native|@tanstack\/react-query)$|^@getpaseo\/plugin\/client/.test(specifier)) findings.push(`${name}: client module "${specifier}" in server code`);
       if (area === "shared" && /^(react|react-native)$|^@getpaseo\/plugin\/(client|server)/.test(specifier)) findings.push(`${name}: runtime-specific module "${specifier}" in shared code`);
+      if (!isTest && !specifier.startsWith(".") && !isAllowedBareSpecifier(area, specifier)) {
+        findings.push(`${name}: disallowed bare specifier "${specifier}" in ${area} code (not in Paseo host runtime allowlist)`);
+      }
     }
   }
   if (area === "client" && isCode && !name.endsWith("client/web.ts")) {
