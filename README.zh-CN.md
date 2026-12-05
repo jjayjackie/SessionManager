@@ -131,7 +131,7 @@ flowchart LR
   G --> H[校验后恢复] & I[永久删除]
 ```
 
-- **会话回收站（`会话` / `回收站`）**：保存在同一主机的 `$PASEO_HOME/plugin-data/session-manager/trash/`。所有路径均按引擎白名单严格校验，绝不跟随符号链接（`O_NOFOLLOW | O_NONBLOCK`），清单文件原子落盘并附带完整库存校验和，每台主机同一时间仅执行一个修改操作。
+- **会话回收站（`会话` / `回收站`）**：保存在同一主机的 `$PASEO_HOME/plugin-data/session-manager/trash/`。所有路径均按引擎白名单严格校验，绝不跟随符号链接（`O_NOFOLLOW | O_NONBLOCK`），清单文件原子落盘并附带完整库存校验和，每台主机同一时间仅执行一个修改操作。同卷子目录采用预留目标名 `rename` 移动（保留原子 `EEXIST` 防覆盖与基于 inode 的回滚校验），目录统计与可读性校验采用有界并发遍历，热刷新会按输入文件签名复用未变更会话的遥测摘要与用量记录；Antigravity 严格活跃检查对已正常关闭且无 `-wal`/`-shm` 的 WAL 模式 `conversation_summaries.db` 执行前后校验的只读 `immutable` 查询（不生成 sidecar 文件），对未 checkpoint 的孤立 `-wal`、孤立 `-shm`、符号链接 sidecar 或不可读数据库继续 fail closed 保护。
 - **已归档 Paseo Agent 永久删除与级联清理（`Agent`）**：仅限**归档**状态的 Paseo Agent，全程通过 Paseo 宿主守护进程原生删除 RPC（附带 CLI 回退）执行。界面默认勾选级联原生会话清理（`deleteSessions: true`；旧版 RPC 默认安全值 `false`），将关联的 **Claude Code**、**Codex** 与 **Antigravity** 原生会话树（主会话 + 嵌入式/独立子代理 + Antigravity 原生 `/swarm` 成员）安全移入可恢复回收站而绝不直接永久抹除。每次删除均受冻结确认快照、服务端实时去重预览（`sm.agents.preview-delete`，含 `treesByRootKey` 与服务端 `previewToken`）、严格规范 Profile 根目录匹配（多根目录冲突自动保留）、精确 ID 与 `archivedAt` 删前复核、提交/重命名前/认领后三重活跃与写锁守卫（锁或数据库不可读时安全失败拒绝）、超时有界只读预检、持久化 `operationId` + `sm.agents.delete-status` 状态恢复、删后不存在校验，以及合并组装的增量目录更新层层保护。
 
 ## 多主机

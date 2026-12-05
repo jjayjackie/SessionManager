@@ -1,9 +1,9 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, readFile } from "node:fs/promises";
 import { dirname, join, sep, win32 } from "node:path";
 import type { ProviderId } from "../shared/schema";
-import { mapConcurrent, SAFE_SEGMENT } from "./safety";
-import { querySqliteReadOnly, querySqliteReadOnlyResult } from "./sqlite";
+import { mapConcurrent, sameBigIntStat, SAFE_SEGMENT } from "./safety";
+import { querySqliteReadOnly, querySqliteReadOnlyResult, statSqliteReadState, statSqliteSidecar } from "./sqlite";
 
 /**
  * Which sessions are in use. A session is protected from deletion when any of these hold:
@@ -213,60 +213,49 @@ export async function antigravityPresenceLockMtime(rootPath: string, sessionId: 
   return res.status === "present" ? res.mtimeMs : 0;
 }
 
-/**
- * Targeted O(1) commit-time liveness check for a single Antigravity conversation.
- * Checks only `conversations/<id>.db-wal`, `conversations/<id>.db-shm`, `presence/<id>.lock`,
- * and a single-row SQLite query (`WHERE conversation_id = ?`) — never lists all conversations or scans all rows.
- * Fails closed as `"running"` on non-`ENOENT`/`ENOTDIR` filesystem errors.
- */
+async function readAntigravitySummaryRows(dbPath: string, sessionId?: string) {
+  const filter = sessionId === undefined ? "" : " WHERE conversation_id = ? LIMIT 1";
+  const params = sessionId === undefined ? undefined : [sessionId];
+  const strict = { allowImmutableFallback: false };
+  const withTime = await querySqliteReadOnlyResult(
+    dbPath,
+    `SELECT conversation_id, status, not_fully_idle, last_modified_time FROM conversation_summaries${filter}`,
+    params,
+    strict,
+  );
+  if (!withTime.failed) return withTime;
+  return querySqliteReadOnlyResult(
+    dbPath,
+    `SELECT conversation_id, status, not_fully_idle FROM conversation_summaries${filter}`,
+    params,
+    strict,
+  );
+}
+
+type AntigravitySummary = { row?: Record<string, unknown>; failed: boolean };
+
+async function readAntigravitySummary(dbPath: string, sessionId: string): Promise<AntigravitySummary> {
+  const result = await readAntigravitySummaryRows(dbPath, sessionId);
+  return { row: result.rows?.[0], failed: result.failed };
+}
+
+/** Checks per-session sidecars and presence on every call, alongside summary status. */
 export async function isAntigravitySessionLive(
   rootPath: string,
   sessionId: string,
   nowMs = Date.now(),
   recentMs = 0,
+  readSummary = readAntigravitySummary,
 ): Promise<"running" | "recent" | null> {
   if (!SAFE_SEGMENT.test(sessionId)) return null;
-  const dbPath = join(rootPath, "conversation_summaries.db");
-  const statSidecar = async (path: string): Promise<boolean> => {
-    try {
-      const info = await lstat(path);
-      return !info.isSymbolicLink() && info.isFile();
-    } catch (error) {
-      const code = fsErrorCode(error);
-      if (code === "ENOENT" || code === "ENOTDIR") return false;
-      return true;
-    }
-  };
-  const [walLive, shmLive, presenceLock, withTime] = await Promise.all([
-    statSidecar(join(rootPath, "conversations", `${sessionId}.db-wal`)),
-    statSidecar(join(rootPath, "conversations", `${sessionId}.db-shm`)),
+  const [wal, shm, presenceLock, summary] = await Promise.all([
+    statSqliteSidecar(join(rootPath, "conversations", `${sessionId}.db-wal`)),
+    statSqliteSidecar(join(rootPath, "conversations", `${sessionId}.db-shm`)),
     statAntigravityPresenceLock(rootPath, sessionId),
-    querySqliteReadOnlyResult(
-      dbPath,
-      "SELECT status, not_fully_idle, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
-      [sessionId],
-      { allowImmutableFallback: false },
-    ),
+    readSummary(join(rootPath, "conversation_summaries.db"), sessionId),
   ]);
-  if (walLive || shmLive || presenceLock.status === "error") return "running";
-  let rows: Record<string, unknown>[] | null = null;
-  if (withTime.rows !== null) {
-    rows = withTime.rows;
-  } else if (withTime.failed) {
-    const legacy = await querySqliteReadOnlyResult(
-      dbPath,
-      "SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
-      [sessionId],
-      { allowImmutableFallback: false },
-    );
-    if (legacy.rows !== null) {
-      rows = legacy.rows;
-    } else if (legacy.failed) {
-      // Unreadable, corrupt, or locked `conversation_summaries.db`: fail closed as running!
-      return "running";
-    }
-  }
-  const row = rows?.[0];
+  if (wal !== "absent" || shm !== "absent" || presenceLock.status === "error" || summary.failed) return "running";
+  const { row } = summary;
   if (row) {
     const statusStr = typeof row.status === "string" ? row.status.toUpperCase() : "";
     const active = row.not_fully_idle === 1 || statusStr.includes("RUNNING") || statusStr.includes("WAITING");
@@ -281,6 +270,50 @@ export async function isAntigravitySessionLive(
     return "recent";
   }
   return null;
+}
+
+/** Reuses successful summary reads for unchanged, sidecar-free databases within one batch. */
+export function createAntigravityLiveChecker() {
+  const cache = new Map<string, {
+    info: BigIntStats;
+    rows: Promise<Map<string, Record<string, unknown>> | null>;
+  }>();
+  const readSummary = async (dbPath: string, sessionId: string): Promise<AntigravitySummary> => {
+    const { file, wal, shm } = await statSqliteReadState(dbPath);
+    if (wal === "error" || shm === "error" || file === "error" || (wal === "present" && shm === "absent")) {
+      cache.delete(dbPath);
+      return { failed: true };
+    }
+    if (typeof file !== "string" && wal === "absent" && shm === "absent") {
+      let entry = cache.get(dbPath);
+      if (!entry || !sameBigIntStat(entry.info, file)) {
+        const rows = (async () => {
+          const result = await readAntigravitySummaryRows(dbPath);
+          if (!result.rows) return null;
+          const after = await statSqliteReadState(dbPath);
+          if (after.wal !== "absent" || after.shm !== "absent" || typeof after.file === "string" ||
+              !sameBigIntStat(file, after.file)) return null;
+          const byId = new Map<string, Record<string, unknown>>();
+          for (const row of result.rows) {
+            const id = row.conversation_id;
+            if (typeof id === "string" && !byId.has(id)) byId.set(id, row);
+          }
+          return byId;
+        })();
+        entry = { info: file, rows };
+        cache.set(dbPath, entry);
+      }
+      const rows = await entry.rows;
+      if (rows) return { row: rows.get(sessionId), failed: false };
+      if (cache.get(dbPath) === entry) cache.delete(dbPath);
+    } else {
+      cache.delete(dbPath);
+      if (file === "absent") return { failed: wal !== "absent" || shm !== "absent" };
+    }
+    return readAntigravitySummary(dbPath, sessionId);
+  };
+  return (rootPath: string, sessionId: string, nowMs: number, recentMs: number) =>
+    isAntigravitySessionLive(rootPath, sessionId, nowMs, recentMs, readSummary);
 }
 
 const CLAUDE_COMMIT_LIVE_THROTTLE_MS = 1_500;
