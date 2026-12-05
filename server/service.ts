@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type {
   PaseoAgentDeletePreviewEntry,
   PaseoAgentSessionCleanup,
@@ -52,6 +52,7 @@ import {
   codexLockExists,
   codexLockMtime,
   codexLockSessionIds,
+  createAntigravityLiveChecker,
   createClaudeLiveChecker,
   createPaseoLiveIndex,
   extractProviderProfiles,
@@ -75,7 +76,7 @@ import {
 import { emptyTranscript, readPreview } from "./parser";
 import type { PaseoAgentsApiLike } from "./paseo-agents";
 import { discoverRoots, expandHome, paseoHome, rootId, type AgentRoot } from "./roots";
-import { assertContained, isInside, mapConcurrent, SAFE_SEGMENT, toRelative, treeSize, UnsafePathError } from "./safety";
+import { assertContained, isInside, mapConcurrent, sameBigIntStat, SAFE_SEGMENT, toRelative, treeSize, UnsafePathError } from "./safety";
 import {
   inspectClaudeSubagentsTree,
   normalizeCwd,
@@ -100,6 +101,20 @@ import {
   Trash,
 } from "./trash";
 import { aggregateUsage, type CatalogUsageRequest } from "./usage";
+
+async function antigravityPlanSignature(session: CatalogSession): Promise<{ dir: BigIntStats; anchor: BigIntStats } | null> {
+  if (session.provider !== "antigravity" || !session.sessionDir) return null;
+  const anchorPath = session.antigravityTranscriptPath ?? session.transcript.path;
+  try {
+    const [dir, anchor] = await Promise.all([
+      lstat(session.sessionDir, { bigint: true }),
+      lstat(anchorPath, { bigint: true }),
+    ]);
+    return dir.isDirectory() && anchor.isFile() ? { dir, anchor } : null;
+  } catch {
+    return null;
+  }
+}
 
 function computeMatchRevision(inProject: readonly { actionableKeys: readonly string[] }[]): string {
   const allKeys: string[] = [];
@@ -713,11 +728,86 @@ interface IndexedSession {
   session: CatalogSession;
   summary: SessionSummary;
   usage: CatalogUsageRequest[];
+  telemetrySig: string | null;
   newestMs: number;
   /** Effective human-readable project label (may be inherited from an ancestor session). */
   projectLabel: string;
   /** Lowercased metadata-only haystack (kept separate from `parsed.searchText` to avoid huge concatenations). */
   metaHaystack: string;
+}
+
+interface CatalogTelemetry {
+  signature: string | null;
+  parsed?: ParsedTelemetry;
+  previous?: IndexedSession;
+}
+
+async function statTelemetryFile(path: string): Promise<FileInfo | "invalid" | null> {
+  try {
+    const info = await lstat(path);
+    return info.isFile() ? { path, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs } : "invalid";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? null : "invalid";
+  }
+}
+
+async function catalogTelemetryInputs(session: CatalogSession): Promise<{ signature: string; paths: string[] } | null> {
+  const signatureOf = (files: readonly FileInfo[], ...variant: unknown[]) => JSON.stringify([
+    session.provider,
+    session.sessionId,
+    session.root.real,
+    files.map(fileTelemetrySignature),
+    ...variant,
+  ]);
+  if (session.provider === "claude") {
+    const subagents = session.claudeSubagentFiles;
+    if (subagents === undefined) return null;
+    const isSubagent = session.parsed.relation === "subagent";
+    return {
+      signature: signatureOf(
+        [session.transcript],
+        isSubagent,
+        session.legacyAgents.map(fileTelemetrySignature),
+        subagents.map(fileTelemetrySignature),
+      ),
+      paths: isSubagent
+        ? [session.transcript.path]
+        : [session.transcript, ...session.legacyAgents, ...subagents].map((file) => file.path),
+    };
+  }
+  if (session.provider === "codex") {
+    return {
+      signature: signatureOf([session.transcript], session.codexVendor ?? ""),
+      paths: [session.transcript.path],
+    };
+  }
+  const txPath = session.antigravityTranscriptPath;
+  const db = session.antigravityDatabase;
+  // Brain-only sessions can have synthetic transcript stats without a ctime.
+  const [transcript, wal] = await Promise.all([
+    txPath && txPath === session.transcript.path && session.transcript.ctimeMs !== undefined
+      ? session.transcript
+      : txPath ? statTelemetryFile(txPath) : null,
+    db ? statTelemetryFile(`${db.path}-wal`) : null,
+  ]);
+  if (transcript === "invalid" || (txPath && !transcript) || wal === "invalid") return null;
+  const files: FileInfo[] = [];
+  if (transcript) files.push(transcript);
+  if (db) files.push(db);
+  return {
+    // A status snapshot can make the reader return data even when the files yield no telemetry.
+    signature: signatureOf(
+      files,
+      Boolean(transcript),
+      wal && [wal.size, wal.mtimeMs, wal.ctimeMs ?? null],
+      Boolean(session.antigravityStatus),
+    ),
+    paths: files.map((file) => file.path),
+  };
+}
+
+function fileTelemetrySignature({ path, size, mtimeMs, ctimeMs }: FileInfo) {
+  return [path, size, mtimeMs, ctimeMs ?? null];
 }
 
 interface Catalog extends ScanResult {
@@ -927,7 +1017,7 @@ export class SessionManager {
     agentsSnapshot: PaseoAgentsSnapshot,
     bySessionId: Map<string, string[]>,
     scannedAt: number,
-    parsedTelemetry?: ParsedTelemetry,
+    catalogTelemetry?: CatalogTelemetry,
   ): IndexedSession {
     const p = session.parsed;
     const titleSource = p.customTitle ? "custom" : p.aiTitle ? "ai" : p.summary ? "summary" : p.firstPrompt ? "prompt" : "none";
@@ -941,6 +1031,8 @@ export class SessionManager {
       !session.embedded &&
       Boolean(live.get(session.root.id)?.has(session.sessionId) || hasRunningPaseoAgentForSession(agentsSnapshot, session.sessionId));
     const state: SessionState = isRunning ? "running" : scannedAt - newestMs < this.recentMs ? "recent" : "idle";
+    const parsedTelemetry = catalogTelemetry?.parsed;
+    const previous = catalogTelemetry?.previous;
     const telemetry = parsedTelemetry ? buildTelemetry(parsedTelemetry, session.provider, state, scannedAt) : null;
     const summary: SessionSummary = {
       key: session.key,
@@ -976,24 +1068,23 @@ export class SessionManager {
       childCount: 0,
       activeChildCount: 0,
       directMatch: true,
-      telemetry: telemetry ? summarizeTelemetry(telemetry) : null,
+      telemetry: previous ? previous.summary.telemetry : telemetry ? summarizeTelemetry(telemetry) : null,
     };
     const projectLabel = session.projectLabel;
     const metaHaystack = this.buildMetaHaystack(summary, session, projectLabel);
-    const usage: CatalogUsageRequest[] = session.embedded
-      ? []
-      : (parsedTelemetry?.requests ?? []).map((row) => ({
-          ...row,
-          cacheHitRate: computeCacheHitRate(row.tokens),
-          id: `${session.provider}:${row.id}`,
-          provider: session.provider,
-          sessionKey: session.key,
-          sessionTitle: title,
-          projectKey: session.projectKey,
-          projectPath: projectLabel,
-          archived: session.codexArchived ?? false,
-        }));
-    return { session, summary, usage, newestMs, projectLabel, metaHaystack };
+    const usage: CatalogUsageRequest[] = previous?.usage ?? (parsedTelemetry?.requests ?? []).map((row) => ({
+      ...row,
+      cacheHitRate: computeCacheHitRate(row.tokens),
+      id: `${session.provider}:${row.id}`,
+      provider: session.provider,
+      sessionKey: session.key,
+      sessionTitle: title,
+      projectKey: session.projectKey,
+      projectPath: projectLabel,
+      archived: session.codexArchived ?? false,
+    }));
+    const telemetrySig = parsedTelemetry || previous ? catalogTelemetry?.signature ?? null : null;
+    return { session, summary, usage, telemetrySig, newestMs, projectLabel, metaHaystack };
   }
 
   private assembleCatalog(
@@ -1160,12 +1251,24 @@ export class SessionManager {
       const nextMetaHaystack = metaChanged
         ? this.buildMetaHaystack(nextSummary, entry.session, effectiveProjectLabel)
         : entry.metaHaystack;
-      const projectChanged =
-        effectiveProjectKey !== entry.summary.projectKey || effectiveProjectLabel !== entry.projectLabel;
-      const nextUsage =
-        projectChanged && entry.usage.length > 0
-          ? entry.usage.map((row) => ({ ...row, projectKey: effectiveProjectKey, projectPath: effectiveProjectLabel }))
-          : entry.usage;
+      // Rows can come from the prior catalog with an inherited project.
+      const firstUsage = entry.usage[0];
+      const archived = entry.session.codexArchived ?? false;
+      const usageMetadataChanged = firstUsage && (
+        firstUsage.sessionTitle !== nextSummary.title ||
+        firstUsage.projectKey !== effectiveProjectKey ||
+        firstUsage.projectPath !== effectiveProjectLabel ||
+        firstUsage.archived !== archived
+      );
+      const nextUsage = usageMetadataChanged
+        ? entry.usage.map((row) => ({
+            ...row,
+            sessionTitle: nextSummary.title,
+            projectKey: effectiveProjectKey,
+            projectPath: effectiveProjectLabel,
+            archived,
+          }))
+        : entry.usage;
       const updated: IndexedSession = {
         ...entry,
         summary: nextSummary,
@@ -1340,6 +1443,32 @@ export class SessionManager {
     return out;
   }
 
+  private async scanCatalogTelemetry(sessions: Iterable<CatalogSession>): Promise<Map<string, CatalogTelemetry>> {
+    const previousCatalog = this.catalog;
+    const candidates = [...sessions].filter((session) => !session.embedded && !session.isShell);
+    const signatures = await mapConcurrent(candidates, 16, catalogTelemetryInputs);
+    const dirty: CatalogSession[] = [];
+    const retainPaths = new Set<string>();
+    const telemetry = new Map<string, CatalogTelemetry>();
+    for (const [index, session] of candidates.entries()) {
+      const inputs = signatures[index];
+      const previous = this.pendingCatalogDeletions.has(session.key) ? undefined : previousCatalog?.indexedByKey.get(session.key);
+      if (inputs && previous?.telemetrySig === inputs.signature) {
+        for (const path of inputs.paths) retainPaths.add(resolve(path));
+        telemetry.set(session.key, { signature: inputs.signature, previous });
+      } else {
+        dirty.push(session);
+        telemetry.set(session.key, { signature: inputs?.signature ?? null });
+      }
+    }
+    const parsed = await this.telemetryReader.scan(dirty, retainPaths);
+    for (const [key, data] of parsed) {
+      const entry = telemetry.get(key);
+      if (entry) entry.parsed = data;
+    }
+    return telemetry;
+  }
+
   /** Starts a scan unless one is running. A mutation during a scan makes it scan again. */
   private ensureScan(): Promise<void> {
     if (!this.scanPromise) {
@@ -1353,7 +1482,7 @@ export class SessionManager {
           const [liveEntries, agentsSnapshot, telemetry, profiles] = await Promise.all([
             Promise.all(roots.map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
             paseoAgentsSnapshot(this.home),
-            this.telemetryReader.scan([...result.sessions.values()]),
+            this.scanCatalogTelemetry(result.sessions.values()),
             readPaseoProviderProfiles(this.home),
           ]);
           const profileRootReals = await this.resolveProfileRootReals(profiles);
@@ -2043,7 +2172,7 @@ export class SessionManager {
     };
   }
 
-  /** Reads live session sets & Codex writer-lock sets once per unique root and Paseo agents once per batch. */
+  /** Reads Claude live sessions, Codex writer locks, and Paseo agents once per batch. */
   protected async loadLiveBatch(
     sessions: CatalogSession[],
     existingAgentsSnapshot?: PaseoAgentsSnapshot,
@@ -2058,7 +2187,9 @@ export class SessionManager {
     }
     const codexRoots = [...uniqueRoots.values()].filter((root) => root.provider === "codex");
     const [liveEntries, codexLockEntries, agentsSnapshot] = await Promise.all([
-      Promise.all([...uniqueRoots.values()].map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
+      Promise.all([...uniqueRoots.values()]
+        .filter((root) => root.provider === "claude")
+        .map(async (root) => [root.id, await liveSessionIds(root.real, root.provider, this.alive)] as const)),
       Promise.all(codexRoots.map(async (root) => [root.id, await codexLockSessionIds(root.real)] as const)),
       existingAgentsSnapshot ? Promise.resolve(existingAgentsSnapshot) : paseoAgentsSnapshot(this.home),
     ]);
@@ -2080,10 +2211,20 @@ export class SessionManager {
     liveByRoot?: Map<string, Set<string>>,
     agentsSnapshot?: PaseoAgentsSnapshot,
     codexLocksByRoot?: Map<string, Set<string> | null>,
-    options: { excludePaseoAgentIds?: ReadonlySet<string> | string } = {},
+    options: {
+      excludePaseoAgentIds?: ReadonlySet<string> | string;
+      isAntigravityLiveNow?: ReturnType<typeof createAntigravityLiveChecker>;
+    } = {},
   ): Promise<ReasonCode | null> {
-    const live = liveByRoot?.get(session.root.id) ?? (await liveSessionIds(session.root.real, session.provider, this.alive));
-    if (live.has(session.sessionId)) return "running";
+    let agyLive: "running" | "recent" | null = null;
+    if (session.provider === "antigravity") {
+      const checkLive = options.isAntigravityLiveNow ?? isAntigravitySessionLive;
+      agyLive = await checkLive(session.root.real, session.sessionId, this.now(), this.recentMs);
+      if (agyLive === "running") return "running";
+    } else if (session.provider === "claude") {
+      const live = liveByRoot?.get(session.root.id) ?? (await liveSessionIds(session.root.real, "claude", this.alive));
+      if (live.has(session.sessionId)) return "running";
+    }
     const snapshot = agentsSnapshot ?? (await paseoAgentsSnapshot(this.home));
     if (hasRunningPaseoAgentForSession(snapshot, session.sessionId, options.excludePaseoAgentIds)) {
       return "paseo_running";
@@ -2096,17 +2237,12 @@ export class SessionManager {
         if (lockMs > 0) return this.recentlyWritten(lockMs) ? "recent" : "running";
         if (await codexLockExists(session.root.real, session.sessionId)) return "running";
       }
-    } else if (session.provider === "antigravity") {
-      const presenceLockMs = await antigravityPresenceLockMtime(session.root.real, session.sessionId);
-      if (presenceLockMs > 0 && this.recentlyWritten(presenceLockMs)) return "recent";
     }
-    return null;
+    return agyLive;
   }
 
   /**
-   * Targeted O(1) commit-time liveness revalidation run inside `Trash.moveIn`'s `beforeCommit` hook
-   * immediately before staging for one session, protecting sessions that became active mid-batch
-   * without repeating full-directory or full-table scans.
+   * Rechecks liveness in `Trash.moveIn`'s `beforeCommit` hook for sessions that became active mid-batch.
    */
   private async revalidateLiveAtCommit(
     session: CatalogSession,
@@ -2116,6 +2252,10 @@ export class SessionManager {
       excludePaseoAgentIds?: ReadonlySet<string> | string;
       paseoLiveIndex?: PaseoLiveIndex;
       isClaudeSessionLiveNow?: (rootPath: string, sessionId: string, opts?: { bypassCache?: boolean }) => Promise<boolean>;
+      isAntigravityLiveNow?: ReturnType<typeof createAntigravityLiveChecker>;
+      planSignature?: Awaited<ReturnType<typeof antigravityPlanSignature>>;
+      checkMtimeByPath?: Map<string, (mtimeMs: number) => void>;
+      checkDeadline?: () => void;
     } = {},
   ): Promise<ReasonCode | null> {
     if (session.provider === "codex") {
@@ -2124,7 +2264,8 @@ export class SessionManager {
         return lockMs > 0 && this.recentlyWritten(lockMs) ? "recent" : "running";
       }
     } else if (session.provider === "antigravity") {
-      const agyLive = await isAntigravitySessionLive(session.root.real, session.sessionId, this.now(), this.recentMs);
+      const checkLive = options.isAntigravityLiveNow ?? isAntigravitySessionLive;
+      const agyLive = await checkLive(session.root.real, session.sessionId, this.now(), this.recentMs);
       if (agyLive) return agyLive;
     } else {
       const claudeLive = options.isClaudeSessionLiveNow
@@ -2149,13 +2290,27 @@ export class SessionManager {
     }
 
     if (!bypassRecentFileGuard && this.recentMs > 0) {
+      const planSignature = options.planSignature;
       for (const file of files) {
+        options.checkDeadline?.();
+        if (file.kind === "brain-dir" && file.absolute === session.sessionDir && planSignature && options.checkMtimeByPath) {
+          const current = await antigravityPlanSignature(session);
+          if (current && sameBigIntStat(current.dir, planSignature.dir) && sameBigIntStat(current.anchor, planSignature.anchor)) {
+            if (this.recentlyWritten(file.newestMs)) return "recent";
+            // The readability walk can check for writes to descendants without another tree walk.
+            options.checkMtimeByPath.set(file.absolute, (mtimeMs) => {
+              if (this.recentlyWritten(mtimeMs)) throw new OperationError("recent");
+            });
+            continue;
+          }
+        }
         try {
           const info = await lstat(file.absolute);
           if (info.isSymbolicLink()) continue;
-          const newestMs = info.isDirectory() ? (await treeSize(file.absolute)).newestMs : info.mtimeMs;
+          const newestMs = info.isDirectory() ? (await treeSize(file.absolute, options.checkDeadline)).newestMs : info.mtimeMs;
           if (this.recentlyWritten(newestMs)) return "recent";
-        } catch {
+        } catch (error) {
+          if (error instanceof CleanupTimeoutError) throw error;
           // Missing file is handled by Trash.moveIn.
         }
       }
@@ -2293,6 +2448,7 @@ export class SessionManager {
     const targetSessions = uniqueKeys.map((key) => catalog.sessions.get(key)).filter((s): s is CatalogSession => Boolean(s));
     const { liveByRoot, codexLocksByRoot, agentsSnapshot } = await this.loadLiveBatch(targetSessions);
     const planCtx = createPlanContext();
+    const isAntigravityLiveNow = createAntigravityLiveChecker();
 
     const items = await mapConcurrent(uniqueKeys, 16, async (key): Promise<PreviewItem> => {
       const session = catalog.sessions.get(key);
@@ -2316,7 +2472,7 @@ export class SessionManager {
       }
       const newest = Math.max(0, ...plan.files.map((file) => file.newestMs));
       const blocked =
-        (await this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot)) ??
+        (await this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot, { isAntigravityLiveNow })) ??
         (this.recentlyWritten(newest) ? "recent" : null);
       return {
         key,
@@ -2388,6 +2544,7 @@ export class SessionManager {
     }
     const { liveByRoot, codexLocksByRoot, agentsSnapshot } = liveBatchOutcome.value;
     const isClaudeSessionLiveNow = createClaudeLiveChecker(this.alive, this.now);
+    const isAntigravityLiveNow = createAntigravityLiveChecker();
 
     const planCtx = createPlanContext();
     const realpathCache = options.realpathCache ?? new Map<string, Promise<string>>();
@@ -2431,7 +2588,13 @@ export class SessionManager {
           try {
             if (session.embedded) throw new OperationError("managed_by_parent");
             const planOutcome = await this.awaitReadOnlyWithinDeadline(
-              this.beforePlanSession().then(() => planSession(session, catalog, planCtx)),
+              this.beforePlanSession().then(async () => {
+                const planSignature = this.recentMs > 0 && !options.skipRecentGuardKeys?.has(key)
+                  ? await antigravityPlanSignature(session)
+                  : null;
+                const plan = await planSession(session, catalog, planCtx);
+                return { plan, planSignature };
+              }),
               options.deadlineMs,
             );
             if (planOutcome.timedOut) {
@@ -2439,12 +2602,15 @@ export class SessionManager {
               results[index] = { id: key, ok: false, reason: "io_error", trashId: null };
               continue;
             }
-            const plan = planOutcome.value;
+            const { plan, planSignature } = planOutcome.value;
             if (plan.files.length === 0) throw new OperationError("not_found");
             if (fingerprint !== null && plan.fingerprint !== fingerprint) throw new OperationError("changed");
             const blockedOutcome = await this.awaitReadOnlyWithinDeadline(
               this.beforeBlockedNow().then(() =>
-                this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot, options),
+                this.blockedNow(session, liveByRoot, agentsSnapshot, codexLocksByRoot, {
+                  excludePaseoAgentIds: options.excludePaseoAgentIds,
+                  isAntigravityLiveNow,
+                }),
               ),
               options.deadlineMs,
             );
@@ -2473,6 +2639,10 @@ export class SessionManager {
                 plan.files.some((file) => file.kind === "session-dir" && file.absolute === session.sessionDir),
             );
             const summary = catalog.indexedByKey.get(key)?.summary;
+            const checkMtimeByPath = new Map<string, (mtimeMs: number) => void>();
+            const checkDeadline = options.deadlineMs === undefined ? undefined : () => {
+              if (this.isDeadlineExpired(options.deadlineMs)) throw new CleanupTimeoutError();
+            };
             const moved = await this.trash.moveIn(
               {
                 key,
@@ -2498,6 +2668,10 @@ export class SessionManager {
                   excludePaseoAgentIds: options.excludePaseoAgentIds,
                   paseoLiveIndex,
                   isClaudeSessionLiveNow,
+                  isAntigravityLiveNow,
+                  planSignature,
+                  checkMtimeByPath,
+                  checkDeadline,
                 });
                 if (liveAtCommit) {
                   throw new OperationError(liveAtCommit);
@@ -2516,7 +2690,7 @@ export class SessionManager {
                     throw new OperationError(lockMs > 0 && this.recentlyWritten(lockMs) ? "recent" : "running");
                   }
                 } else if (session.provider === "antigravity") {
-                  const agyLive = await isAntigravitySessionLive(
+                  const agyLive = await isAntigravityLiveNow(
                     session.root.real,
                     session.sessionId,
                     this.now(),
@@ -2595,7 +2769,7 @@ export class SessionManager {
                     await verifyClaudeSubagentsAtClaim(session, options.expectedKeySet, realpathCache);
                   }
                 } else if (session.provider === "antigravity" && fileIndex === 0) {
-                  const agyLive = await isAntigravitySessionLive(
+                  const agyLive = await isAntigravityLiveNow(
                     session.root.real,
                     session.sessionId,
                     this.now(),
@@ -2628,22 +2802,19 @@ export class SessionManager {
                   await verifyClaudeSubagentsAtClaim(session, options.expectedKeySet, realpathCache, claimedPath);
                 }
               },
-              options.deadlineMs !== undefined
-                ? {
-                    checkDeadline: () => {
-                      if (this.isDeadlineExpired(options.deadlineMs)) {
-                        throw new CleanupTimeoutError();
-                      }
-                    },
-                    boundReadOnly: async <T>(promise: Promise<T>): Promise<T> => {
+              {
+                checkMtimeByPath,
+                checkDeadline,
+                boundReadOnly: checkDeadline
+                  ? async <T>(promise: Promise<T>): Promise<T> => {
                       const outcome = await this.awaitReadOnlyWithinDeadline(promise, options.deadlineMs);
                       if (outcome.timedOut) {
                         throw new CleanupTimeoutError();
                       }
                       return outcome.value;
-                    },
-                  }
-                : undefined,
+                    }
+                  : undefined,
+              },
             );
             removeFromCatalogMaps(key, session);
             if (movesClaudeSessionDir && moved.complete && session.claudeSubagentKeys) {

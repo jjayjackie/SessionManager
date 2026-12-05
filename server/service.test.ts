@@ -13,6 +13,7 @@ import type { PlannedFile } from "./artifacts";
 import {
   codexLockExists,
   codexLockSessionIds,
+  createAntigravityLiveChecker,
   createClaudeLiveChecker,
   createPaseoLiveIndex,
   isAntigravitySessionLive,
@@ -6910,16 +6911,27 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
         await orphanRecHost.cleanup();
       }
 
-      // 33. R11-HIGH #1: WAL-header `conversation_summaries.db` without `-shm` MUST fail closed as `"running"`
-      //     during deletion (`allowImmutableFallback: false`) without creating `-shm` on disk, while default
-      //     read-only scanner queries (`allowImmutableFallback: true`) continue reading cleanly!
+      // 33. Cleanly closed WAL-header `conversation_summaries.db` (no `-wal`/`-shm`) succeeds under
+      //     `allowImmutableFallback: false` without creating sidecars so idle AGY sessions delete cleanly,
+      //     while uncheckpointed `-wal` without `-shm`, symlinked sidecar, orphan `-shm`, and live WAL
+      //     `RUNNING` rows still fail closed as `"running"`!
       const walHost = await makeHost("cascade-r11-agy-wal-no-shm");
       try {
-        const walSid = await writeFullAntigravitySession(walHost, {
+        const walIdleSid = await writeFullAntigravitySession(walHost, {
           cwd: "/work/app",
-          title: "WAL-header without shm session",
+          title: "Clean closed WAL idle session",
         });
-        await age(join(walHost.antigravity, "presence", `${walSid}.lock`), 120_000);
+        const walDirectSid = await writeFullAntigravitySession(walHost, {
+          cwd: "/work/app",
+          title: "Clean closed WAL direct delete",
+        });
+        const walBlockedSid = await writeFullAntigravitySession(walHost, {
+          cwd: "/work/app",
+          title: "Uncheckpointed WAL without shm session",
+        });
+        for (const sid of [walIdleSid, walDirectSid, walBlockedSid]) {
+          await age(join(walHost.antigravity, "presence", `${sid}.lock`), 120_000);
+        }
         const walDbPath = join(walHost.antigravity, "conversation_summaries.db");
         const walDb = new DatabaseSync(walDbPath);
         walDb.exec("PRAGMA journal_mode = WAL;");
@@ -6930,33 +6942,86 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
         await rm(`${walDbPath}-shm`, { force: true });
         await rm(`${walDbPath}-wal`, { force: true });
 
-        // Locking-aware read without immutable fallback fails closed AND never creates `-shm`!
-        const strictRes = await querySqliteReadOnlyResult(
+        // Cleanly checkpointed WAL DB without sidecars succeeds under strict read AND creates neither `-wal` nor `-shm`.
+        const cleanStrictRes = await querySqliteReadOnlyResult(
           walDbPath,
           "SELECT status FROM conversation_summaries LIMIT 1",
           undefined,
           { allowImmutableFallback: false },
         );
-        assert.equal(strictRes.rows, null);
-        assert.equal(strictRes.failed, true);
+        assert.equal(cleanStrictRes.failed, false);
+        assert.deepEqual(cleanStrictRes.rows, []);
+        assert.equal(await exists(`${walDbPath}-wal`), false);
         assert.equal(await exists(`${walDbPath}-shm`), false);
+        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walIdleSid), null);
 
-        // Antigravity deletion guard fails closed as `"running"` and blocks deletion!
-        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walSid), "running");
-        const walMgr = manager(walHost, { recentMs: 60_000 });
-        const walDelOut = await walMgr.deleteSessionTreesBatch([
-          { provider: "antigravity", sessionId: walSid, cwd: "/work/app" },
+        const walMgr = manager(walHost, { recentMs: 60_000, now: () => Date.now() + 120_000 });
+        const walListed = await walMgr.list(query({ provider: "antigravity" }));
+        const directKey = walListed.items.find((item) => item.sessionId === walDirectSid)?.key;
+        assert.ok(directKey);
+        const directPrev = await walMgr.previewDelete([directKey]);
+        assert.equal(directPrev.deletable, 1);
+        const directDel = await walMgr.deleteSessions([{ key: directKey, fingerprint: directPrev.items[0].fingerprint }]);
+        assert.equal(directDel.results[0].ok, true);
+        assert.equal(await exists(join(walHost.antigravity, "conversations", `${walDirectSid}.db`)), false);
+
+        const cleanTreeDel = await walMgr.deleteSessionTreesBatch([
+          { provider: "antigravity", sessionId: walIdleSid, cwd: "/work/app" },
         ]);
-        assert.equal(walDelOut.results[0].blockedCount, 1);
-        assert.equal(walDelOut.results[0].deletedCount, 0);
-        assert.equal(await exists(join(walHost.antigravity, "conversations", `${walSid}.db`)), true);
+        assert.equal(cleanTreeDel.results[0].deletedCount, 1);
+        assert.equal(cleanTreeDel.results[0].blockedCount, 0);
+        assert.equal(await exists(`${walDbPath}-wal`), false);
         assert.equal(await exists(`${walDbPath}-shm`), false);
 
-        // Default read-only query (`allowImmutableFallback: true`) still succeeds without creating `-shm`!
+        // Present `-wal` without `-shm` fails closed as `"running"` without creating `-shm`,
+        // while default read-only query (`allowImmutableFallback: true`) still reads cleanly!
+        await writeFile(`${walDbPath}-wal`, "uncheckpointed-wal-placeholder");
+        const strictWalOnly = await querySqliteReadOnlyResult(
+          walDbPath,
+          "SELECT status FROM conversation_summaries LIMIT 1",
+          undefined,
+          { allowImmutableFallback: false },
+        );
+        assert.equal(strictWalOnly.rows, null);
+        assert.equal(strictWalOnly.failed, true);
+        assert.equal(await exists(`${walDbPath}-shm`), false);
+        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walBlockedSid), "running");
+        const blockedDel = await walMgr.deleteSessionTreesBatch([
+          { provider: "antigravity", sessionId: walBlockedSid, cwd: "/work/app" },
+        ]);
+        assert.equal(blockedDel.results[0].blockedCount, 1);
+        assert.equal(blockedDel.results[0].deletedCount, 0);
+        assert.equal(await exists(join(walHost.antigravity, "conversations", `${walBlockedSid}.db`)), true);
+        assert.equal(await exists(`${walDbPath}-shm`), false);
+
         const defaultRes = await querySqliteReadOnlyResult(walDbPath, "SELECT status FROM conversation_summaries LIMIT 1");
         assert.equal(defaultRes.failed, false);
         assert.deepEqual(defaultRes.rows, []);
         assert.equal(await exists(`${walDbPath}-shm`), false);
+
+        // Symlinked `-wal` and orphan `-shm` (without `-wal`) both fail closed without creating sidecars.
+        await rm(`${walDbPath}-wal`, { force: true });
+        const dummyWalTarget = join(walHost.base, "wal-symlink-target");
+        await writeFile(dummyWalTarget, "x");
+        await symlink(dummyWalTarget, `${walDbPath}-wal`);
+        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walBlockedSid), "running");
+        await rm(`${walDbPath}-wal`, { force: true });
+        await writeFile(`${walDbPath}-shm`, "orphan-shm");
+        assert.equal(await isAntigravitySessionLive(walHost.antigravity, walBlockedSid), "running");
+        assert.equal(await exists(`${walDbPath}-wal`), false);
+        await rm(`${walDbPath}-shm`, { force: true });
+
+        // Live WAL writer holding `-wal` + `-shm` with an uncheckpointed RUNNING row blocks via locking-aware read.
+        const liveWriter = new DatabaseSync(walDbPath);
+        try {
+          liveWriter.exec("PRAGMA wal_autocheckpoint = 0;");
+          liveWriter
+            .prepare("INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, last_modified_time) VALUES (?, ?, ?, ?)")
+            .run(walBlockedSid, "CASCADE_RUN_STATUS_RUNNING", 1, new Date().toISOString());
+          assert.equal(await isAntigravitySessionLive(walHost.antigravity, walBlockedSid), "running");
+        } finally {
+          liveWriter.close();
+        }
       } finally {
         await walHost.cleanup();
       }
@@ -7003,6 +7068,113 @@ describe("Cascade delete session trees for archived Paseo agents", () => {
         releaseSlowReadability();
         await slowReadHost.cleanup();
       }
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("caches closed-WAL AGY summaries per batch, renames same-volume subdirs safely, catches late brain-dir descendant writes, and reuses unchanged catalog telemetry", async () => {
+    const host = await makeHost("agy-wal-perf-reg");
+    try {
+      // 1. Batch AGY live checker invalidates on summary DB updates, per-session -wal, and never caches errors.
+      const sid = await writeFullAntigravitySession(host, { cwd: "/work/app", title: "Batch checker session" });
+      await age(join(host.antigravity, "presence", `${sid}.lock`), 120_000);
+      const dbPath = join(host.antigravity, "conversation_summaries.db");
+      const initDb = new DatabaseSync(dbPath);
+      initDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, last_modified_time TEXT)");
+      initDb.close();
+      await rm(`${dbPath}-wal`, { force: true });
+      await rm(`${dbPath}-shm`, { force: true });
+
+      const checker = createAntigravityLiveChecker();
+      const nowMs = Date.now();
+      assert.equal(await checker(host.antigravity, sid, nowMs, 60_000), null);
+      const convWal = join(host.antigravity, "conversations", `${sid}.db-wal`);
+      await writeFile(convWal, "active");
+      assert.equal(await checker(host.antigravity, sid, nowMs, 60_000), "running");
+      await rm(convWal, { force: true });
+      await writeFile(`${dbPath}-wal`, "uncheckpointed");
+      assert.equal(await checker(host.antigravity, sid, nowMs, 60_000), "running");
+      await rm(`${dbPath}-wal`, { force: true });
+      assert.equal(await checker(host.antigravity, sid, nowMs, 60_000), null);
+      const updDb = new DatabaseSync(dbPath);
+      updDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)").run(sid, "CASCADE_RUN_STATUS_RUNNING", 1, new Date(nowMs).toISOString());
+      updDb.close();
+      await rm(`${dbPath}-wal`, { force: true });
+      await rm(`${dbPath}-shm`, { force: true });
+      assert.equal(await checker(host.antigravity, sid, nowMs, 60_000), "running");
+      const resetDb = new DatabaseSync(dbPath);
+      resetDb.prepare("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?").run(sid);
+      resetDb.close();
+      await rm(`${dbPath}-wal`, { force: true });
+      await rm(`${dbPath}-shm`, { force: true });
+
+      // 2. Late descendant mtime update inside AGY brain-dir (while brain root & anchor stay unchanged) blocks as "recent".
+      const deepDir = join(host.antigravity, "brain", sid, "scratch", "nested");
+      const deepFile = join(deepDir, "note.txt");
+      await writeFileDeep(deepFile, "old");
+      const lateClock = Date.now() + 120_000;
+      class LateBrainWriteManager extends SessionManager {
+        touched = false;
+        protected override async beforeBlockedNow(): Promise<void> {
+          if (!this.touched) {
+            this.touched = true;
+            await writeFile(deepFile, "fresh");
+            await age(deepFile, -120);
+          }
+        }
+      }
+      const lateMgr = new LateBrainWriteManager({
+        roots: async () => host.roots,
+        trash: new Trash(host.trash),
+        paseoHome: host.paseo,
+        alive: () => false,
+        recentMs: 60_000,
+        now: () => lateClock,
+      });
+      const listed = await lateMgr.list(query({ provider: "antigravity" }));
+      const key = listed.items[0].key;
+      const prev = await lateMgr.previewDelete([key]);
+      assert.equal(prev.deletable, 1);
+      const del = await lateMgr.deleteSessions([{ key, fingerprint: prev.items[0].fingerprint }]);
+      assert.equal(del.results[0].ok, false);
+      assert.equal(del.results[0].reason, "recent");
+      assert.equal((await lateMgr.listTrash()).entries.length, 0);
+
+      // 3. Same-volume movePath renames nested subdirectories intact.
+      const srcDir = join(host.base, "rename-src");
+      const dstDir = join(host.base, "rename-dst");
+      await writeFileDeep(join(srcDir, "sub", "deep", "item.txt"), "payload");
+      await writeFileDeep(join(srcDir, "top.txt"), "top");
+      await movePath(srcDir, dstDir);
+      assert.equal(await exists(srcDir), false);
+      assert.equal(await readFile(join(dstDir, "sub", "deep", "item.txt"), "utf8"), "payload");
+      assert.equal(await readFile(join(dstDir, "top.txt"), "utf8"), "top");
+
+      // 4. Warm catalog refresh skips re-parsing unchanged session telemetry and re-parses only modified sessions.
+      const c1 = await writeFullSession(host, PROJECT, randomUUID(), "Telemetry keep 1");
+      const c2 = await writeFullSession(host, PROJECT, randomUUID(), "Telemetry keep 2");
+      for (const cid of [c1, c2]) {
+        await appendFile(
+          join(host.claude, "projects", PROJECT, `${cid}.jsonl`),
+          `${JSON.stringify(assistant(cid, "done", { requestId: `req-${cid}`, message: { role: "assistant", id: `msg-${cid}`, model: "claude-opus-5-5", content: [{ type: "text", text: "done" }], usage: { input_tokens: 10, output_tokens: 5 } } }))}\n`,
+        );
+      }
+      const reuseMgr = manager(host, { recentMs: 60_000 });
+      const reader = (reuseMgr as unknown as { telemetryReader: { scan(sessions: readonly CatalogSession[], retain?: ReadonlySet<string>): Promise<Map<string, unknown>> } }).telemetryReader;
+      const scannedCounts: number[] = [];
+      const origScan = reader.scan.bind(reader);
+      reader.scan = (sessions, retain) => {
+        scannedCounts.push(sessions.length);
+        return origScan(sessions, retain);
+      };
+      await reuseMgr.list(query({ refresh: true }));
+      assert.ok((scannedCounts.at(-1) ?? 0) >= 3);
+      await reuseMgr.previewSessionTreesForAgents([{ agentId: "a1", provider: "claude", sessionId: c1, cwd: "/work/app" }]);
+      assert.equal(scannedCounts.at(-1), 0, "unchanged sessions reuse prior catalog telemetry");
+      await appendFile(join(host.claude, "projects", PROJECT, `${c2}.jsonl`), `${JSON.stringify(user(c2, "follow up"))}\n`);
+      await reuseMgr.previewSessionTreesForAgents([{ agentId: "a2", provider: "claude", sessionId: c2, cwd: "/work/app" }]);
+      assert.equal(scannedCounts.at(-1), 1, "only the modified session is re-parsed");
     } finally {
       await host.cleanup();
     }

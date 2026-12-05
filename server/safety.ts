@@ -1,3 +1,4 @@
+import type { BigIntStats, Dirent } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProviderId } from "../shared/schema";
@@ -59,6 +60,36 @@ export async function mapConcurrent<T, R>(
   });
   await Promise.all(workers);
   return results;
+}
+
+export function sameBigIntStat(a: BigIntStats, b: BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+/** Visits one level at a time with at most 24 filesystem operations in flight per walk. */
+export async function walkTree(
+  root: string,
+  visit: (path: string, depth: number) => Promise<Dirent[] | undefined>,
+): Promise<void> {
+  let paths = [root];
+  for (let depth = 0; paths.length > 0; depth += 1) {
+    const children: string[] = [];
+    let failed = false;
+    await mapConcurrent(paths, 24, async (path) => {
+      if (failed) return;
+      try {
+        const entries = await visit(path, depth);
+        if (entries) {
+          for (const entry of entries) children.push(join(path, entry.name));
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    });
+    paths = children;
+  }
 }
 
 function cachedRealpath(target: string, cache?: Map<string, Promise<string>>): Promise<string> {
@@ -219,22 +250,31 @@ export async function assertSafeSkillDir(dirPath: string, allowedSkillsRoot: str
   return resolved;
 }
 
+export const TREE_SIZE_MAX_DIR_DEPTH = 32;
+
 /** Total size of a file or directory tree, never following symbolic links. */
-export async function treeSize(path: string, depth = 0): Promise<{ bytes: number; files: number; newestMs: number }> {
-  const info = await lstat(path);
-  if (!info.isDirectory() || depth > 32) return { bytes: info.isSymbolicLink() ? 0 : info.size, files: 1, newestMs: info.mtimeMs };
+export async function treeSize(path: string, checkDeadline?: () => void): Promise<{ bytes: number; files: number; newestMs: number }> {
   let bytes = 0;
   let files = 0;
-  let newestMs = info.mtimeMs;
-  for (const entry of await readdir(path, { withFileTypes: true })) {
+  let newestMs = -Infinity;
+  await walkTree(path, async (child, depth) => {
+    checkDeadline?.();
+    let entries: Dirent[] | undefined;
     try {
-      const child = await treeSize(join(path, entry.name), depth + 1);
-      bytes += child.bytes;
-      files += child.files;
-      newestMs = Math.max(newestMs, child.newestMs);
-    } catch {
-      // A file vanished while measuring; the size is informational.
+      const info = await lstat(child);
+      if (info.isDirectory() && depth <= TREE_SIZE_MAX_DIR_DEPTH) {
+        entries = await readdir(child, { withFileTypes: true });
+      } else {
+        bytes += info.isSymbolicLink() ? 0 : info.size;
+        files += 1;
+      }
+      newestMs = Math.max(newestMs, info.mtimeMs);
+    } catch (error) {
+      if (depth === 0) throw error;
+      // A child may vanish while measuring.
     }
-  }
+    checkDeadline?.();
+    return entries;
+  });
   return { bytes, files, newestMs };
 }

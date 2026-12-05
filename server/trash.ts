@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, type Dirent, type Stats } from "node:fs";
 import {
   access,
   link,
@@ -22,7 +22,17 @@ import { z } from "zod";
 import { FileKindSchema, ProviderSchema, TRASH_ID, type ProviderId, type ReasonCode, type TrashEntry } from "../shared/schema";
 import type { PlannedFile } from "./artifacts";
 import type { AgentRoot } from "./roots";
-import { assertContained, assertRestorable, mapConcurrent, resolveRelative, toRelative, treeSize, UnsafePathError } from "./safety";
+import {
+  assertContained,
+  assertRestorable,
+  mapConcurrent,
+  resolveRelative,
+  toRelative,
+  TREE_SIZE_MAX_DIR_DEPTH,
+  treeSize,
+  UnsafePathError,
+  walkTree,
+} from "./safety";
 import { restoreToAntigravityIndex, restoreToCodexIndex, restoreToIndex, type BatchIndexSession } from "./sessions-index";
 
 /**
@@ -654,6 +664,37 @@ async function cleanupCreatedTargetNodesBottomUp(nodes: readonly CopiedNode[]): 
   }
 }
 
+async function renameDirectoryToReservedName(source: string, target: string): Promise<boolean> {
+  try {
+    // Reserve the name atomically so an existing empty directory is a conflict too.
+    await mkdir(target, { mode: 0o700 });
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") throw new OperationError("conflict", `Target exists: ${target}`);
+    throw error;
+  }
+  const reserved = await lstat(target);
+  if (!reserved.isDirectory()) throw new OperationError("conflict", `Target changed: ${target}`);
+  try {
+    await rename(source, target);
+    return true;
+  } catch (error) {
+    const code = errorCode(error);
+    const current = await lstat(target).catch(() => null);
+    let released = false;
+    if (current?.isDirectory() && current.dev === reserved.dev && current.ino === reserved.ino) {
+      // rmdir leaves any concurrently added contents in place.
+      released = await rmdir(target).then(() => true, () => false);
+    }
+    if (released && (code === "EXDEV" || code === "EPERM" || (process.platform === "win32" && code === "EEXIST"))) {
+      return false;
+    }
+    if (!released || code === "ENOTEMPTY" || code === "EEXIST") {
+      throw new OperationError("conflict", `Target changed: ${target}`);
+    }
+    throw error;
+  }
+}
+
 async function moveClaimedDirNoOverwrite(
   claimedSource: string,
   originalSource: string,
@@ -704,30 +745,46 @@ async function moveClaimedDirNoOverwrite(
     if (cleanupErr) throw new MoveCleanupError(cleanupErr, true);
     return;
   }
-  let entries: string[];
+  let entries: Dirent[];
   try {
-    entries = await readdir(claimedSource);
+    entries = await readdir(claimedSource, { withFileTypes: true });
   } catch (err) {
     await rmdir(target).catch(() => undefined);
     throw await rollbackClaimError(claimedSource, originalSource, claimedInfo, err);
   }
-  const movedChildren: string[] = [];
+  const movedChildren: { name: string; renamedDir?: Stats }[] = [];
   const childCleanupErrors: unknown[] = [];
-  for (const name of entries) {
+  for (const entry of entries) {
+    const { name } = entry;
     try {
-      // Move children via atomic no-overwrite `movePath` (claims child, verifies target with O_NOFOLLOW, removes claim).
-      await movePath(join(claimedSource, name), join(target, name));
-      movedChildren.push(name);
+      const from = join(claimedSource, name);
+      const to = join(target, name);
+      const childInfo = entry.isDirectory() ? await lstat(from) : null;
+      if (childInfo?.isDirectory() && await renameDirectoryToReservedName(from, to)) {
+        movedChildren.push({ name, renamedDir: childInfo });
+      } else {
+        await movePath(from, to);
+        movedChildren.push({ name });
+      }
     } catch (childErr) {
       if (childErr instanceof MoveCleanupError && childErr.payloadComplete) {
         childCleanupErrors.push(childErr.causeError);
         continue;
       }
-      // Roll back cleanly moved children into `claimedSource` using atomic no-overwrite `movePath`.
       let rollbackOk = childCleanupErrors.length === 0 && !(childErr instanceof MoveCleanupError && !childErr.payloadComplete);
-      for (const prev of movedChildren.reverse()) {
+      for (const { name: previous, renamedDir } of movedChildren.reverse()) {
         try {
-          await movePath(join(target, prev), join(claimedSource, prev));
+          const from = join(target, previous);
+          const to = join(claimedSource, previous);
+          if (renamedDir) {
+            const current = await lstat(from);
+            if (!current.isDirectory() || current.dev !== renamedDir.dev || current.ino !== renamedDir.ino) {
+              rollbackOk = false;
+              continue;
+            }
+            if (await renameDirectoryToReservedName(from, to)) continue;
+          }
+          await movePath(from, to);
         } catch {
           rollbackOk = false;
         }
@@ -736,16 +793,23 @@ async function moveClaimedDirNoOverwrite(
         const cause = childErr instanceof MoveCleanupError ? childErr.causeError : childErr;
         throw new MoveCleanupError(cause, false);
       }
-      // Non-recursive rmdir preserves any file created concurrently in `target` after mkdir(target).
-      await rmdir(target).catch(() => undefined);
+      // Preserve a nonempty target through Trash.moveIn's rollback as well.
+      const removedTarget = await rmdir(target).then(() => true, (error) => errorCode(error) === "ENOENT");
       const restoredClaim = await restoreClaimedToSource(claimedSource, originalSource, claimedInfo).catch(() => false);
-      if (!restoredClaim) throw new MoveCleanupError(childErr, false);
+      if (!restoredClaim || !removedTarget) throw new MoveCleanupError(childErr, false);
       throw childErr;
     }
   }
   try {
     if (!(await lstat(target)).isDirectory()) {
       throw new MoveCleanupError(new OperationError("conflict", `Target is no longer a directory: ${target}`), false);
+    }
+    for (const { name, renamedDir } of movedChildren) {
+      if (!renamedDir) continue;
+      const current = await lstat(join(target, name));
+      if (!current.isDirectory() || current.dev !== renamedDir.dev || current.ino !== renamedDir.ino) {
+        throw new MoveCleanupError(new OperationError("conflict", `Published directory changed: ${join(target, name)}`), false);
+      }
     }
   } catch (err) {
     if (err instanceof MoveCleanupError) throw err;
@@ -1066,51 +1130,51 @@ async function publishRetainedClaimNoOverwrite(
 export interface PayloadReadabilityGuard {
   checkDeadline?: () => void;
   boundReadOnly?: <T>(promise: Promise<T>) => Promise<T>;
+  checkMtimeByPath?: ReadonlyMap<string, (mtimeMs: number) => void>;
 }
 
 async function assertPayloadReadableNoFollow(
   absPath: string,
-  depth = 0,
   checkDeadline?: () => void,
+  checkMtime?: (mtimeMs: number) => void,
 ): Promise<void> {
-  checkDeadline?.();
-  if (depth > 16) return;
-  let info: Stats;
-  try {
-    info = await lstat(absPath);
-  } catch (err) {
-    if (errorCode(err) === "ENOENT") return;
-    throw new OperationError("io_error", `Unreadable payload path: ${absPath}`);
-  }
-  checkDeadline?.();
-  if (info.isSymbolicLink()) return;
-  if (info.isFile()) {
+  const readabilityDepth = 16;
+  const lastDirectoryDepth = checkMtime ? TREE_SIZE_MAX_DIR_DEPTH : readabilityDepth;
+  await walkTree(absPath, async (path, depth) => {
+    checkDeadline?.();
+    const checkAccess = depth <= readabilityDepth;
+    let info: Stats;
     try {
-      await access(absPath, fsConstants.R_OK);
-    } catch {
-      throw new OperationError("io_error", `Unreadable payload file: ${absPath}`);
+      info = await lstat(path);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || !checkAccess) return;
+      throw new OperationError("io_error", `Unreadable payload path: ${path}`);
     }
     checkDeadline?.();
-    return;
-  }
-  if (info.isDirectory()) {
-    try {
-      await access(absPath, fsConstants.R_OK | fsConstants.X_OK);
-    } catch {
-      throw new OperationError("io_error", `Unreadable payload directory: ${absPath}`);
-    }
-    checkDeadline?.();
-    let children: string[];
-    try {
-      children = await readdir(absPath);
-    } catch {
-      throw new OperationError("io_error", `Unreadable payload directory: ${absPath}`);
-    }
-    for (const name of children) {
+    if (checkAccess && (info.isFile() || info.isDirectory())) {
+      const unreadable = `Unreadable payload ${info.isDirectory() ? "directory" : "file"}: ${path}`;
+      if ((info.mode & 0o777) === 0) throw new OperationError("io_error", unreadable);
+      try {
+        await access(path, info.isDirectory() ? fsConstants.R_OK | fsConstants.X_OK : fsConstants.R_OK);
+      } catch {
+        throw new OperationError("io_error", unreadable);
+      }
       checkDeadline?.();
-      await assertPayloadReadableNoFollow(join(absPath, name), depth + 1, checkDeadline);
     }
-  }
+    checkMtime?.(info.mtimeMs);
+    if (info.isDirectory() && depth <= lastDirectoryDepth) {
+      let entries;
+      try {
+        entries = await readdir(path, { withFileTypes: true });
+      } catch {
+        if (!checkAccess) return;
+        throw new OperationError("io_error", `Unreadable payload directory: ${path}`);
+      }
+      checkDeadline?.();
+      if (!checkMtime && depth === readabilityDepth) return;
+      return entries;
+    }
+  });
 }
 
 export async function movePath(
@@ -1360,8 +1424,8 @@ export class Trash {
     await movePath(source, target);
   }
 
-  protected async checkPayloadReadable(absPath: string, checkDeadline?: () => void): Promise<void> {
-    await assertPayloadReadableNoFollow(absPath, 0, checkDeadline);
+  protected async checkPayloadReadable(absPath: string, checkDeadline?: () => void, checkMtime?: (mtimeMs: number) => void): Promise<void> {
+    await assertPayloadReadableNoFollow(absPath, checkDeadline, checkMtime);
   }
 
   async readManifest(trashId: string): Promise<Manifest> {
@@ -1428,7 +1492,11 @@ export class Trash {
       const readabilityPass = (async () => {
         for (const file of files) {
           readabilityGuard?.checkDeadline?.();
-          await this.checkPayloadReadable(file.absolute, readabilityGuard?.checkDeadline);
+          await this.checkPayloadReadable(
+            file.absolute,
+            readabilityGuard?.checkDeadline,
+            readabilityGuard?.checkMtimeByPath?.get(file.absolute),
+          );
         }
       })();
       await (readabilityGuard?.boundReadOnly ? readabilityGuard.boundReadOnly(readabilityPass) : readabilityPass);

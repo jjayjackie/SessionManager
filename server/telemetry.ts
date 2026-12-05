@@ -2500,8 +2500,8 @@ export class TelemetryReader {
     }
   }
 
-  async scan(sessions: readonly CatalogSession[]): Promise<Map<string, ParsedTelemetry>> {
-    const seen = new Set<string>();
+  async scan(sessions: readonly CatalogSession[], retainPaths?: ReadonlySet<string>): Promise<Map<string, ParsedTelemetry>> {
+    const seen = new Set(retainPaths);
     const paths = new Map<string, Promise<string>>();
     const results = new Map<string, ParsedTelemetry>();
     await mapConcurrent(sessions, 8, async (session) => {
