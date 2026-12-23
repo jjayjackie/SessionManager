@@ -1,7 +1,7 @@
 {
   "name": "session-manager",
   "private": true,
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Paseo plugin that manages native Claude Code, Codex, and Antigravity sessions, usage analytics, live /context & /status telemetry, and Skills, MCP servers, and agent plugins on each host.",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json",
@@ -13,9 +13,9 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",
-    "@getpaseo/client": "0.16.0",
-    "@getpaseo/plugin": "0.16.0",
-    "@getpaseo/protocol": "0.16.0",
+    "@getpaseo/client": "0.22.4",
+    "@getpaseo/plugin": "0.22.4",
+    "@getpaseo/protocol": "0.22.4",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",

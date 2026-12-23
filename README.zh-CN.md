@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/jjayjackie/SessionManager/actions/workflows/ci.yml/badge.svg)](https://github.com/jjayjackie/SessionManager/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/SessionManager)](https://github.com/jjayjackie/SessionManager/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A50.16.0-6e7bff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A50.22.4-6e7bff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 <picture>
@@ -93,7 +93,7 @@
 
 ## 安装
 
-需要 Paseo **0.16.0+**，并在 **设置 → 插件** 中打开 **启用插件**。在每台需要管理的主机上安装：
+需要 Paseo **0.22.4+**，并在 **设置 → 插件** 中打开 **启用插件**。在每台需要管理的主机上安装：
 
 ```bash
 paseo plugin add git:jjayjackie/SessionManager
@@ -106,11 +106,11 @@ paseo --host <地址> plugin add git:jjayjackie/SessionManager   # 远程主机
 <summary>改用 Release 压缩包安装</summary>
 
 ```bash
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.1/SHA256SUMS.txt && \
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.1/session-manager-0.5.1.tar.gz && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.2/SHA256SUMS.txt && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.2/session-manager-0.5.2.tar.gz && \
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing && \
 mkdir -p ~/paseo-plugins && \
-tar -xzf session-manager-0.5.1.tar.gz -C ~/paseo-plugins && \
+tar -xzf session-manager-0.5.2.tar.gz -C ~/paseo-plugins && \
 paseo plugin install ~/paseo-plugins/session-manager && \
 paseo plugin ls   # 状态应为 running
 ```

@@ -297,41 +297,6 @@ export function webLiquidGlassFabStyle(opts: {
   } as unknown as ViewStyle;
 }
 
-/**
- * True when CSS `position: "sticky"` can pin a floating bottom-right expand FAB inside Paseo's
- * outer scrollable popover container (Web/Desktop). On native mobile where `position: "sticky"`
- * is unavailable, popovers pin the liquid-glass `+` button in the top header bar so it remains
- * reachable in one tap without scrolling to the bottom of long content.
- */
-export const supportsStickyFloatingFab = Platform.OS === "web";
-
-/**
- * Keeps the circular floating expand FAB pinned at the bottom-right corner of Paseo's single
- * scrollable popover viewport on Web/Desktop without introducing an inner ScrollView, and uses
- * absolute bottom-right positioning on native mobile.
- */
-export function webStickyFabContainerStyle(): ViewStyle {
-  if (Platform.OS !== "web") {
-    return {
-      position: "absolute",
-      right: 12,
-      bottom: 12,
-      zIndex: 20,
-      pointerEvents: "box-none",
-    };
-  }
-  return {
-    position: "sticky",
-    bottom: 12,
-    alignSelf: "flex-end",
-    marginRight: 12,
-    marginTop: -50,
-    marginBottom: 12,
-    zIndex: 20,
-    pointerEvents: "box-none",
-  } as unknown as ViewStyle;
-}
-
 /** Adds a native browser hover tooltip on Web/Desktop while staying a no-op on native mobile. */
 export function webTitleProps(title: string): Partial<PressableProps> {
   if (Platform.OS !== "web" || !title) return {};

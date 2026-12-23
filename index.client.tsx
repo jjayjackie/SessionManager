@@ -32,10 +32,10 @@ function SidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 export default function contribute(client: PluginClientContext) {
   const agentWidgets = attachAgentWidgets(client, {
     openContextSidebar(workspaceId, agentId) {
-      client.openPanel(AGENT_PANEL_ID, { workspaceId, agentId, location: "explorer" });
+      client.workspaceLayout(workspaceId).open({ panelId: AGENT_PANEL_ID, params: { agentId } }, { placement: { type: "explorer" } });
     },
     openSwarmSidebar(workspaceId, agentId) {
-      client.openPanel(AGENT_SWARM_PANEL_ID, { workspaceId, agentId, location: "explorer" });
+      client.workspaceLayout(workspaceId).open({ panelId: AGENT_SWARM_PANEL_ID, params: { agentId } }, { placement: { type: "explorer" } });
     },
     openScreen(params) {
       client.openScreen({ screenId: SCREEN, params });
@@ -45,7 +45,16 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const actions = [
+    client.addAction({ id: "open-session-manager", title: messages.message("app.open"), icon: SESSION_MANAGER_ICON, context: "global", run: () => client.openScreen({ screenId: SCREEN }) }),
+    client.addAction({ id: "open-paseo-agents", title: messages.message("app.openAgents"), icon: "Bot", context: "global", run: () => client.openScreen({ screenId: SCREEN, params: { tab: "paseoAgents" } }) }),
+    client.addAction({ id: "open-usage-analytics", title: messages.message("app.openUsage"), icon: "BarChart3", context: "global", run: () => client.openScreen({ screenId: SCREEN, params: { tab: "usage" } }) }),
+    client.addAction({ id: "open-extensions-manager", title: messages.message("app.openExtensions"), icon: "Blocks", context: "global", run: () => client.openScreen({ screenId: SCREEN, params: { tab: "extensions" } }) }),
+    client.addAction({ id: "open-agent-telemetry", title: messages.message("agentWidget.commandOpenPanel"), icon: CONTEXT_RING_STATIC_ICON, context: "agent", run: ({ agent, workspaceLayout }) => { workspaceLayout.open({ panelId: AGENT_PANEL_ID, params: { agentId: agent.id } }, { placement: { type: "explorer" } }); } }),
+    client.addAction({ id: "open-agent-swarm", title: messages.message("agentWidget.commandOpenSwarmPanel"), icon: "Users", context: "agent", run: ({ agent, workspaceLayout }) => { workspaceLayout.open({ panelId: AGENT_SWARM_PANEL_ID, params: { agentId: agent.id } }, { placement: { type: "explorer" } }); } }),
+  ];
   const removers = [
+    ...actions,
     client.addScreen({ id: SCREEN, title: messages.message("app.title"), Component: SessionManagerScreen }),
     client.addSidebarHeaderItem({ id: "session-manager", title: messages.message("app.sidebar"), Component: SidebarItem }),
     client.addAgentPanel({
@@ -53,6 +62,7 @@ export default function contribute(client: PluginClientContext) {
       title: messages.message("agentWidget.contextPanelTitle"),
       icon: CONTEXT_RING_STATIC_ICON,
       locations: ["explorer", "workspace"],
+      minWidth: 340,
       Component: agentWidgets.ContextSidebarPanel,
     }),
     client.addAgentPanel({
@@ -60,6 +70,7 @@ export default function contribute(client: PluginClientContext) {
       title: messages.message("agentWidget.swarmPanelTitle"),
       icon: "Users",
       locations: ["explorer", "workspace"],
+      minWidth: 340,
       Component: agentWidgets.SwarmSidebarPanel,
     }),
     client.addSettingsScreen({
@@ -68,69 +79,32 @@ export default function contribute(client: PluginClientContext) {
       icon: "SlidersHorizontal",
       Component: SettingsScreen,
     }),
-    client.addCommandCenterItem({
-      id: "open-session-manager",
-      title: messages.message("app.open"),
-      icon: SESSION_MANAGER_ICON,
-      context: "global",
+    client.addCommandCenterItem({ id: "cc-open-session-manager", action: "open-session-manager",
       keywords: ["session", "sessions", "manager", "claude", "codex", "antigravity", "agy", "history", "resume", "trash", "会话", "历史", "回收站"],
-      onSelect({ openScreen }) {
-        openScreen({ screenId: SCREEN });
-      },
     }),
     client.addCommandCenterItem({
-      id: "open-paseo-agents",
-      title: messages.message("app.openAgents"),
-      icon: "Bot",
-      context: "global",
+      id: "cc-open-paseo-agents", action: "open-paseo-agents",
       keywords: ["agent", "agents", "paseo", "archived", "delete", "stop", "running", "claude", "codex", "antigravity", "归档", "运行中", "清理"],
-      onSelect({ openScreen }) {
-        openScreen({ screenId: SCREEN, params: { tab: "paseoAgents" } });
-      },
     }),
     client.addCommandCenterItem({
-      id: "open-usage-analytics",
-      title: messages.message("app.openUsage"),
-      icon: "BarChart3",
-      context: "global",
+      id: "cc-open-usage-analytics", action: "open-usage-analytics",
       keywords: ["usage", "tokens", "cost", "stats", "analytics", "ccswitch", "claude", "codex", "antigravity", "agy", "用量", "统计", "成本", "缓存"],
-      onSelect({ openScreen }) {
-        openScreen({ screenId: SCREEN, params: { tab: "usage" } });
-      },
     }),
     client.addCommandCenterItem({
-      id: "open-extensions-manager",
-      title: messages.message("app.openExtensions"),
-      icon: "Blocks",
-      context: "global",
+      id: "cc-open-extensions-manager", action: "open-extensions-manager",
       keywords: ["skill", "skills", "mcp", "plugin", "plugins", "extensions", "claude", "codex", "antigravity", "agy", "扩展", "技能", "插件"],
-      onSelect({ openScreen }) {
-        openScreen({ screenId: SCREEN, params: { tab: "extensions" } });
-      },
     }),
     client.addCommandCenterItem({
-      id: "open-agent-telemetry",
-      title: messages.message("agentWidget.commandOpenPanel"),
-      icon: CONTEXT_RING_STATIC_ICON,
-      context: "agent",
+      id: "cc-open-agent-telemetry", action: "open-agent-telemetry",
       keywords: ["context", "window", "stats", "telemetry", "tokens", "cost", "speed", "claude", "codex", "antigravity", "agy", "上下文", "统计", "速度"],
-      onSelect({ openPanel }) {
-        openPanel(AGENT_PANEL_ID, { location: "explorer" });
-      },
     }),
     client.addCommandCenterItem({
-      id: "open-agent-swarm",
-      title: messages.message("agentWidget.commandOpenSwarmPanel"),
-      icon: "Users",
-      context: "agent",
+      id: "cc-open-agent-swarm", action: "open-agent-swarm",
       keywords: ["swarm", "agy", "antigravity", "workers", "board", "roster", "蜂群", "协作", "成员"],
-      onSelect({ openPanel }) {
-        openPanel(AGENT_SWARM_PANEL_ID, { location: "explorer" });
-      },
     }),
   ];
   return async () => {
     await agentWidgets.dispose();
-    for (const remove of removers) await remove();
+    for (let i = removers.length - 1; i >= 0; i -= 1) await removers[i]();
   };
 }
