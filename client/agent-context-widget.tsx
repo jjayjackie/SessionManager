@@ -39,9 +39,8 @@ import { SwarmStatusCard } from "./swarm-status-card";
 import { Badge, Banner, Button, ProviderLogo, providerBrandColor } from "./ui";
 import {
   isDarkColor,
-  supportsStickyFloatingFab,
   webLiquidGlassFabStyle,
-  webStickyFabContainerStyle,
+  webHiddenHorizontalOverflowStyle,
   webTitleProps,
   withAlpha,
 } from "./web";
@@ -1753,6 +1752,7 @@ interface AgentSidebarPanelBodyProps {
   layout: PluginAgentPanelProps["layout"];
   workspaceId?: string;
   params: { agentId?: string };
+  tab?: PluginAgentPanelProps["tab"];
   agentId?: string;
   actions: AgentWidgetActions;
   inModal?: boolean;
@@ -1932,11 +1932,7 @@ function AgentContextPopoverBody({
 
   return (
     <View
-      style={{
-        width: layout.compact ? undefined : 396,
-        maxWidth: "100%",
-        backgroundColor: c.surface0,
-      }}
+      style={{ flex: 1, minHeight: 0, position: "relative", overflow: "hidden", width: layout.compact ? undefined : 396, maxWidth: "100%", backgroundColor: c.surface0 }}
     >
       {/* Minimalist Top Bar */}
       <View
@@ -2028,19 +2024,11 @@ function AgentContextPopoverBody({
             busy={telemetryQuery.isFetching && !telemetryQuery.isPending}
             onPress={onManualRefresh}
           />
-          {!supportsStickyFloatingFab ? (
-            <LiquidGlassExpandFab
-              theme={theme}
-              label={expandLabel}
-              compact
-              onPress={onExpandPanel}
-            />
-          ) : null}
         </View>
       </View>
 
-      {/* Body (no inner ScrollView — Paseo's outer popover container owns vertical scrolling) */}
-      <View style={{ padding: 12, paddingBottom: supportsStickyFloatingFab ? 56 : 14, gap: 10 }}>
+      {/* Scrollable body inside the bounded Paseo popover surface. */}
+      <ScrollView nestedScrollEnabled style={[webHiddenHorizontalOverflowStyle, { flex: 1, minHeight: 0 }]} contentContainerStyle={{ padding: 12, paddingBottom: 60, gap: 10 }}>
         {telemetryQuery.isPending && !data ? (
           <View style={{ paddingVertical: 32, alignItems: "center", justifyContent: "center" }}>
             <ActivityIndicator color={c.foregroundMuted} />
@@ -2075,18 +2063,15 @@ function AgentContextPopoverBody({
             onOpenUsage={data.sessionKey ? onOpenUsage : undefined}
           />
         )}
-      </View>
+      </ScrollView>
 
-      {/* Floating Bottom-Right Liquid-Glass Expand FAB (Web/Desktop sticky viewport pin) */}
-      {supportsStickyFloatingFab ? (
-        <View pointerEvents="box-none" style={webStickyFabContainerStyle()}>
+      <View pointerEvents="box-none" style={{ position: "absolute", right: 12, bottom: 12, zIndex: 20 }}>
           <LiquidGlassExpandFab
             theme={theme}
             label={expandLabel}
             onPress={onExpandPanel}
           />
-        </View>
-      ) : null}
+      </View>
 
       <AgentFullPanelModal
         modalPanel={modalPanel}
@@ -2197,11 +2182,7 @@ function AgentSwarmPopoverBody({
 
   return (
     <View
-      style={{
-        width: layout.compact ? undefined : 420,
-        maxWidth: "100%",
-        backgroundColor: c.surface0,
-      }}
+      style={{ flex: 1, minHeight: 0, position: "relative", overflow: "hidden", width: layout.compact ? undefined : 420, maxWidth: "100%", backgroundColor: c.surface0 }}
     >
       {/* Minimalist Top Bar */}
       <View
@@ -2242,19 +2223,11 @@ function AgentSwarmPopoverBody({
             busy={swarmQuery.isFetching && !swarmQuery.isPending}
             onPress={onManualRefresh}
           />
-          {!supportsStickyFloatingFab ? (
-            <LiquidGlassExpandFab
-              theme={theme}
-              label={expandLabel}
-              compact
-              onPress={onExpandPanel}
-            />
-          ) : null}
         </View>
       </View>
 
-      {/* Body (no inner ScrollView — Paseo's outer popover container owns vertical scrolling) */}
-      <View style={{ padding: 12, paddingBottom: supportsStickyFloatingFab ? 56 : 14, gap: 10 }}>
+      {/* Scrollable body inside the bounded Paseo popover surface. */}
+      <ScrollView nestedScrollEnabled style={[webHiddenHorizontalOverflowStyle, { flex: 1, minHeight: 0 }]} contentContainerStyle={{ padding: 12, paddingBottom: 60, gap: 10 }}>
         {swarmQuery.isPending && !swarm ? (
           <View style={{ paddingVertical: 32, alignItems: "center", justifyContent: "center" }}>
             <ActivityIndicator color={c.foregroundMuted} />
@@ -2285,18 +2258,15 @@ function AgentSwarmPopoverBody({
             onInspectSession={inspectSession}
           />
         )}
-      </View>
+      </ScrollView>
 
-      {/* Floating Bottom-Right Liquid-Glass Expand FAB (Web/Desktop sticky viewport pin) */}
-      {supportsStickyFloatingFab ? (
-        <View pointerEvents="box-none" style={webStickyFabContainerStyle()}>
+      <View pointerEvents="box-none" style={{ position: "absolute", right: 12, bottom: 12, zIndex: 20 }}>
           <LiquidGlassExpandFab
             theme={theme}
             label={expandLabel}
             onPress={onExpandPanel}
           />
-        </View>
-      ) : null}
+      </View>
 
       <AgentFullPanelModal
         modalPanel={modalPanel}
@@ -2329,6 +2299,7 @@ function AgentContextSidebarPanelBody({
   layout,
   workspaceId,
   params,
+  tab,
   agentId: deprecatedAgentId,
   actions,
   inModal = false,
@@ -2341,6 +2312,12 @@ function AgentContextSidebarPanelBody({
   const agentId = params.agentId || deprecatedAgentId || "";
   const agent = useAgent(agentId);
   const resolvedWorkspaceId = workspaceId || agent?.workspaceId || "";
+  const setTabTitle = tab?.setTitle;
+  useEffect(() => {
+    if (inModal || !setTabTitle) return;
+    setTabTitle(agent?.title || t("agentWidget.contextPanelTitle"));
+    return () => setTabTitle(null);
+  }, [agent?.title, inModal, setTabTitle, t]);
   const [width, setWidth] = useState(0);
   const [sidebarTab, setSidebarTab] = useState<ContextSidebarTab>("context");
 
@@ -2643,6 +2620,7 @@ function AgentSwarmSidebarPanelBody({
   layout,
   workspaceId,
   params,
+  tab,
   agentId: deprecatedAgentId,
   actions,
   inModal = false,
@@ -2689,6 +2667,12 @@ function AgentSwarmSidebarPanelBody({
 
   const px = layout.compact ? 12 : 14;
   const titleText = swarm?.title || t("swarm.title");
+  const setTabTitle = tab?.setTitle;
+  useEffect(() => {
+    if (inModal || !setTabTitle) return;
+    setTabTitle(titleText);
+    return () => setTabTitle(null);
+  }, [inModal, setTabTitle, titleText]);
   const subtitleText =
     agent?.title && agent.title !== titleText ? agent.title : null;
 

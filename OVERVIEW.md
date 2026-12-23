@@ -20,4 +20,4 @@ Scanned directories on each host:
 
 Each host runs its own scans and stores trash, configuration snapshots, and disabled-item stashes under `$PASEO_HOME/plugin-data/session-manager/`. Agent credentials (`auth.json`, `.credentials.json`, system keyrings), external billing APIs, shared databases, project memory, and source code are never read for secrets or modified.
 
-Requires Paseo 0.16.0 or later. Supports English and Simplified Chinese following the Paseo app language. See the repository README for installation and development details.
+Requires Paseo 0.22.4 or later. Supports English and Simplified Chinese following the Paseo app language. See the repository README for installation and development details.

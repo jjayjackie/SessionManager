@@ -10,7 +10,7 @@ English · [简体中文](./README.zh-CN.md)
 
 [![CI](https://github.com/jjayjackie/SessionManager/actions/workflows/ci.yml/badge.svg)](https://github.com/jjayjackie/SessionManager/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjayjackie/SessionManager)](https://github.com/jjayjackie/SessionManager/releases)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A50.16.0-6e7bff)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A50.22.4-6e7bff)](https://paseo.sh)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
 <picture>
@@ -93,7 +93,7 @@ Both companion agent panels — **`Context & Stats`** and **`Swarm`** (`addAgent
 
 ## Install
 
-Requires Paseo **0.16.0+**, with **Settings → Plugins → Enable plugins** turned on. Install on every host you want to manage:
+Requires Paseo **0.22.4+**, with **Settings → Plugins → Enable plugins** turned on. Install on every host you want to manage:
 
 ```bash
 paseo plugin add git:jjayjackie/SessionManager
@@ -106,11 +106,11 @@ Then open **SessionManager** in the sidebar, press <kbd>⌘K</kbd> / <kbd>Ctrl+K
 <summary>Install from a release archive instead</summary>
 
 ```bash
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.1/SHA256SUMS.txt && \
-curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.1/session-manager-0.5.1.tar.gz && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.2/SHA256SUMS.txt && \
+curl -fsSLO https://github.com/jjayjackie/SessionManager/releases/download/v0.5.2/session-manager-0.5.2.tar.gz && \
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing && \
 mkdir -p ~/paseo-plugins && \
-tar -xzf session-manager-0.5.1.tar.gz -C ~/paseo-plugins && \
+tar -xzf session-manager-0.5.2.tar.gz -C ~/paseo-plugins && \
 paseo plugin install ~/paseo-plugins/session-manager && \
 paseo plugin ls   # should report "running"
 ```

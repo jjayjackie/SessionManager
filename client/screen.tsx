@@ -686,7 +686,7 @@ function ManagerView({ theme, layout, host, navigation, params }: PluginScreenPr
     </View>
   );
 
-  const openAgent = useMemo(() => (navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined), [navigation]);
+  const openAgent = useMemo(() => (navigation ? (agentId: string) => navigation.openAgent({ agentId, serverId: host.id, ...(navigation.supportsFocusHost ? { focusHost: true } : {}) }) : undefined), [host.id, navigation]);
   const detail = (
     <DetailPane
       theme={theme}
